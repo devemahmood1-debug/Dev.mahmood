@@ -1,0 +1,6 @@
+{
+  "name": "حصن — نواة حسابات محلية مشفّرة",
+  "description": "نواة إدارة حسابات ومصادقة محلية مفتوحة المصدر بتشفير هجين مقاوم للكم (Argon2id + AES-256-GCM-SIV + XChaCha20-Poly1305 + Ed25519 + ML-DSA-87 + ML-KEM-1024) مع أداة طرفية بأمر واحد.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

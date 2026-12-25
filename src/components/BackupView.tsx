@@ -1,0 +1,160 @@
+/**
+ * @license
+ * SPDX-License-Identifier: MIT
+ */
+
+import { useState } from 'react';
+import { Download, Upload } from 'lucide-react';
+import { HisnCore } from '../core/engine.ts';
+import { BackupBundle, KdfProfileId } from '../core/types.ts';
+
+interface BackupViewProps {
+  core: HisnCore;
+  onVaultUpdated: () => Promise<void>;
+  notify: (kind: 'ok' | 'err', text: string) => void;
+}
+
+export function BackupView({ core, onVaultUpdated, notify }: BackupViewProps) {
+  const [exportPass, setExportPass] = useState('');
+  const [exportProfile, setExportProfile] = useState<KdfProfileId>('interactive');
+  const [importPass, setImportPass] = useState('');
+  const [importJson, setImportJson] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const handleExport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const bundle = await core.exportBackup(exportPass, exportProfile);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `hisn-backup-${new Date().toISOString().slice(0, 10)}.hisn.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setExportPass('');
+      await onVaultUpdated();
+      notify('ok', 'تم تصدير النسخة الاحتياطية المشفّرة (AES-256-GCM-SIV + XChaCha20-Poly1305).');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'فشل تصدير النسخة الاحتياطية.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    setImportJson(text);
+  };
+
+  const handleImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const bundle = JSON.parse(importJson) as BackupBundle;
+      const restored = await core.importBackup(bundle, importPass);
+      setImportPass('');
+      setImportJson('');
+      await onVaultUpdated();
+      notify('ok', `تمت استعادة الخزنة بنجاح (${Object.keys(restored.accounts).length} حساب).`);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'تعذر استيراد النسخة الاحتياطية.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <form onSubmit={handleExport} className="rounded-lg border border-slate-200 bg-white p-6 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">تصدير نسخة احتياطية مشفّرة</h2>
+          <p className="text-xs text-slate-500 mt-1">
+            يُغلف كامل ملف الخزنة بعبارة مرور مستقلة عبر Argon2id وطبقتي تشفير متسلسلتين مع بصمة SHA-512.
+          </p>
+        </div>
+        <label className="block space-y-1.5">
+          <span className="text-xs font-semibold text-slate-700">عبارة مرور النسخة (10 أحرف فأكثر)</span>
+          <input
+            type="password"
+            dir="ltr"
+            required
+            value={exportPass}
+            onChange={(e) => setExportPass(e.target.value)}
+            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-slate-900 focus:outline-none"
+          />
+        </label>
+        <label className="block space-y-1.5">
+          <span className="text-xs font-semibold text-slate-700">ملف قوة Argon2id للنسخة</span>
+          <select
+            value={exportProfile}
+            onChange={(e) => setExportProfile(e.target.value as KdfProfileId)}
+            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
+          >
+            <option value="interactive">تفاعلي (16 MiB)</option>
+            <option value="standard">قياسي قوي (64 MiB)</option>
+            <option value="paranoid">أقصى مقاومة (128 MiB)</option>
+          </select>
+        </label>
+        <button
+          type="submit"
+          disabled={busy}
+          className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+        >
+          <Download className="h-4 w-4" />
+          <span>تنزيل ملف .hisn.json</span>
+        </button>
+      </form>
+
+      <form onSubmit={handleImport} className="rounded-lg border border-slate-200 bg-white p-6 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">استيراد نسخة احتياطية مشفّرة</h2>
+          <p className="text-xs text-slate-500 mt-1">
+            يتم التحقق من بصمة SHA-512 وسلامة طبقتي التشفير قبل استبدال الخزنة الحالية.
+          </p>
+        </div>
+        <label className="block space-y-1.5">
+          <span className="text-xs font-semibold text-slate-700">اختر ملف النسخة (.hisn.json)</span>
+          <input
+            type="file"
+            accept=".json,application/json"
+            onChange={handleFilePick}
+            className="block w-full text-xs text-slate-600 file:ml-3 file:rounded-md file:border file:border-slate-300 file:bg-slate-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-800 hover:file:bg-slate-100"
+          />
+        </label>
+        <textarea
+          dir="ltr"
+          rows={4}
+          value={importJson}
+          onChange={(e) => setImportJson(e.target.value)}
+          placeholder='{"schema":"hisn-backup/v1", ...}'
+          className="w-full rounded-lg border border-slate-300 p-2.5 font-mono text-xs focus:border-slate-900 focus:outline-none"
+        />
+        <label className="block space-y-1.5">
+          <span className="text-xs font-semibold text-slate-700">عبارة مرور النسخة الاحتياطية</span>
+          <input
+            type="password"
+            dir="ltr"
+            required
+            value={importPass}
+            onChange={(e) => setImportPass(e.target.value)}
+            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-slate-900 focus:outline-none"
+          />
+        </label>
+        <button
+          type="submit"
+          disabled={busy || !importJson}
+          className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-900 hover:bg-slate-50 disabled:opacity-50"
+        >
+          <Upload className="h-4 w-4" />
+          <span>فك التشفير والاستعادة</span>
+        </button>
+      </form>
+    </div>
+  );
+}
