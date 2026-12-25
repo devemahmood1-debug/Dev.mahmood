@@ -49,7 +49,7 @@ export default function App() {
     () =>
       new HisnCore({
         storage: new IndexedDbStorageAdapter(),
-        defaultKdfProfile: 'interactive',
+        defaultKdfProfile: 'standard',
         defaultCipherSuite: 'cascade-aes256gcmsiv-xchacha20poly1305',
       }),
     [],
@@ -59,7 +59,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [vaultId, setVaultId] = useState('');
-  const [kdfProfile, setKdfProfile] = useState<KdfProfileId>('interactive');
+  const [kdfProfile, setKdfProfile] = useState<KdfProfileId>('standard');
   const [cipherSuite, setCipherSuite] = useState<CipherSuiteId>('cascade-aes256gcmsiv-xchacha20poly1305');
   const [accounts, setAccounts] = useState<AccountSummary[]>([]);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);

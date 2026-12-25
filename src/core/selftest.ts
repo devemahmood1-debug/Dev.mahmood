@@ -55,8 +55,8 @@ function assert(cond: unknown, msg: string): asserts cond {
 }
 
 /**
- * Executes 21 real cryptographic & attack-resistance verification tests in an isolated memory vault,
- * covering every core cipher, PQ primitive, and all v2/v3 security hardening fixes.
+ * Executes 24 real cryptographic & attack-resistance verification tests in an isolated memory vault,
+ * covering every core cipher, PQ primitive, KDF bounds, and all v2/v3 security hardening fixes.
  * (Cross-process live-PID lockfile race protection is verified separately in Node against FileStorageAdapter.)
  */
 export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
@@ -666,6 +666,130 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       assert(after === null, 'لم تُمسح الخزنة بعد مصادقة المالك الجذري!');
       return 'مُنع المسح دون مصادقة أو بحساب عضو، ونجح فقط للمالك الجذري.';
     }),
+  );
+
+  // 22. Plaintext record.totp.lastStepUsed DoS immunity (relies solely on encrypted payload.totpLastStepUsed)
+  results.push(
+    await runOne(
+      'totp-plaintext-dos-immune',
+      'تجاهل record.totp.lastStepUsed غير المشفّر لمنع تعطيل الدخول (DoS)',
+      'مقاومة الهجمات',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'T0tp$Dos!Immunity#2026';
+        await c.register({ username: 'nora', password: pw });
+        const { secret } = await c.enableTotp('nora', pw);
+
+        // Attacker writes MAX_SAFE_INTEGER to plaintext hint in vault.json
+        const snap = await mem.read();
+        assert(snap !== null, 'الخزنة فارغة');
+        snap.accounts.nora.totp.lastStepUsed = Number.MAX_SAFE_INTEGER;
+        await mem.write(snap);
+
+        const validCode = computeTotpCode(secret, Math.floor(Date.now() / 30_000));
+        const res = await c.login({ username: 'nora', password: pw, totpCode: validCode });
+        assert(res.account.username === 'nora', 'فشل الدخول رغم أن رمز TOTP صحيح!');
+
+        // Confirm plaintext hint does not leak the matched step
+        const after = await mem.read();
+        assert(after !== null && after.accounts.nora.totp.lastStepUsed === -1, 'لا يجب تخزين خطوة TOTP في الحقل الظاهري');
+        return 'تُجوهِل العداد الظاهري غير المشفّر ونجح الدخول بالرمز الصالح دون تسريب الخطوة.';
+      },
+    ),
+  );
+
+  // 23. Strict Argon2id KDF parameter bounds (login record & backup import)
+  results.push(
+    await runOne(
+      'kdf-param-bounds',
+      'فرض حدود صارمة على معاملات Argon2id لمنع DoS أو إضعاف الاشتقاق',
+      'مقاومة الهجمات',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'Kdf$Bounds!Guard#2026';
+        await c.register({ username: 'tariq', password: pw });
+        const original = JSON.parse(JSON.stringify(await mem.read()));
+
+        // Attack A: absurd memory allocation in vault account record
+        for (const badKdf of [
+          { m: 2_000_000, t: 3, p: 1 }, // huge memory DoS
+          { m: 64, t: 3, p: 1 }, // weak downgrade
+          { m: 16384, t: 1, p: 1 }, // weak iterations
+          { m: 16384, t: 2, p: 99 }, // huge parallelism
+          { m: 16384.5, t: 2, p: 1 }, // non-integer
+        ]) {
+          const forged = JSON.parse(JSON.stringify(original));
+          forged.accounts.tariq.passwordWrap.kdf = {
+            ...forged.accounts.tariq.passwordWrap.kdf,
+            ...badKdf,
+          };
+          await mem.write(forged);
+          let rejected = false;
+          try {
+            await c.login({ username: 'tariq', password: pw });
+          } catch (e) {
+            rejected = (e as HisnError).code === 'CRYPTO_INTEGRITY';
+          }
+          assert(rejected, `لم تُرفض معاملات KDF غير الصالحة: ${JSON.stringify(badKdf)}`);
+        }
+
+        // Attack B: malicious backup bundle with huge KDF memory
+        await mem.write(original);
+        const bundle = await c.exportBackup('Backup#KdfGuard!2026', 'interactive');
+        const badBundle = JSON.parse(JSON.stringify(bundle));
+        badBundle.kdf.m = 4_000_000;
+        let backupRejected = false;
+        try {
+          await new HisnCore({ storage: new MemoryStorageAdapter() }).importBackup(badBundle, 'Backup#KdfGuard!2026');
+        } catch (e) {
+          backupRejected = (e as HisnError).code === 'CRYPTO_INTEGRITY';
+        }
+        assert(backupRejected, 'لم تُرفض النسخة الاحتياطية ذات ذاكرة Argon2id الضخمة!');
+        return 'رُفضت كل معاملات Argon2id الخطيرة والضعيفة في سجل الحساب والنسخة الاحتياطية.';
+      },
+    ),
+  );
+
+  // 24. Safe deletion of manifest-granted account & clean re-registration of same username
+  results.push(
+    await runOne(
+      'delete-reregister-manifest',
+      'إزالة منحة المانيفست عند حذف الحساب والسماح بإعادة تسجيل نفس الاسم بأمان',
+      'نزاهة الخزنة',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const ownerPw = '0wner!DeleteGrant#2026';
+        const userPw1 = 'Reuser!First#Pass2026';
+        const userPw2 = 'Reuser!Second#Pass2026';
+        await c.register({ username: 'boss', password: ownerPw });
+        await c.register({ username: 'samir', password: userPw1 });
+        const granted = await c.setRole({ username: 'boss', password: ownerPw }, 'samir', 'admin');
+
+        // Deleting a manifest-granted account without ownerAuth MUST be forbidden
+        let blockedNoOwner = false;
+        try {
+          await c.deleteAccount('samir', userPw1);
+        } catch (e) {
+          blockedNoOwner = (e as HisnError).code === 'FORBIDDEN';
+        }
+        assert(blockedNoOwner, 'سمح بحذف حساب موثّق في المانيفست دون إزالة منحته!');
+
+        // Deleting WITH ownerAuth updates manifest, bumps version, and archives old public keys
+        const delRes = await c.deleteAccount('samir', userPw1, undefined, { username: 'boss', password: ownerPw });
+        assert(delRes.manifestVersion !== null && delRes.manifestVersion > granted.manifestVersion, 'لم يرتفع إصدار المانيفست بعد الحذف');
+
+        // Re-registering the exact same username now succeeds cleanly and stays valid!
+        const reReg = await c.register({ username: 'samir', password: userPw2 });
+        assert(reReg.account.username === 'samir' && reReg.account.role === 'member', 'فشلت إعادة تسجيل الاسم المحذوف');
+
+        const integrity = await c.verifyVaultIntegrity();
+        assert(integrity.valid && integrity.manifestValid && integrity.auditValid, `فشل فحص النزاهة بعد إعادة التسجيل: ${integrity.issues.join(' | ')}`);
+        return `أُزيلت المنحة القديمة (v${delRes.manifestVersion}) وأُعيد تسجيل الاسم مع بقاء المانيفست والتدقيق سليمين.`;
+      },
+    ),
   );
 
   return results;

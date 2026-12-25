@@ -15,8 +15,10 @@ export declare class MemoryStorageAdapter implements StorageAdapter {
     withLock<T>(fn: () => Promise<T>): Promise<T>;
 }
 /**
- * Browser-local IndexedDB storage adapter with per-database async transaction serialization
- * (plus Web Locks API when available for cross-tab safety).
+ * Browser-local IndexedDB storage adapter with:
+ * - Full transaction commit waiting (`tx.oncomplete` / `tx.onerror` / `tx.onabort`)
+ * - Strict schema validation (never silently returns `null` for an unknown/corrupt vault!)
+ * - Per-database async transaction serialization (plus Web Locks API for cross-tab safety)
  */
 export declare class IndexedDbStorageAdapter implements StorageAdapter {
     private readonly dbName;

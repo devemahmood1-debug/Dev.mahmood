@@ -49,6 +49,62 @@ export const KDF_PROFILES: Record<KdfProfileId, KdfParams> = {
   },
 };
 
+export const KDF_LIMITS = {
+  minM: 16384, // 16 MiB
+  maxM: 262144, // 256 MiB
+  minT: 2,
+  maxT: 8,
+  minP: 1,
+  maxP: 4,
+  maxWorkUnits: 1_048_576, // m * t cap to bound CPU/memory DoS
+  minSaltBytes: 16,
+  maxSaltBytes: 64,
+} as const;
+
+export function assertValidKdfParams(kdf: { alg?: unknown; m: unknown; t: unknown; p: unknown } | null | undefined): asserts kdf is { alg?: 'argon2id'; m: number; t: number; p: number } {
+  if (!kdf || typeof kdf !== 'object') {
+    throw new HisnError('CRYPTO_INTEGRITY', 'معاملات اشتقاق المفتاح (Argon2id) مفقودة أو غير صالحة.');
+  }
+  if (kdf.alg !== undefined && kdf.alg !== 'argon2id') {
+    throw new HisnError('CRYPTO_INTEGRITY', 'خوارزمية اشتقاق المفتاح غير مدعومة (المطلوب argon2id).');
+  }
+  const { m, t, p } = kdf;
+  if (
+    typeof m !== 'number' ||
+    typeof t !== 'number' ||
+    typeof p !== 'number' ||
+    !Number.isInteger(m) ||
+    !Number.isInteger(t) ||
+    !Number.isInteger(p)
+  ) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'معاملات Argon2id يجب أن تكون أعداداً صحيحة صالحة.');
+  }
+  if (m < KDF_LIMITS.minM || m > KDF_LIMITS.maxM || m % 8 !== 0) {
+    throw new HisnError(
+      'CRYPTO_INTEGRITY',
+      `ذاكرة Argon2id (m=${m}) خارج الحدود الآمنة المسموحة (${KDF_LIMITS.minM}..${KDF_LIMITS.maxM} KiB).`,
+    );
+  }
+  if (t < KDF_LIMITS.minT || t > KDF_LIMITS.maxT) {
+    throw new HisnError(
+      'CRYPTO_INTEGRITY',
+      `عدد دورات Argon2id (t=${t}) خارج الحدود الآمنة المسموحة (${KDF_LIMITS.minT}..${KDF_LIMITS.maxT}).`,
+    );
+  }
+  if (p < KDF_LIMITS.minP || p > KDF_LIMITS.maxP) {
+    throw new HisnError(
+      'CRYPTO_INTEGRITY',
+      `معامل التوازي Argon2id (p=${p}) خارج الحدود الآمنة المسموحة (${KDF_LIMITS.minP}..${KDF_LIMITS.maxP}).`,
+    );
+  }
+  if (m * t > KDF_LIMITS.maxWorkUnits) {
+    throw new HisnError(
+      'CRYPTO_INTEGRITY',
+      `تكلفة Argon2id الإجمالية (m*t=${m * t}) تتجاوز الحد الأقصى المسموح (${KDF_LIMITS.maxWorkUnits}).`,
+    );
+  }
+}
+
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
@@ -155,9 +211,16 @@ export function expandDomainKeys(masterKey: Uint8Array, salt: Uint8Array, contex
 export async function derivePasswordKeys(
   password: string,
   salt: Uint8Array,
-  kdf: { m: number; t: number; p: number },
+  kdf: { alg?: unknown; m: number; t: number; p: number },
   context: string,
 ): Promise<DerivedKeys> {
+  assertValidKdfParams(kdf);
+  if (!(salt instanceof Uint8Array) || salt.length < KDF_LIMITS.minSaltBytes || salt.length > KDF_LIMITS.maxSaltBytes) {
+    throw new HisnError(
+      'CRYPTO_INTEGRITY',
+      `طول الـ salt غير صالح (${salt?.length ?? 0} بايت). المسموح ${KDF_LIMITS.minSaltBytes}..${KDF_LIMITS.maxSaltBytes} بايت.`,
+    );
+  }
   const pwBytes = utf8ToBytes(password.normalize('NFC'));
   let master: Uint8Array | null = null;
   try {

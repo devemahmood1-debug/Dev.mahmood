@@ -4,6 +4,28 @@
  */
 import { CipherEnvelope, CipherSuiteId, KdfParams, KdfProfileId, PasswordAssessment } from './types.ts';
 export declare const KDF_PROFILES: Record<KdfProfileId, KdfParams>;
+export declare const KDF_LIMITS: {
+    readonly minM: 16384;
+    readonly maxM: 262144;
+    readonly minT: 2;
+    readonly maxT: 8;
+    readonly minP: 1;
+    readonly maxP: 4;
+    readonly maxWorkUnits: 1048576;
+    readonly minSaltBytes: 16;
+    readonly maxSaltBytes: 64;
+};
+export declare function assertValidKdfParams(kdf: {
+    alg?: unknown;
+    m: unknown;
+    t: unknown;
+    p: unknown;
+} | null | undefined): asserts kdf is {
+    alg?: 'argon2id';
+    m: number;
+    t: number;
+    p: number;
+};
 export declare function utf8ToBytes(str: string): Uint8Array;
 export declare function bytesToUtf8(bytes: Uint8Array): string;
 export declare function randomBytes(length: number): Uint8Array;
@@ -22,6 +44,7 @@ export interface DerivedKeys {
 }
 export declare function expandDomainKeys(masterKey: Uint8Array, salt: Uint8Array, context: string): DerivedKeys;
 export declare function derivePasswordKeys(password: string, salt: Uint8Array, kdf: {
+    alg?: unknown;
     m: number;
     t: number;
     p: number;

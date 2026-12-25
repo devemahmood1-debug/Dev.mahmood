@@ -72,7 +72,9 @@ export interface RecoveryWrapRecord {
 }
 
 export interface TotpState {
+  /** Display hint only — NEVER used as an authentication gate. */
   enabled: boolean;
+  /** Legacy/compat field kept at -1 — NEVER read or populated for replay checks (encrypted payload.totpLastStepUsed is authoritative). */
   lastStepUsed: number;
 }
 

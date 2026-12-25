@@ -6,6 +6,7 @@
 import {
   KDF_PROFILES,
   assessPassword,
+  assertValidKdfParams,
   base64UrlToBytes,
   buildOtpAuthUri,
   bytesToBase64Url,
@@ -635,6 +636,10 @@ export class HisnCore {
     suite: CipherSuiteId,
   ): Promise<KeyWrapRecord> {
     const kdf = KDF_PROFILES[profileId];
+    if (!kdf) {
+      throw new HisnError('CRYPTO_INTEGRITY', 'ملف قوة Argon2id في سجل الحساب غير صالح.');
+    }
+    assertValidKdfParams(kdf);
     const salt = randomBytes(32);
     const derived = await derivePasswordKeys(password, salt, kdf, `pw:${accountId}`);
     try {
@@ -720,6 +725,7 @@ export class HisnCore {
   }
 
   private async unwrapDekWithPassword(record: AccountRecord, password: string): Promise<Uint8Array | null> {
+    assertValidKdfParams(record.passwordWrap?.kdf);
     const salt = base64UrlToBytes(record.passwordWrap.kdf.salt);
     const derived = await derivePasswordKeys(password, salt, record.passwordWrap.kdf, `pw:${record.id}`);
     try {
@@ -768,6 +774,7 @@ export class HisnCore {
     totpCode: string | undefined,
     nowMs: number,
   ): Promise<UnlockedAccount> {
+    const dummyKdf = KDF_PROFILES[state.defaultKdfProfile] ?? KDF_PROFILES.standard;
     let username: string;
     try {
       username = normalizeUsername(rawUsername);
@@ -775,7 +782,7 @@ export class HisnCore {
       const dummy = await derivePasswordKeys(
         password ?? '',
         base64UrlToBytes(state.dummySalt),
-        KDF_PROFILES[state.defaultKdfProfile],
+        dummyKdf,
         'dummy',
       );
       zeroize(dummy.aesSivKey, dummy.xchachaKey, dummy.authVerifier);
@@ -787,7 +794,7 @@ export class HisnCore {
       const dummy = await derivePasswordKeys(
         password ?? '',
         base64UrlToBytes(state.dummySalt),
-        KDF_PROFILES[state.defaultKdfProfile],
+        dummyKdf,
         'dummy',
       );
       zeroize(dummy.aesSivKey, dummy.xchachaKey, dummy.authVerifier);
@@ -824,8 +831,11 @@ export class HisnCore {
         if (!totpCode || !totpCode.trim()) {
           throw new HisnError('TOTP_REQUIRED', 'يرجى إدخال رمز التحقق الثنائي (TOTP) المكون من 6 أرقام.');
         }
-        const effectiveLastStep = Math.max(payload.totpLastStepUsed ?? -1, record.totp.lastStepUsed ?? -1);
-        const check = verifyTotpCode(payload.totpSecret, totpCode, effectiveLastStep, nowMs);
+        const encryptedLastStep =
+          typeof payload.totpLastStepUsed === 'number' && Number.isInteger(payload.totpLastStepUsed)
+            ? payload.totpLastStepUsed
+            : -1;
+        const check = verifyTotpCode(payload.totpSecret, totpCode, encryptedLastStep, nowMs);
         if (!check.valid) {
           const lockedNow = this.recordFailureAndMaybeLock(state, record, 'bad_or_replayed_totp', nowMs);
           await this.storage.write(state);
@@ -834,10 +844,10 @@ export class HisnCore {
           }
           throw new HisnError('TOTP_INVALID', 'رمز التحقق الثنائي غير صحيح أو سبق استخدامه.');
         }
-        // Persist replay-protection counter inside BOTH encrypted payload and hint
+        // Persist replay-protection counter SOLELY inside encrypted payload; never rely on or leak via plaintext record.totp.lastStepUsed
         payload.totpLastStepUsed = check.matchedStep;
-        record.totp.lastStepUsed = check.matchedStep;
         record.totp.enabled = true;
+        record.totp.lastStepUsed = -1;
         record.encryptedPayload = this.encryptPayload(dek, payload, record.id, record.encryptedPayload.suite);
       }
 
@@ -910,14 +920,17 @@ export class HisnCore {
       if (isFirstAccount) {
         role = 'owner';
       } else {
+        const hasStaleGrant = Boolean(state.manifest && Object.hasOwn(state.manifest.accountGrants, username));
         const requested = input.role ?? 'member';
-        if (requested === 'member' && !input.authority) {
+        if (requested === 'member' && !input.authority && !hasStaleGrant) {
           role = 'member';
         } else {
           if (!input.authority) {
             throw new HisnError(
               'FORBIDDEN',
-              'لا يمكن تعيين دور مرتفع عند التسجيل بدون مصادقة المالك الجذري (authority).',
+              hasStaleGrant
+                ? 'اسم المستخدم لا يزال مرتبطاً بمنحة سابقة في المانيفست. يتطلب إعادة تسجيله مصادقة المالك الجذري (authority) لتحديث المانيفست.'
+                : 'لا يمكن تعيين دور مرتفع عند التسجيل بدون مصادقة المالك الجذري (authority).',
             );
           }
           rootSigner = await this.authenticateAndUnlock(
@@ -1670,26 +1683,72 @@ export class HisnCore {
     });
   }
 
-  async deleteAccount(username: string, password: string, totpCode?: string): Promise<void> {
-    await this.storage.withLock(async () => {
+  async deleteAccount(
+    username: string,
+    password: string,
+    totpCode?: string,
+    ownerAuth?: AuthorityCredentials,
+  ): Promise<{ manifestVersion: number | null }> {
+    return this.storage.withLock(async () => {
       const state = await this.ensureStateUnlocked();
       const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
+      let rootSigner: UnlockedAccount | null = null;
       try {
         if (unlocked.record.id === state.rootOwnerId) {
           throw new HisnError('FORBIDDEN', 'لا يمكن حذف حساب المالك الجذري للخزنة.');
         }
+        const targetUsername = unlocked.record.username;
+        const hasManifestGrant = Boolean(state.manifest && Object.hasOwn(state.manifest.accountGrants, targetUsername));
+
+        if (hasManifestGrant) {
+          if (!ownerAuth) {
+            throw new HisnError(
+              'FORBIDDEN',
+              'حذف حساب موثّق في المانيفست يتطلب مصادقة المالك الجذري (ownerAuth) لإزالة منحته وإعادة توقيع المانيفست.',
+            );
+          }
+          rootSigner = await this.authenticateAndUnlock(
+            state,
+            ownerAuth.username,
+            ownerAuth.password,
+            ownerAuth.totpCode,
+            Date.now(),
+          );
+          if (rootSigner.record.id !== state.rootOwnerId || rootSigner.record.role !== 'owner') {
+            throw new HisnError('FORBIDDEN', 'فقط المالك الجذري يمكنه إزالة منحة الحساب المحذوف من المانيفست.');
+          }
+        }
+
         const id = unlocked.record.id;
         state.archivedPublicKeys[id] = {
           ed25519: unlocked.record.publicKeys.ed25519,
           mlDsa87: unlocked.record.publicKeys.mlDsa87,
         };
-        this.appendAudit(state, 'ACCOUNT_DELETED', id, `username=${unlocked.record.username}`, {
-          ed25519Secret: unlocked.edSecret,
-          mlDsa87Secret: unlocked.pqSecret,
-        });
-        delete state.accounts[unlocked.record.username];
+        delete state.accounts[targetUsername];
+
+        if (rootSigner) {
+          // signManifest retains grants only for accounts still present in state.accounts and increments version
+          state.manifest = this.signManifest(state, {
+            id: rootSigner.record.id,
+            edSecret: rootSigner.edSecret,
+            pqSecret: rootSigner.pqSecret,
+          });
+        }
+
+        this.appendAudit(
+          state,
+          'ACCOUNT_DELETED',
+          id,
+          `username=${targetUsername}${rootSigner ? ` manifestV=${state.manifest?.version ?? ''}` : ''}`,
+          {
+            ed25519Secret: unlocked.edSecret,
+            mlDsa87Secret: unlocked.pqSecret,
+          },
+        );
         await this.storage.write(state);
+        return { manifestVersion: state.manifest?.version ?? null };
       } finally {
+        this.disposeUnlocked(rootSigner);
         this.disposeUnlocked(unlocked);
       }
     });
@@ -1777,6 +1836,13 @@ export class HisnCore {
       if (!constantTimeEqual(utf8ToBytes(actualIntegrity), utf8ToBytes(bundle.integritySha512))) {
         this.disposeUnlocked(actingOwner);
         throw new HisnError('CRYPTO_INTEGRITY', 'فشل فحص سلامة SHA-512 للنسخة الاحتياطية (قد تكون معدّلة).');
+      }
+
+      try {
+        assertValidKdfParams(bundle.kdf);
+      } catch (err) {
+        this.disposeUnlocked(actingOwner);
+        throw err;
       }
 
       const salt = base64UrlToBytes(bundle.kdf.salt);

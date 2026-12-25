@@ -134,7 +134,7 @@ export function OverviewView({
             onClick={() => onNavigate('selftest')}
             className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 hover:text-emerald-700 transition-colors whitespace-nowrap shrink-0"
           >
-            <span>تشغيل 21 اختباراً أمنياً</span>
+            <span>تشغيل 24 اختباراً أمنياً</span>
             <ArrowLeft className="h-4 w-4" />
           </button>
         </div>

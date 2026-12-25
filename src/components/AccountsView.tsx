@@ -48,7 +48,7 @@ export function AccountsView({
   const [regUser, setRegUser] = useState('');
   const [regName, setRegName] = useState('');
   const [regPw, setRegPw] = useState('');
-  const [regKdf, setRegKdf] = useState<KdfProfileId>('interactive');
+  const [regKdf, setRegKdf] = useState<KdfProfileId>('standard');
   const [regSuite, setRegSuite] = useState<CipherSuiteId>('cascade-aes256gcmsiv-xchacha20poly1305');
   const [newRecoveryKey, setNewRecoveryKey] = useState<string | null>(null);
   const [copiedRec, setCopiedRec] = useState(false);
@@ -390,6 +390,9 @@ export function AccountsView({
                   </option>
                 ))}
               </select>
+              <span className="block text-[11px] leading-relaxed text-slate-500">
+                القياسي (64 MiB) يوفّر مقاومة أقوى ضد التخمين ويستغرق نحو 0.5–2 ثانية؛ التفاعلي (16 MiB) أسرع للتجربة؛ أقصى مقاومة (128 MiB) أبطأ عمداً.
+              </span>
             </label>
 
             <label className="block space-y-1.5">

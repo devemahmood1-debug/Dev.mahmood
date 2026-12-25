@@ -16,7 +16,7 @@ interface BackupViewProps {
 
 export function BackupView({ core, onVaultUpdated, notify }: BackupViewProps) {
   const [exportPass, setExportPass] = useState('');
-  const [exportProfile, setExportProfile] = useState<KdfProfileId>('interactive');
+  const [exportProfile, setExportProfile] = useState<KdfProfileId>('standard');
   const [importPass, setImportPass] = useState('');
   const [importJson, setImportJson] = useState('');
   const [ownerUser, setOwnerUser] = useState('');
@@ -104,9 +104,9 @@ export function BackupView({ core, onVaultUpdated, notify }: BackupViewProps) {
             onChange={(e) => setExportProfile(e.target.value as KdfProfileId)}
             className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
           >
-            <option value="interactive">تفاعلي (16 MiB)</option>
-            <option value="standard">قياسي قوي (64 MiB)</option>
-            <option value="paranoid">أقصى مقاومة (128 MiB)</option>
+            <option value="interactive">تفاعلي (16 MiB · الأسرع للتجربة)</option>
+            <option value="standard">قياسي قوي (64 MiB · موصى به افتراضياً)</option>
+            <option value="paranoid">أقصى مقاومة (128 MiB · أبطأ عمداً ضد التخمين)</option>
           </select>
         </label>
         <button

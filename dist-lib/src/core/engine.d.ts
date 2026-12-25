@@ -133,7 +133,9 @@ export declare class HisnCore {
         account: AccountSummary;
         manifestVersion: number;
     }>;
-    deleteAccount(username: string, password: string, totpCode?: string): Promise<void>;
+    deleteAccount(username: string, password: string, totpCode?: string, ownerAuth?: AuthorityCredentials): Promise<{
+        manifestVersion: number | null;
+    }>;
     exportBackup(passphrase: string, profile?: KdfProfileId): Promise<BackupBundle>;
     importBackup(bundle: BackupBundle, passphrase: string, ownerAuth?: AuthorityCredentials): Promise<VaultState>;
     /**

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { StorageAdapter, VaultState } from './types.ts';
+import { HisnError, StorageAdapter, VaultState } from './types.ts';
 
 function cloneState<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -63,8 +63,10 @@ function getDbMutex(dbName: string): AsyncMutex {
 }
 
 /**
- * Browser-local IndexedDB storage adapter with per-database async transaction serialization
- * (plus Web Locks API when available for cross-tab safety).
+ * Browser-local IndexedDB storage adapter with:
+ * - Full transaction commit waiting (`tx.oncomplete` / `tx.onerror` / `tx.onabort`)
+ * - Strict schema validation (never silently returns `null` for an unknown/corrupt vault!)
+ * - Per-database async transaction serialization (plus Web Locks API for cross-tab safety)
  */
 export class IndexedDbStorageAdapter implements StorageAdapter {
   private readonly dbName: string;
@@ -86,21 +88,50 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error ?? new Error('Failed to open IndexedDB'));
+      req.onblocked = () => reject(new Error('IndexedDB open request was blocked by another tab'));
     });
   }
 
   async read(): Promise<VaultState | null> {
     const db = await this.openDb();
     try {
-      return await new Promise((resolve, reject) => {
+      return await new Promise<VaultState | null>((resolve, reject) => {
         const tx = db.transaction(this.storeName, 'readonly');
         const store = tx.objectStore(this.storeName);
         const req = store.get(this.key);
-        req.onsuccess = () => {
-          const val = req.result as VaultState | undefined;
-          resolve(val && val.schema === 'hisn-vault/v3' ? val : null);
+        let value: unknown = undefined;
+        let hasError = false;
+
+        const fail = (err: unknown) => {
+          if (hasError) return;
+          hasError = true;
+          reject(err);
         };
-        req.onerror = () => reject(req.error ?? new Error('Failed to read vault'));
+
+        req.onsuccess = () => {
+          value = req.result;
+        };
+        req.onerror = () => fail(req.error ?? new Error('Failed to read vault from IndexedDB'));
+        tx.onerror = () => fail(tx.error ?? new Error('IndexedDB read transaction failed'));
+        tx.onabort = () => fail(tx.error ?? new Error('IndexedDB read transaction aborted'));
+        tx.oncomplete = () => {
+          if (hasError) return;
+          if (value === undefined) {
+            resolve(null);
+            return;
+          }
+          const parsed = value as Partial<VaultState> | null;
+          if (!parsed || typeof parsed !== 'object' || parsed.schema !== 'hisn-vault/v3') {
+            reject(
+              new HisnError(
+                'CRYPTO_INTEGRITY',
+                'بيانات الخزنة في IndexedDB تالفة أو بإصدار غير متوافق مع v3. تم إيقاف القراءة لمنع استبدال البيانات القديمة.',
+              ),
+            );
+            return;
+          }
+          resolve(parsed as VaultState);
+        };
       });
     } finally {
       db.close();
@@ -114,8 +145,20 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
         const tx = db.transaction(this.storeName, 'readwrite');
         const store = tx.objectStore(this.storeName);
         const req = store.put(cloneState(state), this.key);
-        req.onsuccess = () => resolve();
-        req.onerror = () => reject(req.error ?? new Error('Failed to write vault'));
+        let hasError = false;
+
+        const fail = (err: unknown) => {
+          if (hasError) return;
+          hasError = true;
+          reject(err);
+        };
+
+        req.onerror = () => fail(req.error ?? new Error('Failed to enqueue vault write in IndexedDB'));
+        tx.onerror = () => fail(tx.error ?? new Error('IndexedDB write transaction failed'));
+        tx.onabort = () => fail(tx.error ?? new Error('IndexedDB write transaction aborted'));
+        tx.oncomplete = () => {
+          if (!hasError) resolve();
+        };
       });
     } finally {
       db.close();
@@ -129,8 +172,20 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
         const tx = db.transaction(this.storeName, 'readwrite');
         const store = tx.objectStore(this.storeName);
         const req = store.delete(this.key);
-        req.onsuccess = () => resolve();
-        req.onerror = () => reject(req.error ?? new Error('Failed to clear vault'));
+        let hasError = false;
+
+        const fail = (err: unknown) => {
+          if (hasError) return;
+          hasError = true;
+          reject(err);
+        };
+
+        req.onerror = () => fail(req.error ?? new Error('Failed to enqueue vault delete in IndexedDB'));
+        tx.onerror = () => fail(tx.error ?? new Error('IndexedDB clear transaction failed'));
+        tx.onabort = () => fail(tx.error ?? new Error('IndexedDB clear transaction aborted'));
+        tx.oncomplete = () => {
+          if (!hasError) resolve();
+        };
       });
     } finally {
       db.close();
