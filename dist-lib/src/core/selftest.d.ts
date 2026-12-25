@@ -4,8 +4,8 @@
  */
 import { SelfTestResult } from './types.ts';
 /**
- * Executes 24 real cryptographic & attack-resistance verification tests in an isolated memory vault,
- * covering every core cipher, PQ primitive, KDF bounds, and all v2/v3 security hardening fixes.
- * (Cross-process live-PID lockfile race protection is verified separately in Node against FileStorageAdapter.)
+ * Executes 39 real cryptographic & attack-resistance verification tests in isolated memory vaults,
+ * covering every core cipher, PQ primitive, KDF bounds, and all P0/P1 HISN 2.0 security hardening fixes.
+ * (FileStorageAdapter symlink/size-cap/multi-process locking & IndexedDB tests live in tests/integration.mjs.)
  */
 export declare function runSecuritySelfTests(): Promise<SelfTestResult[]>;

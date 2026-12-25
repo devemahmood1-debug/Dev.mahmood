@@ -58,9 +58,12 @@ export function AccountsView({
   const [loginPw, setLoginPw] = useState('');
   const [loginTotp, setLoginTotp] = useState('');
 
-  // Session verification
+  // Session verification & signed revocation
   const [tokenInput, setTokenInput] = useState('');
   const [verifiedInfo, setVerifiedInfo] = useState<VerifiedSession | null>(null);
+  const [revokeUser, setRevokeUser] = useState('');
+  const [revokePw, setRevokePw] = useState('');
+  const [revokeTotp, setRevokeTotp] = useState('');
 
   // Manage (password change / recovery / TOTP / role)
   const [mgUser, setMgUser] = useState('');
@@ -146,13 +149,23 @@ export function AccountsView({
   const handleRevoke = async () => {
     const target = tokenInput.trim() || activeToken || '';
     if (!target) return;
+    if (!revokeUser.trim() || !revokePw) {
+      notify('err', 'أدخل اسم المستخدم وكلمة المرور لصاحب الجلسة أو المالك الجذري لتوقيع حدث TOKEN_REVOKED.');
+      return;
+    }
     setBusy(true);
     try {
-      await core.revokeToken(target);
+      await core.revokeToken(target, {
+        username: revokeUser.trim(),
+        password: revokePw,
+        totpCode: revokeTotp.trim() || undefined,
+      });
       if (target === activeToken) onSessionChange(null);
       setVerifiedInfo(null);
+      setRevokePw('');
+      setRevokeTotp('');
       await onVaultUpdated();
-      notify('ok', 'تم إلغاء رمز الجلسة فوراً وإضافته لقائمة الإبطال.');
+      notify('ok', 'تم إلغاء رمز الجلسة وتوقيع حدث TOKEN_REVOKED وتحديث نقطة تثبيت التدقيق.');
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'تعذر إلغاء الرمز.');
     } finally {
@@ -492,6 +505,38 @@ export function AccountsView({
             placeholder="hisn1.<payload>.<ed25519>.<mldsa87>"
             className="w-full rounded-lg border border-slate-300 p-3 font-mono text-xs focus:border-slate-900 focus:outline-none"
           />
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
+            <p className="text-xs text-slate-600">
+              لإلغاء الرمز وتوقيع حدث <span className="font-mono">TOKEN_REVOKED</span> وتحديث نقطة تثبيت التدقيق، أدخل بيانات صاحب الجلسة أو المالك الجذري:
+            </p>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <input
+                type="text"
+                dir="ltr"
+                value={revokeUser}
+                onChange={(e) => setRevokeUser(e.target.value)}
+                placeholder="username"
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono focus:border-slate-900 focus:outline-none"
+              />
+              <input
+                type="password"
+                dir="ltr"
+                value={revokePw}
+                onChange={(e) => setRevokePw(e.target.value)}
+                placeholder="password"
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono focus:border-slate-900 focus:outline-none"
+              />
+              <input
+                type="text"
+                dir="ltr"
+                maxLength={6}
+                value={revokeTotp}
+                onChange={(e) => setRevokeTotp(e.target.value)}
+                placeholder="TOTP (إن وُجد)"
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
@@ -507,7 +552,7 @@ export function AccountsView({
               onClick={handleRevoke}
               className="rounded-lg border border-red-300 bg-white px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50"
             >
-              إلغاء الرمز فوراً
+              إلغاء الرمز وتوقيع الإبطال
             </button>
           </div>
           {verifiedInfo && (

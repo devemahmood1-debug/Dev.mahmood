@@ -2,12 +2,19 @@
  * @license
  * SPDX-License-Identifier: MIT
  */
-import { KDF_PROFILES, assessPassword, assertValidKdfParams, base64UrlToBytes, buildOtpAuthUri, bytesToBase64Url, bytesToUtf8, constantTimeEqual, decryptEnvelope, deriveDekSubkeys, derivePasswordKeys, encryptEnvelope, expandDomainKeys, generateHybridIdentityKeys, generateRecoveryKey, generateTotpSecret, hybridKemDecapsulate, hybridKemEncapsulate, hybridSign, hybridVerify, keyFingerprint, parseRecoveryKey, randomBytes, rootOwnerFingerprint, sha512Base64Url, utf8ToBytes, uuidV4, verifyTotpCode, zeroize, } from './crypto.js';
+import { KDF_PROFILES, assessPassword, assertValidKdfParams, base64UrlToBytes, buildOtpAuthUri, bytesToBase64Url, bytesToUtf8, constantTimeEqual, decryptEnvelope, deriveDekSubkeys, derivePasswordKeys, encryptEnvelope, expandDomainKeys, generateHybridIdentityKeys, generateRecoveryKey, generateTotpSecret, hybridSign, hybridVerify, keyFingerprint, parseRecoveryKey, randomBytes, rootOwnerFingerprint, sha512Base64Url, utf8ToBytes, uuidV4, zeroize, } from './crypto.js';
 import { HisnError, ROLE_PERMISSIONS, } from './types.js';
-import { appendAuditEntry, buildAuditExportReport, verifyAuditLogState, } from './audit.js';
+import { appendAuditEntry, buildAuditExportReport, verifyAuditLogState, } from './audit/audit-engine.js';
+import { SessionEngine } from './authentication/session-engine.js';
+import { TotpEngine } from './authentication/totp-engine.js';
+import { PermissionEngine } from './authorization/permission-engine.js';
+import { PolicyEngine } from './authorization/policy-engine.js';
 import { buildSecurityHealthReport } from './health.js';
-import { PolicyEngine } from './policy.js';
-import { pruneRevokedTokens, validateSessionClaims, validateTokenFormat, validateVaultStateSchema, } from './validation.js';
+import { normalizeDeviceId } from './identity/identity-validator.js';
+import { IntegrityEngine } from './integrity/integrity-engine.js';
+import { KeyManager } from './keys/key-manager.js';
+import { VaultEngine } from './vault/vault-engine.js';
+import { CRYPTO_KEY_LENGTHS, pruneRevokedTokens, validateVaultStateSchema, } from './validation.js';
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
 const MAX_SECRET_KEY_LEN = 128;
@@ -107,6 +114,12 @@ export class HisnCore {
     expectedRootFingerprint;
     minManifestVersion;
     policy = new PolicyEngine();
+    permissionEngine = new PermissionEngine(this.policy);
+    sessionEngine = new SessionEngine();
+    totpEngine = new TotpEngine();
+    keyManager = new KeyManager();
+    vaultEngine = new VaultEngine();
+    integrityEngine = new IntegrityEngine();
     constructor(options) {
         this.storage = options.storage;
         this.defaultKdfProfile = options.defaultKdfProfile ?? 'standard';
@@ -466,7 +479,7 @@ export class HisnCore {
      * CRITICAL FIX #2: TOTP enforcement depends SOLELY on encrypted `payload.totpSecret`
      * and encrypted `payload.totpLastStepUsed` — NEVER on unprotected `record.totp.enabled`!
      */
-    async authenticateAndUnlock(state, rawUsername, password, totpCode, nowMs) {
+    async authenticateAndUnlock(state, rawUsername, password, totpCode, nowMs, deviceProof) {
         const dummyKdf = KDF_PROFILES[state.defaultKdfProfile] ?? KDF_PROFILES.standard;
         let username;
         try {
@@ -505,15 +518,10 @@ export class HisnCore {
         try {
             const payload = this.decryptAndVerifyPayload(state, dek, record);
             // CRITICAL FIX #2: check encrypted payload.totpSecret ALONE (ignore record.totp.enabled!)
-            if (payload.totpSecret) {
-                if (!totpCode || !totpCode.trim()) {
-                    throw new HisnError('TOTP_REQUIRED', 'يرجى إدخال رمز التحقق الثنائي (TOTP) المكون من 6 أرقام.');
-                }
-                const encryptedLastStep = typeof payload.totpLastStepUsed === 'number' && Number.isInteger(payload.totpLastStepUsed)
-                    ? payload.totpLastStepUsed
-                    : -1;
-                const check = verifyTotpCode(payload.totpSecret, totpCode, encryptedLastStep, nowMs);
-                if (!check.valid) {
+            const totpCheck = this.totpEngine.verifyIfEnabled(payload, totpCode, nowMs);
+            let mfaVerified = false;
+            if (totpCheck.required) {
+                if (!totpCheck.valid) {
                     const lockedNow = this.recordFailureAndMaybeLock(state, record, 'bad_or_replayed_totp', nowMs);
                     await this.storage.write(state);
                     if (lockedNow) {
@@ -522,50 +530,68 @@ export class HisnCore {
                     throw new HisnError('TOTP_INVALID', 'رمز التحقق الثنائي غير صحيح أو سبق استخدامه.');
                 }
                 // Persist replay-protection counter SOLELY inside encrypted payload; never rely on or leak via plaintext record.totp.lastStepUsed
-                payload.totpLastStepUsed = check.matchedStep;
+                payload.totpLastStepUsed = totpCheck.matchedStep;
                 record.totp.enabled = true;
                 record.totp.lastStepUsed = -1;
                 record.encryptedPayload = this.encryptPayload(dek, payload, record.id, record.encryptedPayload.suite);
+                mfaVerified = true;
+            }
+            let verifiedDeviceId;
+            if (deviceProof) {
+                verifiedDeviceId = this.sessionEngine.verifyDeviceProof(state, record, payload, deviceProof, Math.floor(nowMs / 1000));
             }
             record.failedAttempts = 0;
             record.lockedUntil = null;
             record.updatedAt = new Date(nowMs).toISOString();
             const edSecret = base64UrlToBytes(payload.ed25519SecretKey);
             const pqSecret = base64UrlToBytes(payload.mlDsa87SecretKey);
-            return { record, dek, payload, edSecret, pqSecret };
+            return { record, dek, payload, edSecret, pqSecret, mfaVerified, verifiedDeviceId };
         }
         catch (err) {
             zeroize(dek);
             throw err;
         }
     }
-    issueToken(state, record, payload, ttlSeconds = DEFAULT_TOKEN_TTL_SECONDS) {
-        const nowSec = Math.floor(Date.now() / 1000);
-        const safeTtl = Math.min(Math.max(60, Math.floor(ttlSeconds)), 86400 * 7);
-        const claims = {
-            v: 1,
-            iss: state.vaultId,
-            jti: uuidV4(),
-            sub: record.id,
-            username: record.username,
-            role: record.role,
-            permissions: [...ROLE_PERMISSIONS[record.role]],
-            tokenVersion: record.tokenVersion,
-            iat: nowSec,
-            exp: nowSec + safeTtl,
-        };
-        const bodyB64 = bytesToBase64Url(utf8ToBytes(JSON.stringify(claims)));
-        const signingInput = utf8ToBytes(`hisn1.${bodyB64}`);
-        const edSecret = base64UrlToBytes(payload.ed25519SecretKey);
-        const pqSecret = base64UrlToBytes(payload.mlDsa87SecretKey);
-        try {
-            const sigs = hybridSign(signingInput, edSecret, pqSecret);
-            const token = `hisn1.${bodyB64}.${bytesToBase64Url(sigs.ed25519Sig)}.${bytesToBase64Url(sigs.mlDsa87Sig)}`;
-            return { token, claims };
+    /**
+     * Unified Authorization Gate enforced inside the core for ALL vault data operations.
+     * Uses ONLY verified `mfaVerified` and proof-verified `verifiedDeviceId` — never caller claims.
+     * Enforces `PENDING_OWNER_APPROVAL` by requiring a valid, single-use, owner-signed approval token.
+     */
+    authorizeUnlockedOrThrow(state, unlocked, permission, context) {
+        const decision = this.permissionEngine.evaluate({
+            accountId: unlocked.record.id,
+            username: unlocked.record.username,
+            role: unlocked.record.role,
+            permission,
+            resource: context?.resource,
+            action: context?.action,
+            deviceId: unlocked.verifiedDeviceId,
+            mfaAuthenticated: unlocked.mfaVerified,
+        });
+        if (decision.status === 'ALLOW') {
+            return;
         }
-        finally {
-            zeroize(edSecret, pqSecret);
+        if (decision.status === 'PENDING_OWNER_APPROVAL') {
+            if (!context?.ownerApproval) {
+                throw new HisnError('APPROVAL_REQUIRED', decision.reason);
+            }
+            const approval = this.permissionEngine.verifyAndConsumeOwnerApproval(state, context.ownerApproval, {
+                requesterId: unlocked.record.id,
+                permission,
+                resource: context.resource,
+                action: context.action,
+            });
+            this.appendAudit(state, 'OWNER_APPROVAL_USED', unlocked.record.id, `approvalId=${approval.approvalId} perm=${permission}`, { ed25519Secret: unlocked.edSecret, mlDsa87Secret: unlocked.pqSecret });
+            return;
         }
+        throw new HisnError('FORBIDDEN', decision.reason);
+    }
+    issueToken(state, record, payload, ttlSeconds = DEFAULT_TOKEN_TTL_SECONDS, options) {
+        return this.sessionEngine.issueToken(state, record, payload, {
+            ttlSeconds,
+            mfaVerified: options?.mfaVerified,
+            verifiedDeviceId: options?.verifiedDeviceId,
+        });
     }
     async register(input) {
         return this.storage.withLock(async () => {
@@ -733,14 +759,17 @@ export class HisnCore {
             const state = await this.ensureStateUnlocked();
             const nowMs = Date.now();
             pruneRevokedTokens(state.revokedTokenIds, Math.floor(nowMs / 1000));
-            const unlocked = await this.authenticateAndUnlock(state, input.username, input.password, input.totpCode, nowMs);
+            const unlocked = await this.authenticateAndUnlock(state, input.username, input.password, input.totpCode, nowMs, input.deviceProof);
             try {
-                this.appendAudit(state, 'LOGIN_SUCCESS', unlocked.record.id, `username=${unlocked.record.username}`, {
+                this.appendAudit(state, 'LOGIN_SUCCESS', unlocked.record.id, `username=${unlocked.record.username} mfa=${unlocked.mfaVerified ? 1 : 0}${unlocked.verifiedDeviceId ? ` device=${unlocked.verifiedDeviceId}` : ''}`, {
                     ed25519Secret: unlocked.edSecret,
                     mlDsa87Secret: unlocked.pqSecret,
                 });
                 await this.storage.write(state);
-                const { token, claims } = this.issueToken(state, unlocked.record, unlocked.payload, input.ttlSeconds);
+                const { token, claims } = this.issueToken(state, unlocked.record, unlocked.payload, input.ttlSeconds, {
+                    mfaVerified: unlocked.mfaVerified,
+                    verifiedDeviceId: unlocked.verifiedDeviceId,
+                });
                 return {
                     account: toSummary(unlocked.record),
                     sessionToken: token,
@@ -752,21 +781,96 @@ export class HisnCore {
             }
         });
     }
-    async verifyToken(token, requiredPermission) {
+    /**
+     * Enrolls a trusted device Ed25519 public key inside the account's encrypted payload.
+     * Subsequent logins may present an Ed25519 `deviceProof` to bind `claims.deviceId` cryptographically.
+     */
+    async registerDevice(username, password, deviceId, deviceEd25519PublicBase64Url, totpCode) {
+        const safeDeviceId = normalizeDeviceId(deviceId);
+        const pubBytes = base64UrlToBytes(deviceEd25519PublicBase64Url);
+        if (pubBytes.length !== CRYPTO_KEY_LENGTHS.ed25519Public) {
+            throw new HisnError('INVALID_INPUT', 'طول مفتاح الجهاز العام (Ed25519) غير صالح.');
+        }
+        return this.storage.withLock(async () => {
+            const state = await this.ensureStateUnlocked();
+            const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
+            try {
+                if (!unlocked.payload.trustedDevices)
+                    unlocked.payload.trustedDevices = {};
+                unlocked.payload.trustedDevices[safeDeviceId] = deviceEd25519PublicBase64Url;
+                unlocked.record.encryptedPayload = this.encryptPayload(unlocked.dek, unlocked.payload, unlocked.record.id, unlocked.record.encryptedPayload.suite);
+                this.appendAudit(state, 'DEVICE_REGISTERED', unlocked.record.id, `device=${safeDeviceId}`, {
+                    ed25519Secret: unlocked.edSecret,
+                    mlDsa87Secret: unlocked.pqSecret,
+                });
+                await this.storage.write(state);
+                return { deviceId: safeDeviceId };
+            }
+            finally {
+                this.disposeUnlocked(unlocked);
+            }
+        });
+    }
+    async revokeDevice(username, password, deviceId, totpCode) {
+        const safeDeviceId = normalizeDeviceId(deviceId);
+        await this.storage.withLock(async () => {
+            const state = await this.ensureStateUnlocked();
+            const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
+            try {
+                if (unlocked.payload.trustedDevices && Object.hasOwn(unlocked.payload.trustedDevices, safeDeviceId)) {
+                    delete unlocked.payload.trustedDevices[safeDeviceId];
+                }
+                unlocked.record.encryptedPayload = this.encryptPayload(unlocked.dek, unlocked.payload, unlocked.record.id, unlocked.record.encryptedPayload.suite);
+                this.appendAudit(state, 'DEVICE_REVOKED', unlocked.record.id, `device=${safeDeviceId}`, {
+                    ed25519Secret: unlocked.edSecret,
+                    mlDsa87Secret: unlocked.pqSecret,
+                });
+                await this.storage.write(state);
+            }
+            finally {
+                this.disposeUnlocked(unlocked);
+            }
+        });
+    }
+    /**
+     * Issues a hybrid-signed, single-use OwnerApprovalToken strictly bound to a requester, permission,
+     * resource, action, and short expiry window (max 15 min).
+     */
+    async issueOwnerApproval(ownerAuth, request) {
+        return this.storage.withLock(async () => {
+            const state = await this.ensureStateUnlocked();
+            const owner = await this.authenticateAndUnlock(state, ownerAuth.username, ownerAuth.password, ownerAuth.totpCode, Date.now());
+            try {
+                if (owner.record.id !== state.rootOwnerId || owner.record.role !== 'owner') {
+                    throw new HisnError('FORBIDDEN', 'فقط المالك الجذري للخزنة يمكنه إصدار موافقات العمليات.');
+                }
+                const target = this.getAccountByUsername(state, normalizeUsername(request.requesterUsername));
+                if (!target) {
+                    throw new HisnError('NOT_FOUND', 'الحساب طالب الموافقة غير موجود.');
+                }
+                const approval = this.permissionEngine.issueOwnerApproval(state, owner.record.id, { ed25519Secret: owner.edSecret, mlDsa87Secret: owner.pqSecret }, {
+                    requesterId: target.id,
+                    permission: request.permission,
+                    resource: request.resource,
+                    action: request.action,
+                    ttlSeconds: request.ttlSeconds,
+                });
+                this.appendAudit(state, 'OWNER_APPROVAL_ISSUED', owner.record.id, `approvalId=${approval.approvalId} target=${target.id} perm=${request.permission}`, { ed25519Secret: owner.edSecret, mlDsa87Secret: owner.pqSecret });
+                await this.storage.write(state);
+                return approval;
+            }
+            finally {
+                this.disposeUnlocked(owner);
+            }
+        });
+    }
+    async verifyToken(token, requiredPermission, context) {
         const state = await this.storage.read();
         if (!state) {
             throw new HisnError('TOKEN_INVALID', 'الخزنة غير مهيّأة.');
         }
-        const [, bodyB64, edSigB64, pqSigB64] = validateTokenFormat(token);
-        let rawClaims;
-        try {
-            rawClaims = JSON.parse(bytesToUtf8(base64UrlToBytes(bodyB64)));
-        }
-        catch {
-            throw new HisnError('TOKEN_INVALID', 'محتوى رمز الجلسة تالف.');
-        }
         const nowSec = Math.floor(Date.now() / 1000);
-        const claims = validateSessionClaims(rawClaims, state.vaultId, nowSec);
+        const { bodyB64, edSigB64, pqSigB64, claims } = this.sessionEngine.parseAndValidate(token, state.vaultId, nowSec);
         if (Object.hasOwn(state.revokedTokenIds, claims.jti)) {
             throw new HisnError('TOKEN_INVALID', 'تم إلغاء رمز الجلسة هذا.');
         }
@@ -779,18 +883,44 @@ export class HisnCore {
         }
         // Verifies manifest signature, minManifestVersion, root pin, AND account grant / selfCert!
         this.assertAccountIdentityValid(state, record);
-        const signingInput = utf8ToBytes(`hisn1.${bodyB64}`);
-        const verified = hybridVerify(signingInput, base64UrlToBytes(edSigB64), base64UrlToBytes(pqSigB64), base64UrlToBytes(record.publicKeys.ed25519), base64UrlToBytes(record.publicKeys.mlDsa87));
-        if (!verified.ed25519 || !verified.mlDsa87) {
+        if (!this.sessionEngine.verifyHybridSignatures(bodyB64, edSigB64, pqSigB64, record)) {
             throw new HisnError('TOKEN_INVALID', 'فشل التحقق من التوقيع الرقمي الهجين (Ed25519 + ML-DSA-87).');
         }
         const currentPermissions = ROLE_PERMISSIONS[record.role];
-        if (requiredPermission && !currentPermissions.includes(requiredPermission)) {
-            throw new HisnError('FORBIDDEN', 'لا يملك هذا الحساب الصلاحية المطلوبة.');
+        // P0 FIX: Always route requiredPermission through PolicyEngine (ABAC + MFA + device + deny overrides + owner approval)
+        if (requiredPermission) {
+            const decision = this.permissionEngine.evaluate({
+                accountId: record.id,
+                username: record.username,
+                role: record.role,
+                permission: requiredPermission,
+                resource: context?.resource,
+                action: context?.action,
+                deviceId: claims.deviceId,
+                mfaAuthenticated: claims.mfa === true,
+            });
+            if (decision.status === 'PENDING_OWNER_APPROVAL') {
+                if (!context?.ownerApproval) {
+                    throw new HisnError('APPROVAL_REQUIRED', decision.reason);
+                }
+                await this.storage.withLock(async () => {
+                    const lockedState = await this.ensureStateUnlocked();
+                    this.permissionEngine.verifyAndConsumeOwnerApproval(lockedState, context.ownerApproval, {
+                        requesterId: record.id,
+                        permission: requiredPermission,
+                        resource: context.resource,
+                        action: context.action,
+                    });
+                    await this.storage.write(lockedState);
+                });
+            }
+            else if (decision.status !== 'ALLOW') {
+                throw new HisnError('FORBIDDEN', decision.reason);
+            }
         }
         return {
             valid: true,
-            claims: { ...claims, role: record.role, permissions: [...currentPermissions] },
+            claims: { ...claims, mfa: claims.mfa === true, role: record.role, permissions: [...currentPermissions] },
             account: toSummary(record),
             signaturesVerified: { ed25519: true, mlDsa87: true },
             manifestVerified: true,
@@ -798,19 +928,20 @@ export class HisnCore {
         };
     }
     /**
-     * Evaluates RBAC + ABAC authorization policy (strict Default Deny) against a verified session token.
+     * P0 FIX: Extracts `mfaAuthenticated` and `deviceId` EXCLUSIVELY from verified, hybrid-signed
+     * `SessionClaims`. Callers can no longer spoof MFA or device identity via arguments!
      */
     async checkPermission(token, permission, context) {
         const verified = await this.verifyToken(token);
-        return this.policy.evaluate({
+        return this.permissionEngine.evaluate({
             accountId: verified.account.id,
             username: verified.account.username,
             role: verified.account.role,
             permission,
             resource: context?.resource,
             action: context?.action,
-            deviceId: context?.deviceId,
-            mfaAuthenticated: context?.mfaAuthenticated,
+            deviceId: verified.claims.deviceId,
+            mfaAuthenticated: verified.claims.mfa === true,
         });
     }
     addPolicy(policy) {
@@ -820,39 +951,46 @@ export class HisnCore {
         return this.policy.removePolicy(policyId);
     }
     /**
-     * P0 FIX: Verifies token format, strict claims schema, account identity, and BOTH hybrid signatures
-     * BEFORE adding `jti` to `revokedTokenIds`. Also prunes expired entries and caps list size.
+     * P0/P1 FIX:
+     * - Verifies token format, strict claims schema, account identity, and BOTH hybrid signatures BEFORE revoking.
+     * - Requires verified `signerAuth` (token owner or root owner) so `TOKEN_REVOKED` is ALWAYS hybrid-signed
+     *   and `auditCheckpoint` is immediately updated!
+     * - Fails closed via `pruneRevokedTokens(..., { reserveSlot: true })` so unexpired revocations are NEVER evicted.
      */
-    async revokeToken(token) {
+    async revokeToken(token, signerAuth) {
+        if (!signerAuth) {
+            throw new HisnError('AUTH_FAILED', 'يتطلب إبطال الرمز مصادقة صاحب الجلسة أو المالك الجذري لتوقيع حدث TOKEN_REVOKED وتحديث نقطة التثبيت.');
+        }
         await this.storage.withLock(async () => {
             const state = await this.storage.read();
             if (!state) {
                 throw new HisnError('TOKEN_INVALID', 'الخزنة غير مهيّأة.');
             }
-            const [, bodyB64, edSigB64, pqSigB64] = validateTokenFormat(token);
-            let rawClaims;
-            try {
-                rawClaims = JSON.parse(bytesToUtf8(base64UrlToBytes(bodyB64)));
-            }
-            catch {
-                throw new HisnError('TOKEN_INVALID', 'محتوى رمز الجلسة تالف.');
-            }
             const nowSec = Math.floor(Date.now() / 1000);
-            const claims = validateSessionClaims(rawClaims, state.vaultId, nowSec, { allowExpired: false });
+            const { bodyB64, edSigB64, pqSigB64, claims } = this.sessionEngine.parseAndValidate(token, state.vaultId, nowSec, { allowExpired: false });
             const record = this.getAccountById(state, claims.sub);
             if (!record || record.username !== claims.username) {
                 throw new HisnError('TOKEN_INVALID', 'الحساب المرتبط برمز الجلسة غير موجود أو غير متطابق.');
             }
             this.assertAccountIdentityValid(state, record);
-            const signingInput = utf8ToBytes(`hisn1.${bodyB64}`);
-            const verified = hybridVerify(signingInput, base64UrlToBytes(edSigB64), base64UrlToBytes(pqSigB64), base64UrlToBytes(record.publicKeys.ed25519), base64UrlToBytes(record.publicKeys.mlDsa87));
-            if (!verified.ed25519 || !verified.mlDsa87) {
+            if (!this.sessionEngine.verifyHybridSignatures(bodyB64, edSigB64, pqSigB64, record)) {
                 throw new HisnError('TOKEN_INVALID', 'لا يمكن إلغاء رمز جلسة بتوقيع هجين غير صالح.');
             }
-            pruneRevokedTokens(state.revokedTokenIds, nowSec);
-            state.revokedTokenIds[claims.jti] = claims.exp;
-            this.appendAudit(state, 'TOKEN_REVOKED', claims.sub, `jti=${claims.jti.slice(0, 8)}`);
-            await this.storage.write(state);
+            const signer = await this.authenticateAndUnlock(state, signerAuth.username, signerAuth.password, signerAuth.totpCode, Date.now());
+            try {
+                const isSelf = signer.record.id === record.id;
+                const isRootOwner = signer.record.id === state.rootOwnerId && signer.record.role === 'owner';
+                if (!isSelf && !isRootOwner) {
+                    throw new HisnError('FORBIDDEN', 'فقط صاحب الجلسة أو المالك الجذري يمكنه إبطال هذا الرمز.');
+                }
+                pruneRevokedTokens(state.revokedTokenIds, nowSec, { reserveSlot: true });
+                state.revokedTokenIds[claims.jti] = claims.exp;
+                this.appendAudit(state, 'TOKEN_REVOKED', signer.record.id, `jti=${claims.jti} exp=${claims.exp} sub=${record.id}`, { ed25519Secret: signer.edSecret, mlDsa87Secret: signer.pqSecret });
+                await this.storage.write(state);
+            }
+            finally {
+                this.disposeUnlocked(signer);
+            }
         });
     }
     async listAccounts() {
@@ -936,45 +1074,45 @@ export class HisnCore {
         return state?.auditCheckpoint ? { ...state.auditCheckpoint } : null;
     }
     async verifyVaultIntegrity(externalCheckpoint) {
-        const state = await this.storage.read();
-        if (!state) {
-            return {
-                valid: false,
-                rootFingerprint: null,
-                manifestVersion: null,
-                pinnedMatch: null,
-                manifestValid: false,
-                auditValid: false,
-                issues: ['الخزنة غير مهيّأة.'],
-            };
+        let state;
+        try {
+            state = await this.storage.read();
         }
-        const issues = [];
+        catch (err) {
+            if (err instanceof HisnError && (err.code === 'CRYPTO_INTEGRITY' || err.code === 'CAPACITY_EXCEEDED')) {
+                return {
+                    valid: false,
+                    rootFingerprint: null,
+                    manifestVersion: null,
+                    pinnedMatch: null,
+                    manifestValid: false,
+                    auditValid: false,
+                    issues: [err.message],
+                };
+            }
+            throw err;
+        }
+        if (!state) {
+            return this.integrityEngine.verify(null, { valid: false, reason: null }, { rootFp: null, pinnedMatch: null });
+        }
         const pin = this.verifyRootPin(state);
         const manifest = this.verifyManifestInternal(state);
-        if (!manifest.valid && manifest.reason)
-            issues.push(manifest.reason);
-        const audit = await this.verifyAuditLog(externalCheckpoint);
-        if (!audit.valid && audit.reason)
-            issues.push(audit.reason);
-        return {
-            valid: manifest.valid && audit.valid,
-            rootFingerprint: pin.rootFp,
-            manifestVersion: state.manifest?.version ?? null,
-            pinnedMatch: pin.pinnedMatch,
-            manifestValid: manifest.valid,
-            auditValid: audit.valid,
-            issues,
-        };
+        return this.integrityEngine.verify(state, manifest, pin, externalCheckpoint);
     }
-    async setSecret(username, password, key, value, totpCode) {
+    async setSecret(username, password, key, value, totpCode, options) {
         const safeKey = assertSafeKey(key, 'اسم المفتاح');
         if (safeKey.length > MAX_SECRET_KEY_LEN || typeof value !== 'string' || value.length > MAX_SECRET_VAL_LEN) {
             throw new HisnError('INVALID_INPUT', 'حجم المفتاح أو القيمة يتجاوز الحد المسموح.');
         }
         await this.storage.withLock(async () => {
             const state = await this.ensureStateUnlocked();
-            const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
+            const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now(), options?.deviceProof);
             try {
+                this.authorizeUnlockedOrThrow(state, unlocked, 'vault:write', {
+                    resource: options?.resource ?? `secret:${safeKey}`,
+                    action: options?.action ?? 'write',
+                    ownerApproval: options?.ownerApproval,
+                });
                 unlocked.payload.secrets[safeKey] = value;
                 unlocked.record.encryptedPayload = this.encryptPayload(unlocked.dek, unlocked.payload, unlocked.record.id, unlocked.record.encryptedPayload.suite);
                 this.appendAudit(state, 'SECRET_UPDATED', unlocked.record.id, `key=${safeKey}`, {
@@ -988,12 +1126,17 @@ export class HisnCore {
             }
         });
     }
-    async deleteSecret(username, password, key, totpCode) {
+    async deleteSecret(username, password, key, totpCode, options) {
         const safeKey = assertSafeKey(key, 'اسم المفتاح');
         await this.storage.withLock(async () => {
             const state = await this.ensureStateUnlocked();
-            const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
+            const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now(), options?.deviceProof);
             try {
+                this.authorizeUnlockedOrThrow(state, unlocked, 'vault:write', {
+                    resource: options?.resource ?? `secret:${safeKey}`,
+                    action: options?.action ?? 'delete',
+                    ownerApproval: options?.ownerApproval,
+                });
                 if (Object.hasOwn(unlocked.payload.secrets, safeKey)) {
                     delete unlocked.payload.secrets[safeKey];
                 }
@@ -1009,11 +1152,16 @@ export class HisnCore {
             }
         });
     }
-    async getSecrets(username, password, totpCode) {
+    async getSecrets(username, password, totpCode, options) {
         return this.storage.withLock(async () => {
             const state = await this.ensureStateUnlocked();
-            const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
+            const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now(), options?.deviceProof);
             try {
+                this.authorizeUnlockedOrThrow(state, unlocked, 'vault:read', {
+                    resource: options?.resource ?? 'vault:secrets',
+                    action: options?.action ?? 'read',
+                    ownerApproval: options?.ownerApproval,
+                });
                 await this.storage.write(state);
                 return { ...unlocked.payload.secrets };
             }
@@ -1032,48 +1180,26 @@ export class HisnCore {
             }
             // CRITICAL FIX #3: verify recipient's encryption public keys (manifest OR selfCert) BEFORE sealing!
             this.assertAccountIdentityValid(state, recipient);
-            const enc = hybridKemEncapsulate(base64UrlToBytes(recipient.publicKeys.x25519), base64UrlToBytes(recipient.publicKeys.mlKem1024));
-            const msgBytes = utf8ToBytes(plaintextMessage);
-            try {
-                const envelope = encryptEnvelope(msgBytes, enc.keys, `pq-seal:${recipient.id}`, 'cascade-aes256gcmsiv-xchacha20poly1305');
-                const bundle = {
-                    schema: 'hisn-pq-sealed/v1',
-                    recipientUsername: recipient.username,
-                    recipientId: recipient.id,
-                    ephemeralX25519Public: bytesToBase64Url(enc.ephemeralX25519Public),
-                    mlKem1024Ciphertext: bytesToBase64Url(enc.mlKem1024Ciphertext),
-                    envelope,
-                    createdAt: new Date().toISOString(),
-                };
-                this.appendAudit(state, 'PQ_MESSAGE_SEALED', recipient.id, `recipient=${recipient.username}`);
-                await this.storage.write(state);
-                return bundle;
-            }
-            finally {
-                zeroize(enc.keys.aesSivKey, enc.keys.xchachaKey, msgBytes);
-            }
+            const bundle = this.vaultEngine.sealForRecipient(recipient, plaintextMessage);
+            this.appendAudit(state, 'PQ_MESSAGE_SEALED', recipient.id, `recipient=${recipient.username}`);
+            await this.storage.write(state);
+            return bundle;
         });
     }
-    async unsealMessage(username, password, bundle, totpCode) {
+    async unsealMessage(username, password, bundle, totpCode, options) {
         if (!bundle || bundle.schema !== 'hisn-pq-sealed/v1') {
             throw new HisnError('CRYPTO_INTEGRITY', 'صيغة الرسالة المختومة غير صالحة.');
         }
         return this.storage.withLock(async () => {
             const state = await this.ensureStateUnlocked();
-            const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
-            let xSecret = null;
-            let pqSecret = null;
-            let plainBytes = null;
-            let derived = null;
+            const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now(), options?.deviceProof);
             try {
-                if (unlocked.record.id !== bundle.recipientId) {
-                    throw new HisnError('AUTH_FAILED', 'هذه الرسالة ليست مشفرة لهذا الحساب.');
-                }
-                xSecret = base64UrlToBytes(unlocked.payload.x25519SecretKey);
-                pqSecret = base64UrlToBytes(unlocked.payload.mlKem1024SecretKey);
-                derived = hybridKemDecapsulate(base64UrlToBytes(bundle.ephemeralX25519Public), base64UrlToBytes(bundle.mlKem1024Ciphertext), xSecret, pqSecret);
-                plainBytes = decryptEnvelope(bundle.envelope, derived, `pq-seal:${unlocked.record.id}`);
-                const text = bytesToUtf8(plainBytes);
+                this.authorizeUnlockedOrThrow(state, unlocked, 'vault:read', {
+                    resource: options?.resource ?? 'vault:sealed',
+                    action: options?.action ?? 'unseal',
+                    ownerApproval: options?.ownerApproval,
+                });
+                const text = this.vaultEngine.unsealForAccount(unlocked.record, unlocked.payload, bundle);
                 this.appendAudit(state, 'PQ_MESSAGE_UNSEALED', unlocked.record.id, `recipient=${unlocked.record.username}`, {
                     ed25519Secret: unlocked.edSecret,
                     mlDsa87Secret: unlocked.pqSecret,
@@ -1083,7 +1209,6 @@ export class HisnCore {
             }
             finally {
                 this.disposeUnlocked(unlocked);
-                zeroize(xSecret, pqSecret, plainBytes, derived?.aesSivKey, derived?.xchachaKey);
             }
         });
     }
@@ -1384,7 +1509,23 @@ export class HisnCore {
      * - Verifies both internal and optional external `SignedAuditCheckpoint`.
      */
     async verifyAuditLog(externalCheckpoint) {
-        const state = await this.storage.read();
+        let state;
+        try {
+            state = await this.storage.read();
+        }
+        catch (err) {
+            if (err instanceof HisnError && (err.code === 'CRYPTO_INTEGRITY' || err.code === 'CAPACITY_EXCEEDED')) {
+                return {
+                    valid: false,
+                    totalEntries: 0,
+                    signedEntries: 0,
+                    checkpointVerified: false,
+                    brokenAtIndex: 0,
+                    reason: err.message,
+                };
+            }
+            throw err;
+        }
         return verifyAuditLogState(state, externalCheckpoint);
     }
     /**

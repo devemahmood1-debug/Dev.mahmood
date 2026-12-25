@@ -1,0 +1,335 @@
+/**
+ * @license
+ * SPDX-License-Identifier: MIT
+ *
+ * HISN 2.0 Authorization Policy Engine (RBAC + ABAC).
+ *
+ * Evaluation order (strictly enforced):
+ * 1. Explicit Deny Overrides: any active `deny` policy matching subject + permission + resource + action
+ *    (+ device/mfa when specified on the deny rule) immediately returns `DENY`.
+ * 2. Scoped ABAC Allow Policies: any active `allow` policy whose target (role/account/username/permission/
+ *    resource/action) matches the request is collected.
+ *    - If at least one matching `allow` policy satisfies ALL its constraints (`deviceIds`, `requireMfa`),
+ *      then:
+ *        - If `requireOwnerApproval === true`, returns `{ status: 'PENDING_OWNER_APPROVAL', allowed: false, requiresOwnerApproval: true }`.
+ *        - Otherwise returns `{ status: 'ALLOW', allowed: true, requiresOwnerApproval: false }`.
+ *    - If one or more scoped `allow` policies matched the request target and NONE satisfied their constraints
+ *      (e.g. wrong device or missing MFA), returns `DENY` immediately — NEVER falls back to RBAC!
+ * 3. Built-in RBAC Fallback: ONLY when NO scoped `allow` policy targeted the request at all, checks
+ *    `ROLE_PERMISSIONS[request.role]`.
+ * 4. Strict Default Deny: otherwise returns `{ status: 'DENY', allowed: false }`.
+ *
+ * Immutability guarantee:
+ * Every policy is strictly validated and deep-cloned on `addPolicy()` and `listPolicies()` so callers
+ * can never mutate stored rules after insertion.
+ */
+
+import { AccountRole, HisnError, Permission, ROLE_PERMISSIONS } from '../types.ts';
+
+export type PolicyEffect = 'allow' | 'deny';
+export type AccessDecisionStatus = 'ALLOW' | 'DENY' | 'PENDING_OWNER_APPROVAL';
+
+export interface AbacPolicy {
+  id: string;
+  description?: string;
+  effect: PolicyEffect;
+  /** Optional role filter */
+  roles?: AccountRole[];
+  /** Optional explicit account id filter */
+  accountIds?: string[];
+  /** Optional explicit username filter */
+  usernames?: string[];
+  /** Matches built-in or custom permission strings (supports trailing wildcard e.g. 'vault:*') */
+  permissions?: string[];
+  /** Optional resource filter (e.g. 'vault:finance', supports trailing wildcard) */
+  resources?: string[];
+  /** Optional action filter (e.g. 'read', 'write', 'delete') */
+  actions?: string[];
+  /** Optional trusted device filter (must match verified token deviceId claim) */
+  deviceIds?: string[];
+  /** Requires MFA/TOTP-verified session claim (`claims.mfa === true`) */
+  requireMfa?: boolean;
+  /** Optional ISO expiry timestamp for temporary grants */
+  expiresAt?: string;
+  /** Blocks execution with `PENDING_OWNER_APPROVAL` until a signed single-use owner approval token is presented */
+  requireOwnerApproval?: boolean;
+}
+
+export interface AccessRequest {
+  accountId: string;
+  username: string;
+  role: AccountRole;
+  permission: string;
+  resource?: string;
+  action?: string;
+  /** Must come from verified SessionClaims.deviceId — NEVER directly from caller request body */
+  deviceId?: string;
+  /** Must come from verified SessionClaims.mfa === true — NEVER directly from caller request body */
+  mfaAuthenticated?: boolean;
+  nowMs?: number;
+}
+
+export interface AccessDecision {
+  status: AccessDecisionStatus;
+  allowed: boolean;
+  reason: string;
+  matchedPolicyId: string | null;
+  requiresOwnerApproval: boolean;
+}
+
+const ALLOWED_POLICY_KEYS = new Set([
+  'id',
+  'description',
+  'effect',
+  'roles',
+  'accountIds',
+  'usernames',
+  'permissions',
+  'resources',
+  'actions',
+  'deviceIds',
+  'requireMfa',
+  'expiresAt',
+  'requireOwnerApproval',
+]);
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const VALID_ROLES = new Set<AccountRole>(['owner', 'admin', 'member', 'viewer']);
+
+function cloneStringArray(value: unknown, field: string): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 256 || !value.every((v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 128)) {
+    throw new HisnError('INVALID_INPUT', `حقل السياسة (${field}) يجب أن يكون مصفوفة نصوص غير فارغة.`);
+  }
+  return value.map((v) => v.trim());
+}
+
+function validateAndClonePolicy(raw: AbacPolicy): AbacPolicy {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new HisnError('INVALID_INPUT', 'تعريف السياسة يجب أن يكون كائناً صالحاً.');
+  }
+  for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_KEYS.has(key) || !ALLOWED_POLICY_KEYS.has(key)) {
+      throw new HisnError('INVALID_INPUT', `حقل غير مسموح داخل السياسة: ${key}`);
+    }
+  }
+  if (typeof raw.id !== 'string' || !raw.id.trim() || raw.id.length > 128) {
+    throw new HisnError('INVALID_INPUT', 'معرّف السياسة (id) مطلوب وصالح.');
+  }
+  if (raw.effect !== 'allow' && raw.effect !== 'deny') {
+    throw new HisnError('INVALID_INPUT', 'قيمة effect يجب أن تكون allow أو deny.');
+  }
+  if (raw.description !== undefined && (typeof raw.description !== 'string' || raw.description.length > 512)) {
+    throw new HisnError('INVALID_INPUT', 'وصف السياسة غير صالح.');
+  }
+  if (raw.expiresAt !== undefined && (typeof raw.expiresAt !== 'string' || !Number.isFinite(Date.parse(raw.expiresAt)))) {
+    throw new HisnError('INVALID_INPUT', 'تاريخ انتهاء السياسة (expiresAt) غير صالح.');
+  }
+  if (raw.requireMfa !== undefined && typeof raw.requireMfa !== 'boolean') {
+    throw new HisnError('INVALID_INPUT', 'قيمة requireMfa يجب أن تكون boolean.');
+  }
+  if (raw.requireOwnerApproval !== undefined && typeof raw.requireOwnerApproval !== 'boolean') {
+    throw new HisnError('INVALID_INPUT', 'قيمة requireOwnerApproval يجب أن تكون boolean.');
+  }
+
+  const roles = cloneStringArray(raw.roles, 'roles');
+  if (roles && !roles.every((r) => VALID_ROLES.has(r as AccountRole))) {
+    throw new HisnError('INVALID_INPUT', 'تم تمرير دور غير صالح داخل السياسة.');
+  }
+
+  const cloned: AbacPolicy = {
+    id: raw.id.trim(),
+    effect: raw.effect,
+    ...(raw.description !== undefined ? { description: raw.description } : {}),
+    ...(roles ? { roles: Object.freeze(roles) as unknown as AccountRole[] } : {}),
+    ...(raw.accountIds !== undefined ? { accountIds: Object.freeze(cloneStringArray(raw.accountIds, 'accountIds')!) as unknown as string[] } : {}),
+    ...(raw.usernames !== undefined ? { usernames: Object.freeze(cloneStringArray(raw.usernames, 'usernames')!) as unknown as string[] } : {}),
+    ...(raw.permissions !== undefined ? { permissions: Object.freeze(cloneStringArray(raw.permissions, 'permissions')!) as unknown as string[] } : {}),
+    ...(raw.resources !== undefined ? { resources: Object.freeze(cloneStringArray(raw.resources, 'resources')!) as unknown as string[] } : {}),
+    ...(raw.actions !== undefined ? { actions: Object.freeze(cloneStringArray(raw.actions, 'actions')!) as unknown as string[] } : {}),
+    ...(raw.deviceIds !== undefined ? { deviceIds: Object.freeze(cloneStringArray(raw.deviceIds, 'deviceIds')!) as unknown as string[] } : {}),
+    ...(raw.requireMfa !== undefined ? { requireMfa: raw.requireMfa } : {}),
+    ...(raw.expiresAt !== undefined ? { expiresAt: raw.expiresAt } : {}),
+    ...(raw.requireOwnerApproval !== undefined ? { requireOwnerApproval: raw.requireOwnerApproval } : {}),
+  };
+
+  return Object.freeze(cloned);
+}
+
+function clonePolicyForExport(p: AbacPolicy): AbacPolicy {
+  return {
+    id: p.id,
+    effect: p.effect,
+    ...(p.description !== undefined ? { description: p.description } : {}),
+    ...(p.roles ? { roles: [...p.roles] } : {}),
+    ...(p.accountIds ? { accountIds: [...p.accountIds] } : {}),
+    ...(p.usernames ? { usernames: [...p.usernames] } : {}),
+    ...(p.permissions ? { permissions: [...p.permissions] } : {}),
+    ...(p.resources ? { resources: [...p.resources] } : {}),
+    ...(p.actions ? { actions: [...p.actions] } : {}),
+    ...(p.deviceIds ? { deviceIds: [...p.deviceIds] } : {}),
+    ...(p.requireMfa !== undefined ? { requireMfa: p.requireMfa } : {}),
+    ...(p.expiresAt !== undefined ? { expiresAt: p.expiresAt } : {}),
+    ...(p.requireOwnerApproval !== undefined ? { requireOwnerApproval: p.requireOwnerApproval } : {}),
+  };
+}
+
+function matchesPattern(value: string | undefined, patterns: readonly string[] | undefined): boolean {
+  if (!patterns || patterns.length === 0) return true;
+  if (!value) return false;
+  return patterns.some((p) => {
+    if (p === '*' || p === value) return true;
+    if (p.endsWith('*')) {
+      return value.startsWith(p.slice(0, -1));
+    }
+    return false;
+  });
+}
+
+function matchesPolicyTarget(policy: AbacPolicy, request: AccessRequest): boolean {
+  if (policy.roles && policy.roles.length > 0 && !policy.roles.includes(request.role)) {
+    return false;
+  }
+  if (policy.accountIds && policy.accountIds.length > 0 && !policy.accountIds.includes(request.accountId)) {
+    return false;
+  }
+  if (policy.usernames && policy.usernames.length > 0 && !policy.usernames.includes(request.username)) {
+    return false;
+  }
+  if (!matchesPattern(request.permission, policy.permissions)) {
+    return false;
+  }
+  if (!matchesPattern(request.resource, policy.resources)) {
+    return false;
+  }
+  if (!matchesPattern(request.action, policy.actions)) {
+    return false;
+  }
+  return true;
+}
+
+export class PolicyEngine {
+  private readonly policies = new Map<string, AbacPolicy>();
+
+  addPolicy(policy: AbacPolicy): void {
+    const validated = validateAndClonePolicy(policy);
+    this.policies.set(validated.id, validated);
+  }
+
+  removePolicy(policyId: string): boolean {
+    return this.policies.delete(policyId);
+  }
+
+  listPolicies(): AbacPolicy[] {
+    return [...this.policies.values()].map(clonePolicyForExport);
+  }
+
+  clearPolicies(): void {
+    this.policies.clear();
+  }
+
+  evaluate(request: AccessRequest): AccessDecision {
+    const nowMs = request.nowMs ?? Date.now();
+    const activePolicies = [...this.policies.values()].filter(
+      (p) => !p.expiresAt || Date.parse(p.expiresAt) > nowMs,
+    );
+
+    // Step 1: Explicit Deny Overrides
+    for (const policy of activePolicies) {
+      if (policy.effect !== 'deny') continue;
+      if (!matchesPolicyTarget(policy, request)) continue;
+      if (policy.deviceIds && policy.deviceIds.length > 0) {
+        if (!request.deviceId || !policy.deviceIds.includes(request.deviceId)) continue;
+      }
+      if (policy.requireMfa === true && !request.mfaAuthenticated) continue;
+      return {
+        status: 'DENY',
+        allowed: false,
+        reason: `مرفوض بموجب سياسة المنع (${policy.id}).`,
+        matchedPolicyId: policy.id,
+        requiresOwnerApproval: false,
+      };
+    }
+
+    // Step 2: Scoped ABAC Allow Policies (prevents RBAC fallback when ABAC constrains the target!)
+    const targetedAllows = activePolicies.filter(
+      (p) => p.effect === 'allow' && matchesPolicyTarget(p, request),
+    );
+
+    if (targetedAllows.length > 0) {
+      let satisfied: AbacPolicy | null = null;
+      let firstFailureReason = '';
+      let firstFailurePolicyId: string | null = null;
+
+      for (const policy of targetedAllows) {
+        if (policy.deviceIds && policy.deviceIds.length > 0) {
+          if (!request.deviceId || !policy.deviceIds.includes(request.deviceId)) {
+            if (!firstFailureReason) {
+              firstFailureReason = `السياسة (${policy.id}) تقصر هذه العملية على جهاز موثوق مسجّل ومُثبَت.`;
+              firstFailurePolicyId = policy.id;
+            }
+            continue;
+          }
+        }
+        if (policy.requireMfa === true && !request.mfaAuthenticated) {
+          if (!firstFailureReason) {
+            firstFailureReason = `السياسة (${policy.id}) تتطلب جلسة موثقة بمصادقة ثنائية (MFA/TOTP).`;
+            firstFailurePolicyId = policy.id;
+          }
+          continue;
+        }
+        satisfied = policy;
+        break;
+      }
+
+      if (!satisfied) {
+        return {
+          status: 'DENY',
+          allowed: false,
+          reason: firstFailureReason || 'مرفوض لعدم استيفاء قيود سياسات ABAC.',
+          matchedPolicyId: firstFailurePolicyId,
+          requiresOwnerApproval: false,
+        };
+      }
+
+      if (satisfied.requireOwnerApproval) {
+        return {
+          status: 'PENDING_OWNER_APPROVAL',
+          allowed: false,
+          reason: `العملية معلّقة وتتطلب موافقة موقّعة من المالك الجذري بموجب السياسة (${satisfied.id}).`,
+          matchedPolicyId: satisfied.id,
+          requiresOwnerApproval: true,
+        };
+      }
+
+      return {
+        status: 'ALLOW',
+        allowed: true,
+        reason: `مسموح بموجب السياسة (${satisfied.id}).`,
+        matchedPolicyId: satisfied.id,
+        requiresOwnerApproval: false,
+      };
+    }
+
+    // Step 3: Built-in RBAC Fallback (only when NO scoped ABAC allow policy targeted this request)
+    const rolePerms = ROLE_PERMISSIONS[request.role] as readonly string[];
+    if (rolePerms.includes(request.permission as Permission)) {
+      return {
+        status: 'ALLOW',
+        allowed: true,
+        reason: `مسموح عبر صلاحيات الدور (${request.role}).`,
+        matchedPolicyId: null,
+        requiresOwnerApproval: false,
+      };
+    }
+
+    // Step 4: Strict Default Deny
+    return {
+      status: 'DENY',
+      allowed: false,
+      reason: `مرفوض افتراضياً (Default Deny): الحساب لا يملك الصلاحية (${request.permission}).`,
+      matchedPolicyId: null,
+      requiresOwnerApproval: false,
+    };
+  }
+}

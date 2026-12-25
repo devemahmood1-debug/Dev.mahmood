@@ -80,6 +80,8 @@ export interface AccountPrivatePayload {
     totpSecret: string | null;
     /** Authoritative replay-protection counter encrypted inside payload */
     totpLastStepUsed: number;
+    /** Optional map of enrolled trusted device IDs -> Ed25519 public key (base64url) */
+    trustedDevices?: Record<string, string>;
     secrets: Record<string, string>;
     notes: string;
 }
@@ -103,7 +105,7 @@ export interface AccountRecord {
     totp: TotpState;
     tokenVersion: number;
 }
-export type AuditEventType = 'VAULT_INIT' | 'ACCOUNT_REGISTER' | 'LOGIN_SUCCESS' | 'LOGIN_FAILED' | 'LOGIN_LOCKED' | 'TOKEN_REVOKED' | 'PASSWORD_CHANGED' | 'ACCOUNT_RECOVERED' | 'ROLE_CHANGED' | 'SECRET_UPDATED' | 'SECRET_DELETED' | 'TOTP_ENABLED' | 'TOTP_DISABLED' | 'PQ_MESSAGE_SEALED' | 'PQ_MESSAGE_UNSEALED' | 'BACKUP_EXPORTED' | 'BACKUP_IMPORTED' | 'ACCOUNT_DELETED';
+export type AuditEventType = 'VAULT_INIT' | 'ACCOUNT_REGISTER' | 'LOGIN_SUCCESS' | 'LOGIN_FAILED' | 'LOGIN_LOCKED' | 'TOKEN_REVOKED' | 'PASSWORD_CHANGED' | 'ACCOUNT_RECOVERED' | 'ROLE_CHANGED' | 'SECRET_UPDATED' | 'SECRET_DELETED' | 'TOTP_ENABLED' | 'TOTP_DISABLED' | 'PQ_MESSAGE_SEALED' | 'PQ_MESSAGE_UNSEALED' | 'BACKUP_EXPORTED' | 'BACKUP_IMPORTED' | 'ACCOUNT_DELETED' | 'OWNER_APPROVAL_ISSUED' | 'OWNER_APPROVAL_USED' | 'OWNER_APPROVAL_DENIED' | 'DEVICE_REGISTERED' | 'DEVICE_REVOKED';
 export interface AuditEntry {
     index: number;
     timestamp: string;
@@ -169,6 +171,8 @@ export interface VaultState {
     auditCheckpoint: SignedAuditCheckpoint | null;
     accounts: Record<string, AccountRecord>;
     revokedTokenIds: Record<string, number>;
+    /** Single-use consumed owner approval IDs -> expiry epoch seconds (optional for backwards compat) */
+    usedApprovalIds?: Record<string, number>;
     auditLog: AuditEntry[];
 }
 export interface AccountSummary {
@@ -202,6 +206,24 @@ export interface SessionClaims {
     tokenVersion: number;
     iat: number;
     exp: number;
+    /** True ONLY when the issuing authentication actually verified TOTP against encrypted payload.totpSecret */
+    mfa?: boolean;
+    /** Set ONLY when the device proved possession of an enrolled trusted device Ed25519 private key */
+    deviceId?: string;
+}
+export interface OwnerApprovalToken {
+    schema: 'hisn-approval/v1';
+    approvalId: string;
+    vaultId: string;
+    ownerId: string;
+    requesterId: string;
+    permission: string;
+    resource?: string;
+    action?: string;
+    iat: number;
+    exp: number;
+    ed25519Sig: string;
+    mlDsa87Sig: string;
 }
 export interface RegisterResult {
     account: AccountSummary;
@@ -286,7 +308,7 @@ export interface StorageAdapter {
      */
     withLock<T>(fn: () => Promise<T>): Promise<T>;
 }
-export type HisnErrorCode = 'INVALID_INPUT' | 'WEAK_PASSWORD' | 'USER_EXISTS' | 'AUTH_FAILED' | 'ACCOUNT_LOCKED' | 'TOTP_REQUIRED' | 'TOTP_INVALID' | 'TOKEN_INVALID' | 'FORBIDDEN' | 'NOT_FOUND' | 'CRYPTO_INTEGRITY' | 'RECOVERY_FAILED' | 'BACKUP_INVALID' | 'LOCK_TIMEOUT';
+export type HisnErrorCode = 'INVALID_INPUT' | 'WEAK_PASSWORD' | 'USER_EXISTS' | 'AUTH_FAILED' | 'ACCOUNT_LOCKED' | 'TOTP_REQUIRED' | 'TOTP_INVALID' | 'TOKEN_INVALID' | 'FORBIDDEN' | 'NOT_FOUND' | 'CRYPTO_INTEGRITY' | 'RECOVERY_FAILED' | 'BACKUP_INVALID' | 'LOCK_TIMEOUT' | 'CAPACITY_EXCEEDED' | 'APPROVAL_REQUIRED';
 export declare class HisnError extends Error {
     readonly code: HisnErrorCode;
     constructor(code: HisnErrorCode, message: string);

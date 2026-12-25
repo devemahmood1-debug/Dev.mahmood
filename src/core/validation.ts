@@ -15,9 +15,11 @@ import {
   VaultState,
 } from './types.ts';
 
+export const MAX_VAULT_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_TOKEN_BYTES = 16 * 1024;
 export const MAX_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
 export const MAX_REVOKED_TOKENS = 10_000;
+export const MAX_USED_APPROVALS = 10_000;
 export const MAX_ACCOUNTS_COUNT = 50_000;
 export const MAX_AUDIT_ENTRIES = 100_000;
 
@@ -58,9 +60,101 @@ const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}
 const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 
+const VALID_AUDIT_TYPES = new Set([
+  'VAULT_INIT',
+  'ACCOUNT_REGISTER',
+  'LOGIN_SUCCESS',
+  'LOGIN_FAILED',
+  'LOGIN_LOCKED',
+  'TOKEN_REVOKED',
+  'PASSWORD_CHANGED',
+  'ACCOUNT_RECOVERED',
+  'ROLE_CHANGED',
+  'SECRET_UPDATED',
+  'SECRET_DELETED',
+  'TOTP_ENABLED',
+  'TOTP_DISABLED',
+  'PQ_MESSAGE_SEALED',
+  'PQ_MESSAGE_UNSEALED',
+  'BACKUP_EXPORTED',
+  'BACKUP_IMPORTED',
+  'ACCOUNT_DELETED',
+  'OWNER_APPROVAL_ISSUED',
+  'OWNER_APPROVAL_USED',
+  'OWNER_APPROVAL_DENIED',
+  'DEVICE_REGISTERED',
+  'DEVICE_REVOKED',
+]);
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
+
+function assertStrictKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key) || !allowed.has(key)) {
+      throw new HisnError('CRYPTO_INTEGRITY', `حقل غير مسموح داخل ${label}: ${key}`);
+    }
+  }
+}
+
+const VAULT_STATE_KEYS = new Set([
+  'schema',
+  'vaultId',
+  'createdAt',
+  'updatedAt',
+  'defaultKdfProfile',
+  'defaultCipherSuite',
+  'dummySalt',
+  'rootOwnerId',
+  'rootOwnerPublicKeys',
+  'manifest',
+  'archivedPublicKeys',
+  'auditCheckpoint',
+  'accounts',
+  'revokedTokenIds',
+  'usedApprovalIds',
+  'auditLog',
+]);
+
+const AUDIT_ENTRY_KEYS = new Set([
+  'index',
+  'timestamp',
+  'type',
+  'actorId',
+  'detail',
+  'prevHash',
+  'expectSig',
+  'hash',
+  'ed25519Sig',
+  'mlDsa87Sig',
+]);
+
+const CHECKPOINT_KEYS = new Set([
+  'index',
+  'length',
+  'headHash',
+  'signedCount',
+  'signerId',
+  'timestamp',
+  'ed25519Sig',
+  'mlDsa87Sig',
+]);
+
+const MANIFEST_KEYS = new Set([
+  'v',
+  'version',
+  'vaultId',
+  'rootOwnerId',
+  'updatedAt',
+  'accountGrants',
+  'ed25519Sig',
+  'mlDsa87Sig',
+]);
+
+const GRANT_KEYS = new Set(['id', 'username', 'role', 'publicKeys']);
+const SELF_CERT_KEYS = new Set(['v', 'vaultId', 'id', 'username', 'role', 'publicKeys', 'ed25519Sig', 'mlDsa87Sig']);
+const ENVELOPE_KEYS = new Set(['v', 'suite', 'nInner', 'nOuter', 'ct']);
 
 function isValidIsoDate(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 10 && value.length <= 64 && Number.isFinite(Date.parse(value));
@@ -99,6 +193,7 @@ export function validateCipherEnvelopeShape(env: unknown, label = 'غلاف ال
   if (!isPlainObject(env)) {
     throw new HisnError('CRYPTO_INTEGRITY', `${label} غير صالح.`);
   }
+  assertStrictKeys(env, ENVELOPE_KEYS, label);
   if (env.v !== 1 || !VALID_CIPHER_SUITES.has(env.suite as CipherSuiteId)) {
     throw new HisnError('CRYPTO_INTEGRITY', `إصدار أو منظومة التشفير داخل ${label} غير مدعومة.`);
   }
@@ -209,6 +304,7 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
   if (!isPlainObject(raw)) {
     throw new HisnError('CRYPTO_INTEGRITY', 'بنية الخزنة ليست كائناً صالحاً.');
   }
+  assertStrictKeys(raw, VAULT_STATE_KEYS, 'vaultState');
   if (raw.schema !== 'hisn-vault/v3') {
     throw new HisnError('CRYPTO_INTEGRITY', 'إصدار مخطط الخزنة غير متوافق مع hisn-vault/v3.');
   }
@@ -302,6 +398,89 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
     if (typeof acc.tokenVersion !== 'number' || !Number.isInteger(acc.tokenVersion) || acc.tokenVersion < 1) {
       throw new HisnError('CRYPTO_INTEGRITY', `tokenVersion للحساب (@${key}) غير صالح.`);
     }
+    if (acc.selfCert !== undefined) {
+      if (!isPlainObject(acc.selfCert)) {
+        throw new HisnError('CRYPTO_INTEGRITY', `الشهادة الذاتية للحساب (@${key}) تالفة.`);
+      }
+      assertStrictKeys(acc.selfCert, SELF_CERT_KEYS, `selfCert (@${key})`);
+      if (
+        acc.selfCert.v !== 1 ||
+        acc.selfCert.vaultId !== raw.vaultId ||
+        acc.selfCert.id !== acc.id ||
+        acc.selfCert.username !== acc.username ||
+        acc.selfCert.role !== 'member'
+      ) {
+        throw new HisnError('CRYPTO_INTEGRITY', `حقول الشهادة الذاتية للحساب (@${key}) غير متطابقة.`);
+      }
+      validatePublicKeyLengths(acc.selfCert.publicKeys as AccountPublicKeys, `selfCert keys (@${key})`);
+      assertBase64UrlLength(acc.selfCert.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature, `selfCert Ed25519 sig (@${key})`);
+      assertBase64UrlLength(acc.selfCert.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature, `selfCert ML-DSA-87 sig (@${key})`);
+    }
+  }
+
+  if (raw.manifest !== null) {
+    if (!isPlainObject(raw.manifest)) {
+      throw new HisnError('CRYPTO_INTEGRITY', 'بيانات المانيفست (manifest) تالفة.');
+    }
+    assertStrictKeys(raw.manifest, MANIFEST_KEYS, 'manifest');
+    if (
+      raw.manifest.v !== 1 ||
+      typeof raw.manifest.version !== 'number' ||
+      !Number.isInteger(raw.manifest.version) ||
+      raw.manifest.version < 1 ||
+      raw.manifest.vaultId !== raw.vaultId ||
+      typeof raw.manifest.rootOwnerId !== 'string' ||
+      !UUID_V4_PATTERN.test(raw.manifest.rootOwnerId) ||
+      !isValidIsoDate(raw.manifest.updatedAt) ||
+      !isPlainObject(raw.manifest.accountGrants)
+    ) {
+      throw new HisnError('CRYPTO_INTEGRITY', 'بنية المانيفست (manifest) غير صالحة.');
+    }
+    for (const [gk, grant] of Object.entries(raw.manifest.accountGrants)) {
+      if (FORBIDDEN_PROTO_KEYS.has(gk) || !USERNAME_PATTERN.test(gk) || !isPlainObject(grant)) {
+        throw new HisnError('CRYPTO_INTEGRITY', `منحة غير صالحة في المانيفست: ${gk}`);
+      }
+      assertStrictKeys(grant, GRANT_KEYS, `manifest.accountGrants.${gk}`);
+      if (
+        typeof grant.id !== 'string' ||
+        !UUID_V4_PATTERN.test(grant.id) ||
+        grant.username !== gk ||
+        !VALID_ROLES.has(grant.role as AccountRole)
+      ) {
+        throw new HisnError('CRYPTO_INTEGRITY', `بيانات منحة المانيفست غير صالحة: ${gk}`);
+      }
+      validatePublicKeyLengths(grant.publicKeys as AccountPublicKeys, `manifest grant keys (${gk})`);
+    }
+    assertBase64UrlLength(raw.manifest.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature, 'manifest Ed25519 sig');
+    assertBase64UrlLength(raw.manifest.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature, 'manifest ML-DSA-87 sig');
+  }
+
+  if (raw.auditCheckpoint !== null) {
+    if (!isPlainObject(raw.auditCheckpoint)) {
+      throw new HisnError('CRYPTO_INTEGRITY', 'نقطة تثبيت التدقيق (auditCheckpoint) تالفة.');
+    }
+    const cp = raw.auditCheckpoint;
+    assertStrictKeys(cp, CHECKPOINT_KEYS, 'auditCheckpoint');
+    if (
+      typeof cp.index !== 'number' ||
+      !Number.isInteger(cp.index) ||
+      cp.index < 0 ||
+      typeof cp.length !== 'number' ||
+      !Number.isInteger(cp.length) ||
+      cp.length < 1 ||
+      typeof cp.signedCount !== 'number' ||
+      !Number.isInteger(cp.signedCount) ||
+      cp.signedCount < 0 ||
+      typeof cp.headHash !== 'string' ||
+      !BASE64URL_PATTERN.test(cp.headHash) ||
+      typeof cp.signerId !== 'string' ||
+      !UUID_V4_PATTERN.test(cp.signerId) ||
+      !isValidIsoDate(cp.timestamp)
+    ) {
+      throw new HisnError('CRYPTO_INTEGRITY', 'حقول نقطة تثبيت التدقيق (auditCheckpoint) غير صالحة.');
+    }
+    assertBase64UrlLength(cp.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature, 'auditCheckpoint Ed25519 sig');
+    assertBase64UrlLength(cp.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature, 'auditCheckpoint ML-DSA-87 sig');
   }
 
   if (!isPlainObject(raw.revokedTokenIds)) {
@@ -314,6 +493,21 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
   for (const [jti, exp] of revokedEntries) {
     if (FORBIDDEN_PROTO_KEYS.has(jti) || typeof exp !== 'number' || !Number.isFinite(exp)) {
       throw new HisnError('CRYPTO_INTEGRITY', 'عنصر غير صالح في قائمة الرموز الملغاة.');
+    }
+  }
+
+  if (raw.usedApprovalIds !== undefined) {
+    if (!isPlainObject(raw.usedApprovalIds)) {
+      throw new HisnError('CRYPTO_INTEGRITY', 'سجل موافقات المالك المستخدمة تالف.');
+    }
+    const approvalEntries = Object.entries(raw.usedApprovalIds);
+    if (approvalEntries.length > MAX_USED_APPROVALS) {
+      throw new HisnError('CRYPTO_INTEGRITY', 'سجل موافقات المالك يتجاوز الحد الأقصى المسموح.');
+    }
+    for (const [id, exp] of approvalEntries) {
+      if (FORBIDDEN_PROTO_KEYS.has(id) || !UUID_V4_PATTERN.test(id) || typeof exp !== 'number' || !Number.isFinite(exp)) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'عنصر غير صالح في سجل موافقات المالك.');
+      }
     }
   }
 
@@ -331,21 +525,76 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
   if (!Array.isArray(raw.auditLog) || raw.auditLog.length > MAX_AUDIT_ENTRIES) {
     throw new HisnError('CRYPTO_INTEGRITY', 'سجل التدقيق تالف أو يتجاوز الحد الأقصى.');
   }
+  for (let i = 0; i < raw.auditLog.length; i++) {
+    const entry = raw.auditLog[i];
+    if (!isPlainObject(entry)) {
+      throw new HisnError('CRYPTO_INTEGRITY', `عنصر سجل التدقيق رقم ${i} ليس كائناً صالحاً.`);
+    }
+    assertStrictKeys(entry, AUDIT_ENTRY_KEYS, `auditLog[${i}]`);
+    if (
+      typeof entry.index !== 'number' ||
+      !Number.isInteger(entry.index) ||
+      entry.index < 0 ||
+      !isValidIsoDate(entry.timestamp) ||
+      typeof entry.type !== 'string' ||
+      !VALID_AUDIT_TYPES.has(entry.type) ||
+      (entry.actorId !== null && (typeof entry.actorId !== 'string' || !UUID_V4_PATTERN.test(entry.actorId))) ||
+      typeof entry.detail !== 'string' ||
+      entry.detail.length > 512 ||
+      typeof entry.prevHash !== 'string' ||
+      (entry.prevHash !== 'GENESIS' && !BASE64URL_PATTERN.test(entry.prevHash)) ||
+      typeof entry.expectSig !== 'boolean' ||
+      typeof entry.hash !== 'string' ||
+      !BASE64URL_PATTERN.test(entry.hash)
+    ) {
+      throw new HisnError('CRYPTO_INTEGRITY', `حقول عنصر سجل التدقيق رقم ${i} غير صالحة.`);
+    }
+    if (entry.ed25519Sig !== undefined) {
+      assertBase64UrlLength(entry.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature, `auditLog[${i}].ed25519Sig`);
+    }
+    if (entry.mlDsa87Sig !== undefined) {
+      assertBase64UrlLength(entry.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature, `auditLog[${i}].mlDsa87Sig`);
+    }
+    if ((entry.ed25519Sig !== undefined) !== (entry.mlDsa87Sig !== undefined)) {
+      throw new HisnError('CRYPTO_INTEGRITY', `توقيع عنصر سجل التدقيق رقم ${i} ناقص (يجب وجود التوقيعين معاً).`);
+    }
+  }
 }
 
-export function pruneRevokedTokens(revoked: Record<string, number>, nowSec: number): void {
+/**
+ * Safe expiration-only revocation pruning.
+ * Policy:
+ * - Expired entries (`exp <= nowSec`) are always safe to prune because `verifyToken()` rejects expired tokens.
+ * - Unexpired entries are NEVER silently evicted! If adding a new entry would exceed `MAX_REVOKED_TOKENS`,
+ *   this function fails closed with `CAPACITY_EXCEEDED` (instructing the caller to bump `tokenVersion`).
+ */
+export function pruneRevokedTokens(
+  revoked: Record<string, number>,
+  nowSec: number,
+  options?: { reserveSlot?: boolean },
+): void {
   for (const [jti, exp] of Object.entries(revoked)) {
     if (!Number.isFinite(exp) || exp <= nowSec) {
       delete revoked[jti];
     }
   }
-  const keys = Object.keys(revoked);
-  if (keys.length >= MAX_REVOKED_TOKENS) {
-    // Evict soonest-expiring entries first so the revocation list stays strictly bounded
-    const sorted = keys.sort((a, b) => revoked[a] - revoked[b]);
-    const excess = sorted.length - MAX_REVOKED_TOKENS + 1;
-    for (let i = 0; i < excess; i++) {
-      delete revoked[sorted[i]];
+  const count = Object.keys(revoked).length;
+  const maxAllowed = options?.reserveSlot ? MAX_REVOKED_TOKENS - 1 : MAX_REVOKED_TOKENS;
+  if (count > maxAllowed) {
+    throw new HisnError(
+      'CAPACITY_EXCEEDED',
+      `قائمة الرموز الملغاة غير المنتهية ممتلئة (${MAX_REVOKED_TOKENS}). لا يتم حذف رموز لا تزال صالحة تلقائياً؛ قم برفع tokenVersion عبر تغيير كلمة المرور أو تدوير الجلسات.`,
+    );
+  }
+}
+
+export function pruneUsedApprovals(used: Record<string, number>, nowSec: number): void {
+  for (const [id, exp] of Object.entries(used)) {
+    if (!Number.isFinite(exp) || exp <= nowSec) {
+      delete used[id];
     }
+  }
+  if (Object.keys(used).length >= MAX_USED_APPROVALS) {
+    throw new HisnError('CAPACITY_EXCEEDED', 'سجل موافقات المالك المستخدمة ممتلئ مؤقتاً حتى تنتهي صلاحية الموافقات الحالية.');
   }
 }

@@ -8,7 +8,7 @@
 - **`@noble/curves` (2.5.x):** Ed25519، X25519 — مدقَّقة تاريخياً.
 - **`@noble/post-quantum` (0.8.x):** ML-DSA-87 (FIPS 204)، ML-KEM-1024 (FIPS 203) — تنفيذ أحدث لم يُحظَ بعد بنفس مستوى المراجعة والتدقيق التاريخي طويل الأمد للحزم الكلاسيكية. لهذا تُدمَج **بشكل هجين** مع Ed25519 وX25519 بحيث لا تسقط الأمان الكلاسيكي لو وُجد خلل مستقبلي في الخوارزمية الأحدث.
 
-> **تنبيه مهني:** استخدام خوارزميات ما بعد الكم والتشفير المزدوج يرفع كلفة الهجوم التشفيري المستقبلي، لكنه لا يعالج أخطاء المنطق أو الصلاحيات أو اختراق نظام التشغيل؛ لذا تُختبر الضمانات المنطقية والتشغيلية مباشرة عبر 30 اختباراً أمنياً آلياً واختبارات تزامن وحماية روابط `FileStorageAdapter`. لا تغني الاختبارات الداخلية عن مراجعة أمنية مستقلة (third-party audit).
+> **تنبيه مهني:** استخدام خوارزميات ما بعد الكم والتشفير المزدوج يرفع كلفة الهجوم التشفيري المستقبلي، لكنه لا يعالج أخطاء المنطق أو الصلاحيات أو اختراق نظام التشغيل؛ لذا تُختبر الضمانات المنطقية والتشغيلية مباشرة عبر 39 اختباراً أمنياً آلياً (`selftest`) واختبارات تكامل Node (`tests/integration.mjs`) تشمل الروابط الرمزية وحدّ `16 MiB` والتزامن متعدد العمليات و`IndexedDB`. لا تغني الاختبارات الداخلية عن مراجعة أمنية مستقلة (third-party audit).
 
 ## الضمانات المنفّذة في `v0.3.0` (`hisn-vault/v3`)
 
@@ -30,15 +30,15 @@
    - `IndexedDbStorageAdapter` ينتظر اكتمال المعاملة (`tx.oncomplete` / `tx.onerror` / `tx.onabort`) ويرفض أي خزنة تالفة أو بإصدار `schema` غير معروف بدلاً من معاملتها كخزنة فارغة.
    - `FileStorageAdapter` يجمع تسلسل الوعود داخل العملية مع ملف قفل حصري (`'wx'`) عابر للعمليات، ولا يحذف قفلاً حيّاً مهما طال عمره؛ كما يحمي حذف الأقفال اليتيمة (PID ميت) أو التالفة بحارس `.lock.breaking` مع إعادة التحقق من الـ `token`.
 10. **نظافة أسرار CLI:** تُرفض وسائط `--password` و`--new-password` و`--owner-password` و`--val` و`--key` (للاسترداد) على سطر الأوامر، وتُقبل فقط عبر متغيرات البيئة أو `stdin` أو الإدخال المخفي.
-11. **تصلّب HISN 2.0 الإضافي (P0–P2):**
-    - `revokeToken()` يتحقق من بنية الرمز ومطالباته وهوية الحساب والتوقيعين الهجينين (`Ed25519 + ML-DSA-87`) **قبل** تسجيل الإبطال، ويُقلّم القائمة المنتهية بحد أقصى `10,000` عنصر.
-    - `verifyToken()` يتحقق من الحد الأقصى لحجم الرمز (`16 KiB`) والحقول المسموحة وتطابق `username` وصحة `jti`/`iat`/`exp`/`tokenVersion`.
-    - `validateVaultStateSchema()` يتحقق بنيوياً من ملف الخزنة بالكامل (بما في ذلك أطوال المفاتيح التشفيرية ورفض مفاتيح `__proto__`/`constructor`/`prototype`) عند القراءة والاستيراد.
-    - `assertValidKdfParams()` يُلزم بوجود `alg === 'argon2id'` صراحةً.
-    - `FileStorageAdapter` يفرض احتواء المسار الحقيقي (`realpath`) لمنع الهروب عبر الروابط الرمزية (symlinks)، وينفذ `fsync()` للمجلد الأب بعد الاستبدال الذري مع تنظيف ملف `.tmp` عند الفشل.
-    - `PolicyEngine` (RBAC + ABAC) يفرض مبدأ المنع الافتراضي (**Default Deny**) وأولوية المنع الصريح (`deny`).
-    - `redactAuditDetail()` ينقّح كلمات المرور والرموز ومفاتيح الاسترداد من نصوص التدقيق، و`getSecurityHealthReport()` يعيد تقريراً خالياً من الأسرار.
-    - تتنفّذ `getVaultSummary()` و`getStateSnapshot()` (المُهملة) داخل `withLock()` لتفادي سباقات التهيئة.
+11. **تصلّب HISN 2.0 الإضافي (P0–P1):**
+    - **ربط MFA والجهاز داخل التوقيع الهجين:** تُستخرج `mfa` و`deviceId` حصراً من `SessionClaims` الموقّعة (`claims.mfa` يُضبط فقط بعد نجاح `TOTP` فعلياً، و`claims.deviceId` فقط بعد تحقق توقيع `Ed25519` لجهاز مسجّل في `payload.trustedDevices`).
+    - **فرض الصلاحيات داخل النواة:** `getSecrets()` و`setSecret()` و`deleteSecret()` و`unsealMessage()` و`verifyToken(token, perm, ctx)` تمر جميعها عبر `PermissionEngine`.
+    - **ترتيب تقييم `PolicyEngine` وعدم التراجع:** (1) `deny` ← (2) قواعد `allow` المستهدِفة (تمنع التراجع إلى `RBAC` إذا فشلت شروط `deviceIds` أو `requireMfa`) ← (3) تراجع `RBAC` فقط دون قاعدة مستهدِفة ← (4) `Default Deny`. كما تُعزل السياسات بنسخ عميق و`Object.freeze()` مع رفض الحقول المجهولة.
+    - **`PENDING_OWNER_APPROVAL` أحادي الاستخدام:** يُمنع التنفيذ حتى يُقدَّم `OwnerApprovalToken` (`hisn-approval/v1`) موقّع بـ `Ed25519 + ML-DSA-87`، مقيّد بـ `(vaultId, requesterId, permission, resource, action)` وبمدة صلاحية قصيرة (حد أقصى 15 دقيقة)، ومُسجَّل استهلاكه في `state.usedApprovalIds`.
+    - **إبطال موقّع ورفض آمن عند الامتلاء:** تتطلب `revokeToken(token, signerAuth)` مصادقة صاحب الجلسة أو المالك الجذري لتوقيع `TOKEN_REVOKED` وتحديث `auditCheckpoint`؛ ولا تُطرد الرموز غير المنتهية إطلاقاً عند الامتلاء (`CAPACITY_EXCEEDED`). يتحقق `IntegrityEngine` من تطابق أحداث `TOKEN_REVOKED` السارية مع `state.revokedTokenIds`.
+    - **التحقق البنيوي الكامل وحدّ الحجم:** يتحقق `validateVaultStateSchema()` من كل `AuditEntry` و`auditCheckpoint` و`manifest` و`selfCert` و`usedApprovalIds` ورفض `__proto__`/`constructor`/`prototype`، مع فرض `MAX_VAULT_FILE_BYTES = 16 MiB` قبل القراءة في `FileStorageAdapter` و`IndexedDbStorageAdapter`.
+    - **تنقيح JSON وإعادة التنقيح عند التصدير:** ينقّح `redactAuditDetail()` كائنات JSON المتداخلة وحقول الأسرار و`Bearer` و`PEM` و`hisn1.*` و`eyJ*` و`HISN-*`، ويعيد `buildAuditExportReport()` تنقيح كل إدخال عند التصدير.
+    - `assertValidKdfParams()` يُلزم بوجود `alg === 'argon2id'` صراحةً، وتُنفَّذ `getVaultSummary()` داخل `withLock()`.
 
 ## حدود صريحة (مهاجم يملك كتابة مطلقة على القرص أو المتصفح)
 

@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: MIT
  */
 import { AccountPublicKeys, CipherEnvelope, SessionClaims, VaultState } from './types.ts';
+export declare const MAX_VAULT_FILE_BYTES: number;
 export declare const MAX_TOKEN_BYTES: number;
 export declare const MAX_TOKEN_TTL_SECONDS: number;
 export declare const MAX_REVOKED_TOKENS = 10000;
+export declare const MAX_USED_APPROVALS = 10000;
 export declare const MAX_ACCOUNTS_COUNT = 50000;
 export declare const MAX_AUDIT_ENTRIES = 100000;
 export declare const CRYPTO_KEY_LENGTHS: {
@@ -31,4 +33,14 @@ export declare function validateSessionClaims(claims: unknown, expectedVaultId: 
  * before trusting it in memory or overwriting storage.
  */
 export declare function validateVaultStateSchema(raw: unknown): asserts raw is VaultState;
-export declare function pruneRevokedTokens(revoked: Record<string, number>, nowSec: number): void;
+/**
+ * Safe expiration-only revocation pruning.
+ * Policy:
+ * - Expired entries (`exp <= nowSec`) are always safe to prune because `verifyToken()` rejects expired tokens.
+ * - Unexpired entries are NEVER silently evicted! If adding a new entry would exceed `MAX_REVOKED_TOKENS`,
+ *   this function fails closed with `CAPACITY_EXCEEDED` (instructing the caller to bump `tokenVersion`).
+ */
+export declare function pruneRevokedTokens(revoked: Record<string, number>, nowSec: number, options?: {
+    reserveSlot?: boolean;
+}): void;
+export declare function pruneUsedApprovals(used: Record<string, number>, nowSec: number): void;

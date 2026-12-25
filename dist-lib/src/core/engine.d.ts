@@ -2,10 +2,11 @@
  * @license
  * SPDX-License-Identifier: MIT
  */
-import { AccountRole, AccountSummary, AuditEntry, AuditVerificationResult, BackupBundle, CipherSuiteId, KdfProfileId, LoginResult, Permission, RegisterResult, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter, VaultIntegrityResult, VaultState, VerifiedSession } from './types.ts';
-import { AuditExportReport } from './audit.ts';
+import { AccountRole, AccountSummary, AuditEntry, AuditVerificationResult, BackupBundle, CipherSuiteId, KdfProfileId, LoginResult, OwnerApprovalToken, Permission, RegisterResult, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter, VaultIntegrityResult, VaultState, VerifiedSession } from './types.ts';
+import { AuditExportReport } from './audit/audit-engine.ts';
+import { DeviceProof } from './authentication/session-engine.ts';
+import { AbacPolicy, AccessDecision, PolicyEngine } from './authorization/policy-engine.ts';
 import { SecurityHealthReport } from './health.ts';
-import { AbacPolicy, AccessDecision, PolicyEngine } from './policy.ts';
 export interface HisnCoreOptions {
     storage: StorageAdapter;
     defaultKdfProfile?: KdfProfileId;
@@ -48,6 +49,13 @@ export interface LoginInput {
     password: string;
     totpCode?: string;
     ttlSeconds?: number;
+    /** Optional Ed25519 proof-of-possession of a previously enrolled trusted device key */
+    deviceProof?: DeviceProof;
+}
+export interface AuthorizationContext {
+    resource?: string;
+    action?: string;
+    ownerApproval?: OwnerApprovalToken;
 }
 export declare class HisnCore {
     private readonly storage;
@@ -57,6 +65,12 @@ export declare class HisnCore {
     private readonly expectedRootFingerprint;
     private readonly minManifestVersion;
     readonly policy: PolicyEngine;
+    private readonly permissionEngine;
+    private readonly sessionEngine;
+    private readonly totpEngine;
+    private readonly keyManager;
+    private readonly vaultEngine;
+    private readonly integrityEngine;
     constructor(options: HisnCoreOptions);
     isInitialized(): Promise<boolean>;
     private createInitialState;
@@ -88,6 +102,12 @@ export declare class HisnCore {
      * and encrypted `payload.totpLastStepUsed` — NEVER on unprotected `record.totp.enabled`!
      */
     private authenticateAndUnlock;
+    /**
+     * Unified Authorization Gate enforced inside the core for ALL vault data operations.
+     * Uses ONLY verified `mfaVerified` and proof-verified `verifiedDeviceId` — never caller claims.
+     * Enforces `PENDING_OWNER_APPROVAL` by requiring a valid, single-use, owner-signed approval token.
+     */
+    private authorizeUnlockedOrThrow;
     private issueToken;
     register(input: RegisterInput): Promise<RegisterResult>;
     /**
@@ -98,23 +118,44 @@ export declare class HisnCore {
         manifestVersion: number;
     }>;
     login(input: LoginInput): Promise<LoginResult>;
-    verifyToken(token: string, requiredPermission?: Permission): Promise<VerifiedSession>;
     /**
-     * Evaluates RBAC + ABAC authorization policy (strict Default Deny) against a verified session token.
+     * Enrolls a trusted device Ed25519 public key inside the account's encrypted payload.
+     * Subsequent logins may present an Ed25519 `deviceProof` to bind `claims.deviceId` cryptographically.
+     */
+    registerDevice(username: string, password: string, deviceId: string, deviceEd25519PublicBase64Url: string, totpCode?: string): Promise<{
+        deviceId: string;
+    }>;
+    revokeDevice(username: string, password: string, deviceId: string, totpCode?: string): Promise<void>;
+    /**
+     * Issues a hybrid-signed, single-use OwnerApprovalToken strictly bound to a requester, permission,
+     * resource, action, and short expiry window (max 15 min).
+     */
+    issueOwnerApproval(ownerAuth: AuthorityCredentials, request: {
+        requesterUsername: string;
+        permission: string;
+        resource?: string;
+        action?: string;
+        ttlSeconds?: number;
+    }): Promise<OwnerApprovalToken>;
+    verifyToken(token: string, requiredPermission?: Permission | string, context?: AuthorizationContext): Promise<VerifiedSession>;
+    /**
+     * P0 FIX: Extracts `mfaAuthenticated` and `deviceId` EXCLUSIVELY from verified, hybrid-signed
+     * `SessionClaims`. Callers can no longer spoof MFA or device identity via arguments!
      */
     checkPermission(token: string, permission: string, context?: {
         resource?: string;
         action?: string;
-        deviceId?: string;
-        mfaAuthenticated?: boolean;
     }): Promise<AccessDecision>;
     addPolicy(policy: AbacPolicy): void;
     removePolicy(policyId: string): boolean;
     /**
-     * P0 FIX: Verifies token format, strict claims schema, account identity, and BOTH hybrid signatures
-     * BEFORE adding `jti` to `revokedTokenIds`. Also prunes expired entries and caps list size.
+     * P0/P1 FIX:
+     * - Verifies token format, strict claims schema, account identity, and BOTH hybrid signatures BEFORE revoking.
+     * - Requires verified `signerAuth` (token owner or root owner) so `TOKEN_REVOKED` is ALWAYS hybrid-signed
+     *   and `auditCheckpoint` is immediately updated!
+     * - Fails closed via `pruneRevokedTokens(..., { reserveSlot: true })` so unexpired revocations are NEVER evicted.
      */
-    revokeToken(token: string): Promise<void>;
+    revokeToken(token: string, signerAuth: AuthorityCredentials): Promise<void>;
     listAccounts(): Promise<AccountSummary[]>;
     getVaultSummary(): Promise<{
         vaultId: string;
@@ -164,11 +205,19 @@ export declare class HisnCore {
     getAuditLog(): Promise<AuditEntry[]>;
     getAuditCheckpoint(): Promise<SignedAuditCheckpoint | null>;
     verifyVaultIntegrity(externalCheckpoint?: SignedAuditCheckpoint): Promise<VaultIntegrityResult>;
-    setSecret(username: string, password: string, key: string, value: string, totpCode?: string): Promise<void>;
-    deleteSecret(username: string, password: string, key: string, totpCode?: string): Promise<void>;
-    getSecrets(username: string, password: string, totpCode?: string): Promise<Record<string, string>>;
+    setSecret(username: string, password: string, key: string, value: string, totpCode?: string, options?: AuthorizationContext & {
+        deviceProof?: DeviceProof;
+    }): Promise<void>;
+    deleteSecret(username: string, password: string, key: string, totpCode?: string, options?: AuthorizationContext & {
+        deviceProof?: DeviceProof;
+    }): Promise<void>;
+    getSecrets(username: string, password: string, totpCode?: string, options?: AuthorizationContext & {
+        deviceProof?: DeviceProof;
+    }): Promise<Record<string, string>>;
     sealForAccount(recipientUsername: string, plaintextMessage: string): Promise<SealedMessageBundle>;
-    unsealMessage(username: string, password: string, bundle: SealedMessageBundle, totpCode?: string): Promise<string>;
+    unsealMessage(username: string, password: string, bundle: SealedMessageBundle, totpCode?: string, options?: AuthorizationContext & {
+        deviceProof?: DeviceProof;
+    }): Promise<string>;
     enableTotp(username: string, password: string, currentTotpCode?: string): Promise<{
         secret: string;
         otpAuthUri: string;

@@ -6,9 +6,10 @@
  * Exposes independent domain engines over the verified `HisnCore` engine
  * without breaking backwards compatibility or forcing any UI framework dependency.
  */
-import { HisnCore, AuthorityCredentials, LoginInput, RegisterInput } from './engine.ts';
+import { HisnCore, AuthorityCredentials, AuthorizationContext, LoginInput, RegisterInput } from './engine.ts';
+import { DeviceProof } from './authentication/session-engine.ts';
 import { AbacPolicy, AccessDecision } from './policy.ts';
-import { AccountRole, BackupBundle, CipherSuiteId, KdfProfileId, Permission, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter } from './types.ts';
+import { AccountRole, BackupBundle, CipherSuiteId, KdfProfileId, OwnerApprovalToken, Permission, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter } from './types.ts';
 export interface HisnCreateOptions {
     storage: StorageAdapter;
     security?: {
@@ -20,6 +21,9 @@ export interface HisnCreateOptions {
     };
     policies?: AbacPolicy[];
 }
+export type VaultOperationOptions = AuthorizationContext & {
+    deviceProof?: DeviceProof;
+};
 export interface HisnPlatform {
     readonly core: HisnCore;
     /** Identity Engine */
@@ -32,19 +36,32 @@ export interface HisnPlatform {
     /** Authentication & Session Engine */
     readonly sessions: {
         login: (input: LoginInput) => ReturnType<HisnCore['login']>;
-        verify: (token: string, requiredPermission?: Permission) => ReturnType<HisnCore['verifyToken']>;
-        revoke: (token: string) => ReturnType<HisnCore['revokeToken']>;
+        verify: (token: string, requiredPermission?: Permission | string, context?: AuthorizationContext) => ReturnType<HisnCore['verifyToken']>;
+        revoke: (token: string, signerAuth: AuthorityCredentials) => ReturnType<HisnCore['revokeToken']>;
         changePassword: (username: string, oldPassword: string, newPassword: string, totpCode?: string, allowWeak?: boolean) => ReturnType<HisnCore['changePassword']>;
     };
-    /** Authorization Engine (RBAC + ABAC, strict Default Deny) */
+    /** Trusted Device Engine (Ed25519 proof-of-possession) */
+    readonly devices: {
+        register: (username: string, password: string, deviceId: string, deviceEd25519PublicBase64Url: string, totpCode?: string) => ReturnType<HisnCore['registerDevice']>;
+        revoke: (username: string, password: string, deviceId: string, totpCode?: string) => ReturnType<HisnCore['revokeDevice']>;
+    };
+    /** Single-Use Hybrid-Signed Owner Approvals */
+    readonly approvals: {
+        issue: (ownerAuth: AuthorityCredentials, request: {
+            requesterUsername: string;
+            permission: string;
+            resource?: string;
+            action?: string;
+            ttlSeconds?: number;
+        }) => Promise<OwnerApprovalToken>;
+    };
+    /** Authorization Engine (RBAC + ABAC, strict Default Deny; MFA/device strictly from signed session claims) */
     readonly permissions: {
         check: (input: {
             session: string;
             permission: string;
             resource?: string;
             action?: string;
-            deviceId?: string;
-            mfaAuthenticated?: boolean;
         }) => Promise<AccessDecision>;
         setRole: (ownerAuth: AuthorityCredentials, targetUsername: string, role: AccountRole) => ReturnType<HisnCore['setRole']>;
         addPolicy: (policy: AbacPolicy) => void;
@@ -56,13 +73,13 @@ export interface HisnPlatform {
         enable: (username: string, password: string, existingTotp?: string) => ReturnType<HisnCore['enableTotp']>;
         disable: (username: string, password: string, totpCode: string) => ReturnType<HisnCore['disableTotp']>;
     };
-    /** Isolated Encrypted Vault Engine */
+    /** Isolated Encrypted Vault Engine (core-enforced RBAC/ABAC/MFA/device/approval) */
     readonly vault: {
-        getSecrets: (username: string, password: string, totpCode?: string) => ReturnType<HisnCore['getSecrets']>;
-        setSecret: (username: string, password: string, key: string, value: string, totpCode?: string) => ReturnType<HisnCore['setSecret']>;
-        deleteSecret: (username: string, password: string, key: string, totpCode?: string) => ReturnType<HisnCore['deleteSecret']>;
+        getSecrets: (username: string, password: string, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['getSecrets']>;
+        setSecret: (username: string, password: string, key: string, value: string, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['setSecret']>;
+        deleteSecret: (username: string, password: string, key: string, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['deleteSecret']>;
         sealFor: (recipientUsername: string, message: string) => ReturnType<HisnCore['sealForAccount']>;
-        unseal: (username: string, password: string, bundle: SealedMessageBundle, totpCode?: string) => ReturnType<HisnCore['unsealMessage']>;
+        unseal: (username: string, password: string, bundle: SealedMessageBundle, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['unsealMessage']>;
     };
     /** Recovery Engine */
     readonly recovery: {

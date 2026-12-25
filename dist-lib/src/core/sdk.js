@@ -33,16 +33,21 @@ export const Hisn = {
             },
             sessions: {
                 login: (input) => core.login(input),
-                verify: (token, requiredPermission) => core.verifyToken(token, requiredPermission),
-                revoke: (token) => core.revokeToken(token),
+                verify: (token, requiredPermission, context) => core.verifyToken(token, requiredPermission, context),
+                revoke: (token, signerAuth) => core.revokeToken(token, signerAuth),
                 changePassword: (username, oldPassword, newPassword, totpCode, allowWeak) => core.changePassword(username, oldPassword, newPassword, totpCode, allowWeak),
+            },
+            devices: {
+                register: (username, password, deviceId, deviceEd25519PublicBase64Url, totpCode) => core.registerDevice(username, password, deviceId, deviceEd25519PublicBase64Url, totpCode),
+                revoke: (username, password, deviceId, totpCode) => core.revokeDevice(username, password, deviceId, totpCode),
+            },
+            approvals: {
+                issue: (ownerAuth, request) => core.issueOwnerApproval(ownerAuth, request),
             },
             permissions: {
                 check: (input) => core.checkPermission(input.session, input.permission, {
                     resource: input.resource,
                     action: input.action,
-                    deviceId: input.deviceId,
-                    mfaAuthenticated: input.mfaAuthenticated,
                 }),
                 setRole: (ownerAuth, targetUsername, role) => core.setRole(ownerAuth, targetUsername, role),
                 addPolicy: (policy) => core.addPolicy(policy),
@@ -54,11 +59,11 @@ export const Hisn = {
                 disable: (username, password, totpCode) => core.disableTotp(username, password, totpCode),
             },
             vault: {
-                getSecrets: (username, password, totpCode) => core.getSecrets(username, password, totpCode),
-                setSecret: (username, password, key, value, totpCode) => core.setSecret(username, password, key, value, totpCode),
-                deleteSecret: (username, password, key, totpCode) => core.deleteSecret(username, password, key, totpCode),
+                getSecrets: (username, password, totpCode, opOptions) => core.getSecrets(username, password, totpCode, opOptions),
+                setSecret: (username, password, key, value, totpCode, opOptions) => core.setSecret(username, password, key, value, totpCode, opOptions),
+                deleteSecret: (username, password, key, totpCode, opOptions) => core.deleteSecret(username, password, key, totpCode, opOptions),
                 sealFor: (recipientUsername, message) => core.sealForAccount(recipientUsername, message),
-                unseal: (username, password, bundle, totpCode) => core.unsealMessage(username, password, bundle, totpCode),
+                unseal: (username, password, bundle, totpCode, opOptions) => core.unsealMessage(username, password, bundle, totpCode, opOptions),
             },
             recovery: {
                 recover: (username, recoveryKey, newPassword, allowWeak) => core.recoverAccount(username, recoveryKey, newPassword, allowWeak),

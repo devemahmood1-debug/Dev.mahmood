@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { redactAuditDetail } from './audit.ts';
+import { ed25519 } from '@noble/curves/ed25519.js';
+import { buildAuditExportReport, redactAuditDetail } from './audit.ts';
 import {
   assertValidKdfParams,
   base64UrlToBytes,
@@ -60,9 +61,9 @@ function assert(cond: unknown, msg: string): asserts cond {
 }
 
 /**
- * Executes 24 real cryptographic & attack-resistance verification tests in an isolated memory vault,
- * covering every core cipher, PQ primitive, KDF bounds, and all v2/v3 security hardening fixes.
- * (Cross-process live-PID lockfile race protection is verified separately in Node against FileStorageAdapter.)
+ * Executes 39 real cryptographic & attack-resistance verification tests in isolated memory vaults,
+ * covering every core cipher, PQ primitive, KDF bounds, and all P0/P1 HISN 2.0 security hardening fixes.
+ * (FileStorageAdapter symlink/size-cap/multi-process locking & IndexedDB tests live in tests/integration.mjs.)
  */
 export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
   const results: SelfTestResult[] = [];
@@ -294,44 +295,56 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       assert(snap !== null && alice.rootFingerprint !== null, 'بيانات الخزنة مفقودة');
       const original = JSON.parse(JSON.stringify(snap));
 
-      // Attack A: escalate bob from member -> owner in vault.json
-      snap.accounts.bob.role = 'owner';
-      await storage.write(snap);
-      const integrityA = await core.verifyVaultIntegrity();
-      assert(!integrityA.manifestValid && !integrityA.valid, 'لم يُكتشف تزوير دور بوب إلى owner!');
+      try {
+        // Attack A: escalate bob from member -> owner in vault.json
+        snap.accounts.bob.role = 'owner';
+        await storage.write(snap);
+        const integrityA = await core.verifyVaultIntegrity();
+        assert(!integrityA.manifestValid && !integrityA.valid, 'لم يُكتشف تزوير دور بوب إلى owner!');
 
-      // Attack B: swap root owner's public key with attacker's key
-      const attacker = generateHybridIdentityKeys();
-      const restored = JSON.parse(JSON.stringify(original));
-      restored.accounts.alice.publicKeys.ed25519 = bytesToBase64Url(attacker.ed25519Public);
-      await storage.write(restored);
-      const pinnedCore = new HisnCore({
-        storage,
-        defaultKdfProfile: 'interactive',
-        expectedRootFingerprint: alice.rootFingerprint,
-      });
-      const integrityB = await pinnedCore.verifyVaultIntegrity();
-      assert(!integrityB.valid && !integrityB.manifestValid, 'لم يُكتشف استبدال المفتاح العام للمالك!');
-
-      await storage.write(original);
+        // Attack B: swap root owner's public key with attacker's key
+        const attacker = generateHybridIdentityKeys();
+        const restored = JSON.parse(JSON.stringify(original));
+        restored.accounts.alice.publicKeys.ed25519 = bytesToBase64Url(attacker.ed25519Public);
+        await storage.write(restored);
+        const pinnedCore = new HisnCore({
+          storage,
+          defaultKdfProfile: 'interactive',
+          expectedRootFingerprint: alice.rootFingerprint,
+        });
+        const integrityB = await pinnedCore.verifyVaultIntegrity();
+        assert(!integrityB.valid && !integrityB.manifestValid, 'لم يُكتشف استبدال المفتاح العام للمالك!');
+      } finally {
+        await storage.write(original);
+      }
       return 'كُشف تصعيد الدور واستبدال المفتاح العام فوراً عبر المانيفست الموقّع.';
     }),
   );
 
-  // 12. Revoked session token rejection
+  // 12. Revoked session token rejection (hybrid-signed TOKEN_REVOKED)
   results.push(
-    await runOne('token-revoke', 'التحقق من الجلسة الهجينة وإلغاؤها الفوري', 'الجلسات والرموز', async () => {
+    await runOne('token-revoke', 'التحقق من الجلسة الهجينة وإلغاؤها الفوري بتوقيع TOKEN_REVOKED', 'الجلسات والرموز', async () => {
       const ok = await core.verifyToken(alice.sessionToken);
       assert(ok.signaturesVerified.ed25519 && ok.signaturesVerified.mlDsa87 && ok.manifestVerified, 'فشل التحقق');
-      await core.revokeToken(alice.sessionToken);
+      // Bob is unlocked (Alice is intentionally locked by test #10); revoke Bob's own token using Bob's verified credentials
+      const bobLogin = await core.login({ username: 'bob', password: pwBob });
+      await core.revokeToken(bobLogin.sessionToken, { username: 'bob', password: pwBob });
       let rejected = false;
       try {
-        await core.verifyToken(alice.sessionToken);
+        await core.verifyToken(bobLogin.sessionToken);
       } catch {
         rejected = true;
       }
       assert(rejected, 'تم قبول رمز جلسة ملغى!');
-      return 'تم التحقق من التوقيع والمانيفست ثم رفض الرمز بعد الإلغاء.';
+      // Missing signerAuth must be rejected
+      let unauthRevokeRejected = false;
+      try {
+        await (core.revokeToken as unknown as (t: string) => Promise<void>)(alice.sessionToken);
+      } catch (e) {
+        unauthRevokeRejected = (e as HisnError).code === 'AUTH_FAILED';
+      }
+      assert(unauthRevokeRejected, 'قبل revokeToken إلغاء الرمز دون مصادقة الموقّع!');
+      return 'تم التحقق من التوقيع والمانيفست ورفض الرمز الملغى وإلزام مصادقة الموقّع.';
     }),
   );
 
@@ -366,22 +379,24 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       assert(snap !== null, 'الخزنة فارغة');
       const original = JSON.parse(JSON.stringify(snap));
 
-      // Attack A: strip signature from a signed entry
-      const signedIdx = snap.auditLog.findIndex((e) => e.expectSig && e.ed25519Sig);
-      assert(signedIdx >= 0, 'لا يوجد سجل موقّع');
-      delete snap.auditLog[signedIdx].ed25519Sig;
-      await storage.write(snap);
-      const stripCheck = await core.verifyAuditLog(externalCp);
-      assert(!stripCheck.valid, 'لم يُكتشف حذف التوقيع!');
+      try {
+        // Attack A: strip signature from a signed entry
+        const signedIdx = snap.auditLog.findIndex((e) => e.expectSig && e.ed25519Sig);
+        assert(signedIdx >= 0, 'لا يوجد سجل موقّع');
+        delete snap.auditLog[signedIdx].ed25519Sig;
+        await storage.write(snap);
+        const stripCheck = await core.verifyAuditLog(externalCp);
+        assert(!stripCheck.valid, 'لم يُكتشف حذف التوقيع!');
 
-      // Attack B: truncate tail entry covered by checkpoint
-      const trunc = JSON.parse(JSON.stringify(original));
-      trunc.auditLog.pop();
-      await storage.write(trunc);
-      const truncCheck = await core.verifyAuditLog(externalCp);
-      assert(!truncCheck.valid, 'لم يُكتشف قصّ آخر سجلات التدقيق!');
-
-      await storage.write(original);
+        // Attack B: truncate tail entry covered by checkpoint
+        const trunc = JSON.parse(JSON.stringify(original));
+        trunc.auditLog.pop();
+        await storage.write(trunc);
+        const truncCheck = await core.verifyAuditLog(externalCp);
+        assert(!truncCheck.valid, 'لم يُكتشف قصّ آخر سجلات التدقيق!');
+      } finally {
+        await storage.write(original);
+      }
       return 'كُشف حذف التوقيع الهجين وقصّ ذيل السجل فوراً.';
     }),
   );
@@ -445,31 +460,33 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         assert(snap !== null, 'الخزنة فارغة');
         const original = JSON.parse(JSON.stringify(snap));
 
-        // Attack A: remove auditCheckpoint (null)
-        snap.auditCheckpoint = null;
-        await storage.write(snap);
-        const noCpCheck = await core.verifyAuditLog();
-        assert(!noCpCheck.valid, 'تم قبول سجل تدقيق بدون auditCheckpoint!');
+        try {
+          // Attack A: remove auditCheckpoint (null)
+          snap.auditCheckpoint = null;
+          await storage.write(snap);
+          const noCpCheck = await core.verifyAuditLog();
+          assert(!noCpCheck.valid, 'تم قبول سجل تدقيق بدون auditCheckpoint!');
 
-        // Attack B: omit auditCheckpoint key, strip all signatures, set expectSig:false, recompute SHA-512 chain
-        delete (snap as { auditCheckpoint?: unknown }).auditCheckpoint;
-        let prev = 'GENESIS';
-        for (let i = 0; i < snap.auditLog.length; i++) {
-          const e = snap.auditLog[i];
-          e.expectSig = false;
-          delete e.ed25519Sig;
-          delete e.mlDsa87Sig;
-          e.prevHash = prev;
-          e.hash = sha512Base64Url(
-            utf8ToBytes(JSON.stringify([e.index, e.timestamp, e.type, e.actorId ?? '', e.detail, e.prevHash, 0])),
-          );
-          prev = e.hash;
+          // Attack B: omit auditCheckpoint key, strip all signatures, set expectSig:false, recompute SHA-512 chain
+          delete (snap as { auditCheckpoint?: unknown }).auditCheckpoint;
+          let prev = 'GENESIS';
+          for (let i = 0; i < snap.auditLog.length; i++) {
+            const e = snap.auditLog[i];
+            e.expectSig = false;
+            delete e.ed25519Sig;
+            delete e.mlDsa87Sig;
+            e.prevHash = prev;
+            e.hash = sha512Base64Url(
+              utf8ToBytes(JSON.stringify([e.index, e.timestamp, e.type, e.actorId ?? '', e.detail, e.prevHash, 0])),
+            );
+            prev = e.hash;
+          }
+          await storage.write(snap);
+          const forgedChainCheck = await core.verifyAuditLog();
+          assert(!forgedChainCheck.valid, 'تم قبول سلسلة معاد حسابها بعد حذف التواقيع ونقطة التثبيت!');
+        } finally {
+          await storage.write(original);
         }
-        await storage.write(snap);
-        const forgedChainCheck = await core.verifyAuditLog();
-        assert(!forgedChainCheck.valid, 'تم قبول سلسلة معاد حسابها بعد حذف التواقيع ونقطة التثبيت!');
-
-        await storage.write(original);
         return 'رُفض حذف نقطة التثبيت ورُفضت السلسلة المعاد حسابها بعد قلب expectSig.';
       },
     ),
@@ -797,11 +814,11 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
     ),
   );
 
-  // 25. revokeToken verifies hybrid signatures & prunes expired/overflowing revocation entries
+  // 25. revokeToken verifies hybrid signatures & fails closed instead of evicting unexpired entries
   results.push(
     await runOne(
       'revoke-token-sig-and-prune',
-      'التحقق من توقيعات الرمز قبل إبطاله وتقليم قائمة الإبطال تلقائياً',
+      'التحقق من توقيعات الرمز قبل إبطاله والرفض الآمن عند امتلاء قائمة الإبطال',
       'إدارة الجلسات',
       async () => {
         const mem = new MemoryStorageAdapter();
@@ -817,7 +834,7 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
 
         let forgedRejected = false;
         try {
-          await c.revokeToken(forgedToken);
+          await c.revokeToken(forgedToken, { username: 'rania', password: pw });
         } catch (e) {
           forgedRejected = (e as HisnError).code === 'TOKEN_INVALID';
         }
@@ -831,26 +848,34 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         const otherReg = await other.register({ username: 'rania', password: pw });
         let crossVaultRejected = false;
         try {
-          await c.revokeToken(otherReg.sessionToken);
+          await c.revokeToken(otherReg.sessionToken, { username: 'rania', password: pw });
         } catch (e) {
           crossVaultRejected = (e as HisnError).code === 'TOKEN_INVALID';
         }
         assert(crossVaultRejected, 'قبل revokeToken رمزاً من خزنة أخرى!');
 
         // Valid token revocation succeeds
-        await c.revokeToken(reg.sessionToken);
+        await c.revokeToken(reg.sessionToken, { username: 'rania', password: pw });
         const snapAfterRevoke = await mem.read();
         assert(snapAfterRevoke !== null && Object.keys(snapAfterRevoke.revokedTokenIds).length === 1, 'لم يُسجل الإبطال الصحيح!');
 
-        // Pruning drops expired entries and caps size at MAX_REVOKED_TOKENS
+        // Pruning drops expired entries ONLY and fails closed (CAPACITY_EXCEEDED) when full of unexpired entries
         const map: Record<string, number> = { expired: 100 };
-        for (let i = 0; i < MAX_REVOKED_TOKENS + 5; i++) {
+        for (let i = 0; i < MAX_REVOKED_TOKENS; i++) {
           map[`jti-${i}`] = 10_000 + i;
         }
         pruneRevokedTokens(map, 5_000);
         assert(!('expired' in map), 'لم تُحذف الرموز المنتهية!');
-        assert(Object.keys(map).length <= MAX_REVOKED_TOKENS, 'تجاوزت قائمة الإبطال الحد الأقصى!');
-        return 'رُفض الرمز المزوّر والذي يخص خزنة أخرى، وقُلِّمت القائمة للحد الأقصى.';
+        assert(Object.keys(map).length === MAX_REVOKED_TOKENS, 'يجب الاحتفاظ بكل الرموز غير المنتهية!');
+
+        let capacityFailedClosed = false;
+        try {
+          pruneRevokedTokens(map, 5_000, { reserveSlot: true });
+        } catch (e) {
+          capacityFailedClosed = (e as HisnError).code === 'CAPACITY_EXCEEDED';
+        }
+        assert(capacityFailedClosed, 'لم تفشل قائمة الإبطال بشكل آمن (CAPACITY_EXCEEDED) عند الامتلاء!');
+        return 'رُفض الرمز المزوّر ومنع طرد الرموز السارية عبر CAPACITY_EXCEEDED.';
       },
     ),
   );
@@ -1021,8 +1046,8 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         });
         assert(!badDev.allowed, 'سمح لجهاز غير موثوق!');
 
-        // Allowed when MFA + device match, flagging requireOwnerApproval
-        const okDecision = pe.evaluate({
+        // When MFA + device match with requireOwnerApproval, returns PENDING_OWNER_APPROVAL (allowed: false)
+        const pendingDecision = pe.evaluate({
           accountId: 'acc-1',
           username: 'user1',
           role: 'member',
@@ -1031,7 +1056,12 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
           deviceId: 'dev-trusted-1',
           mfaAuthenticated: true,
         });
-        assert(okDecision.allowed && okDecision.requiresOwnerApproval, 'فشل السماح المشروط أو إشارة موافقة المالك!');
+        assert(
+          pendingDecision.status === 'PENDING_OWNER_APPROVAL' &&
+            !pendingDecision.allowed &&
+            pendingDecision.requiresOwnerApproval,
+          'يجب إعادة PENDING_OWNER_APPROVAL مع allowed=false عند اشتراط موافقة المالك!',
+        );
 
         // Explicit deny overrides allow
         pe.addPolicy({
@@ -1141,6 +1171,462 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         const exported = await hisn.audit.exportReport();
         assert(exported !== null && exported.verification.valid, 'فشل تصدير تقرير التدقيق!');
         return 'تطابقت التهيئة المتزامنة ونجحت واجهة Hisn.create() دون أي تسريب أسرار.';
+      },
+    ),
+  );
+
+  // 31. P0 #1: MFA spoofing blocked — checkPermission uses ONLY signed claims.mfa
+  results.push(
+    await runOne(
+      'mfa-spoof-blocked',
+      'منع تزوير حالة MFA في checkPermission واعتماد claim موقّع فقط',
+      'أمان P0',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'Mfa!Claim#Binding2026';
+        await c.register({ username: 'maya', password: pw });
+        c.addPolicy({
+          id: 'require-mfa-export',
+          effect: 'allow',
+          roles: ['owner'],
+          permissions: ['reports:export'],
+          requireMfa: true,
+        });
+
+        // Password-only session has mfa: false
+        const noMfaLogin = await c.login({ username: 'maya', password: pw });
+        assert(noMfaLogin.claims.mfa === false, 'يجب أن تكون claims.mfa=false دون TOTP!');
+        // Even if an attacker tries passing mfaAuthenticated via untyped object, it MUST be ignored
+        const spoofAttempt = await (
+          c.checkPermission as unknown as (
+            t: string,
+            p: string,
+            ctx: Record<string, unknown>,
+          ) => ReturnType<HisnCore['checkPermission']>
+        )(noMfaLogin.sessionToken, 'reports:export', { mfaAuthenticated: true });
+        assert(!spoofAttempt.allowed && spoofAttempt.status === 'DENY', 'تم تجاوز شرط MFA بتمرير boolean من المستدعي!');
+
+        // Enable TOTP and login with real TOTP code -> signed mfa: true
+        const { secret } = await c.enableTotp('maya', pw);
+        const code = computeTotpCode(secret, Math.floor(Date.now() / 30_000));
+        const mfaLogin = await c.login({ username: 'maya', password: pw, totpCode: code });
+        assert(mfaLogin.claims.mfa === true, 'لم يُختم claims.mfa=true بعد نجاح TOTP الفعلي!');
+        const allowed = await c.checkPermission(mfaLogin.sessionToken, 'reports:export');
+        assert(allowed.allowed && allowed.status === 'ALLOW', 'رُفضت جلسة تحمل claims.mfa=true موقّعة!');
+        return 'رُفض تزوير mfaAuthenticated وقُبل فقط claim الموقّع بعد TOTP فعلي.';
+      },
+    ),
+  );
+
+  // 32. P0 #1 & #4: Ed25519 DeviceProof binding + scoped ABAC blocks RBAC fallback
+  results.push(
+    await runOne(
+      'device-proof-and-no-rbac-fallback',
+      'ربط الجهاز بتوقيع Ed25519 ومنع التراجع لـ RBAC عند فشل شرط الجهاز أو MFA',
+      'أمان P0',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'Dev1ce!Proof#Ed25519';
+        const reg = await c.register({ username: 'omar', password: pw });
+
+        // Generate a device Ed25519 keypair and enroll it inside encrypted payload
+        const devPriv = randomBytes(32);
+        const devPub = ed25519.getPublicKey(devPriv);
+        const otherPriv = randomBytes(32);
+        await c.registerDevice('omar', pw, 'laptop-01', bytesToBase64Url(devPub));
+
+        // Scoped ABAC policy restricting owner's vault:write to laptop-01
+        c.addPolicy({
+          id: 'vault-write-laptop-only',
+          effect: 'allow',
+          roles: ['owner'],
+          permissions: ['vault:write'],
+          deviceIds: ['laptop-01'],
+        });
+
+        // Login WITHOUT deviceProof -> MUST be denied (NO RBAC fallback!)
+        const noDevLogin = await c.login({ username: 'omar', password: pw });
+        const deniedNoDev = await c.checkPermission(noDevLogin.sessionToken, 'vault:write');
+        assert(!deniedNoDev.allowed, 'تراجع المحرك إلى RBAC رغم وجود سياسة ABAC مقيدة بجهاز!');
+
+        // Direct setSecret WITHOUT deviceProof -> MUST throw FORBIDDEN
+        let setBlocked = false;
+        try {
+          await c.setSecret('omar', pw, 'k', 'v');
+        } catch (e) {
+          setBlocked = (e as HisnError).code === 'FORBIDDEN';
+        }
+        assert(setBlocked, 'سمحت setSecret بالكتابة دون إثبات الجهاز المطلوب!');
+
+        // Wrong private key signature MUST be rejected
+        const nowSec = Math.floor(Date.now() / 1000);
+        const challenge = utf8ToBytes(`hisn-device-auth:${(await mem.read())!.vaultId}:${reg.account.id}:laptop-01:${nowSec}`);
+        const forgedSig = ed25519.sign(challenge, otherPriv);
+        let forgedDevRejected = false;
+        try {
+          await c.login({
+            username: 'omar',
+            password: pw,
+            deviceProof: { deviceId: 'laptop-01', timestamp: nowSec, signature: bytesToBase64Url(forgedSig) },
+          });
+        } catch (e) {
+          forgedDevRejected = (e as HisnError).code === 'AUTH_FAILED';
+        }
+        assert(forgedDevRejected, 'قبل النظام توقيع جهاز بمفتاح غير مسجّل!');
+
+        // Valid Ed25519 proof succeeds and binds claims.deviceId
+        const validSig = ed25519.sign(challenge, devPriv);
+        const proof = { deviceId: 'laptop-01', timestamp: nowSec, signature: bytesToBase64Url(validSig) };
+        const devLogin = await c.login({ username: 'omar', password: pw, deviceProof: proof });
+        assert(devLogin.claims.deviceId === 'laptop-01', 'لم يُربط deviceId داخل الرمز الموقّع!');
+        const allowed = await c.checkPermission(devLogin.sessionToken, 'vault:write');
+        assert(allowed.allowed, 'رُفض جهاز موثوق بعد إثبات Ed25519 صحيح!');
+        await c.setSecret('omar', pw, 'k', 'v', undefined, { deviceProof: proof });
+        return 'ثبت ربط الجهاز بتوقيع Ed25519 ومنع التراجع لـ RBAC عند غياب أو فشل الإثبات.';
+      },
+    ),
+  );
+
+  // 33. P0 #2: Core vault operations enforce RBAC matrix (viewer cannot write/delete)
+  results.push(
+    await runOne(
+      'vault-core-authorization-matrix',
+      'فرض مصفوفة الصلاحيات داخل نواة الخزنة (منع viewer من الكتابة والحذف)',
+      'أمان P0',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const ownerPw = '0wner!Matrix#Pass2026';
+        const viewerPw = 'V1ewer!Matrix#Pass2026';
+        await c.register({ username: 'rootm', password: ownerPw });
+        await c.register({
+          username: 'viewm',
+          password: viewerPw,
+          role: 'viewer',
+          authority: { username: 'rootm', password: ownerPw },
+        });
+
+        let writeBlocked = false;
+        try {
+          await c.setSecret('viewm', viewerPw, 'evil', 'val');
+        } catch (e) {
+          writeBlocked = (e as HisnError).code === 'FORBIDDEN';
+        }
+        assert(writeBlocked, 'استطاع حساب viewer استدعاء setSecret بكلمة مروره الصحيحة!');
+
+        let delBlocked = false;
+        try {
+          await c.deleteSecret('viewm', viewerPw, 'evil');
+        } catch (e) {
+          delBlocked = (e as HisnError).code === 'FORBIDDEN';
+        }
+        assert(delBlocked, 'استطاع حساب viewer استدعاء deleteSecret بكلمة مروره الصحيحة!');
+
+        // viewer CAN read its own vault
+        const secrets = await c.getSecrets('viewm', viewerPw);
+        assert(Object.keys(secrets).length === 0, 'فشلت قراءة خزنة viewer المسموح بها!');
+
+        // owner CAN write & delete
+        await c.setSecret('rootm', ownerPw, 'ok', '1');
+        await c.deleteSecret('rootm', ownerPw, 'ok');
+        return 'مُنع viewer من الكتابة والحذف داخل HisnCore رغم صحة كلمة المرور وسُمح له بالقراءة.';
+      },
+    ),
+  );
+
+  // 34. P0 #2: verifyToken(token, perm) enforces ABAC deny, requireMfa, and deviceIds
+  results.push(
+    await runOne(
+      'verify-token-abac-enforced',
+      'فرض سياسات ABAC (deny/MFA/device) داخل verifyToken مباشرة',
+      'أمان P0',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'Ver1fy!Abac#Guard2026';
+        const reg = await c.register({ username: 'nadia', password: pw });
+
+        // Explicit deny overrides owner RBAC
+        c.addPolicy({
+          id: 'deny-vault-write-nadia',
+          effect: 'deny',
+          usernames: ['nadia'],
+          permissions: ['vault:write'],
+        });
+        let denyBlocked = false;
+        try {
+          await c.verifyToken(reg.sessionToken, 'vault:write');
+        } catch (e) {
+          denyBlocked = (e as HisnError).code === 'FORBIDDEN';
+        }
+        assert(denyBlocked, 'تجاهلت verifyToken قاعدة ABAC deny!');
+
+        // Replace with requireMfa allow
+        c.removePolicy('deny-vault-write-nadia');
+        c.addPolicy({
+          id: 'mfa-audit-read',
+          effect: 'allow',
+          roles: ['owner'],
+          permissions: ['audit:read'],
+          requireMfa: true,
+        });
+        let mfaBlocked = false;
+        try {
+          await c.verifyToken(reg.sessionToken, 'audit:read');
+        } catch (e) {
+          mfaBlocked = (e as HisnError).code === 'FORBIDDEN';
+        }
+        assert(mfaBlocked, 'تجاهلت verifyToken شرط requireMfa!');
+        return 'طبّقت verifyToken قواعد ABAC (deny وrequireMfa) بدقة دون تجاوز.';
+      },
+    ),
+  );
+
+  // 35. P0 #3: OwnerApprovalToken single-use hybrid-signed binding enforcement
+  results.push(
+    await runOne(
+      'owner-approval-single-use-binding',
+      'فرض رمز موافقة المالك الهجين أحادي الاستخدام والمقيّد بالمورد والصلاحية',
+      'أمان P0',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const ownerPw = '0wner!Approve#Token2026';
+        const memPw = 'M3mber!Approve#Token2026';
+        await c.register({ username: 'boss_a', password: ownerPw });
+        await c.register({ username: 'dev_a', password: memPw });
+
+        c.addPolicy({
+          id: 'approve-prod-secrets',
+          effect: 'allow',
+          roles: ['member'],
+          permissions: ['vault:write'],
+          resources: ['secret:prod_*'],
+          requireOwnerApproval: true,
+        });
+
+        // Without approval -> APPROVAL_REQUIRED
+        let blockedNoApproval = false;
+        try {
+          await c.setSecret('dev_a', memPw, 'prod_db', 'val1');
+        } catch (e) {
+          blockedNoApproval = (e as HisnError).code === 'APPROVAL_REQUIRED';
+        }
+        assert(blockedNoApproval, 'لم تُمنع العملية بدون OwnerApprovalToken!');
+
+        // Issue approval bound strictly to secret:prod_db + write
+        const approval = await c.issueOwnerApproval(
+          { username: 'boss_a', password: ownerPw },
+          { requesterUsername: 'dev_a', permission: 'vault:write', resource: 'secret:prod_db', action: 'write' },
+        );
+
+        // Wrong resource MUST fail
+        let wrongResRejected = false;
+        try {
+          await c.setSecret('dev_a', memPw, 'prod_api', 'val2', undefined, { ownerApproval: approval });
+        } catch (e) {
+          wrongResRejected = (e as HisnError).code === 'FORBIDDEN';
+        }
+        assert(wrongResRejected, 'قُبل رمز موافقة لمورد مختلف!');
+
+        // Valid resource succeeds ONCE
+        await c.setSecret('dev_a', memPw, 'prod_db', 'val1', undefined, { ownerApproval: approval });
+
+        // Replay of the same approval token MUST fail
+        let replayRejected = false;
+        try {
+          await c.setSecret('dev_a', memPw, 'prod_db', 'val3', undefined, { ownerApproval: approval });
+        } catch (e) {
+          replayRejected = (e as HisnError).code === 'FORBIDDEN';
+        }
+        assert(replayRejected, 'سمح بإعادة استخدام OwnerApprovalToken مستهلك!');
+        return 'حُظرت العملية دون موافقة ورُفض استخدامها لمورد آخر أو إعادة تشغيلها.';
+      },
+    ),
+  );
+
+  // 36. P1 #12: Policy immutability & strict unknown key rejection
+  results.push(
+    await runOne(
+      'policy-immutability-strict',
+      'حصانة السياسات ضد التعديل الخارجي ورفض الحقول المجهولة',
+      'أمان P1',
+      async () => {
+        const pe = new PolicyEngine();
+        const input = {
+          id: 'immutable-rule',
+          effect: 'allow' as const,
+          roles: ['member' as const],
+          permissions: ['reports:read'],
+          resources: ['doc:a'],
+        };
+        pe.addPolicy(input);
+        // Mutate original caller object
+        input.permissions.push('vault:*');
+        input.effect = 'deny' as unknown as 'allow';
+        const listed = pe.listPolicies();
+        assert(listed[0]?.permissions, 'قائمة السياسات فارغة!');
+        listed[0].permissions.push('admin:*');
+
+        const stillAllowed = pe.evaluate({
+          accountId: 'a1',
+          username: 'u1',
+          role: 'member',
+          permission: 'reports:read',
+          resource: 'doc:a',
+        });
+        assert(stillAllowed.allowed, 'أثّر تعديل الكائن الخارجي على السياسة المخزّنة!');
+
+        const noEscalation = pe.evaluate({
+          accountId: 'a1',
+          username: 'u1',
+          role: 'member',
+          permission: 'admin:all',
+          resource: 'doc:a',
+        });
+        assert(!noEscalation.allowed, 'تسربت صلاحية مضافة عبر تعديل مصفوفة listPolicies()!');
+
+        let unknownKeyRejected = false;
+        try {
+          pe.addPolicy({
+            id: 'bad-rule',
+            effect: 'allow',
+            permissions: ['x:y'],
+            evilBypass: true,
+          } as unknown as Parameters<PolicyEngine['addPolicy']>[0]);
+        } catch (e) {
+          unknownKeyRejected = (e as HisnError).code === 'INVALID_INPUT';
+        }
+        assert(unknownKeyRejected, 'قبل PolicyEngine حقلاً مجهولاً داخل السياسة!');
+        return 'عُزلت السياسات بنسخ عميق وObject.freeze ورُفضت الحقول غير المعرّفة.';
+      },
+    ),
+  );
+
+  // 37. P1 #6: Strict schema validation of AuditEntry, auditCheckpoint, manifest & selfCert
+  results.push(
+    await runOne(
+      'strict-audit-manifest-schema',
+      'التحقق البنيوي الصارم من AuditEntry ونقطة التثبيت والمانيفست وselfCert',
+      'أمان P1',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        await c.register({ username: 'schema_u', password: 'Sch3ma!Strict#Full2026' });
+        const valid = JSON.parse(JSON.stringify(await mem.read()));
+        validateVaultStateSchema(valid);
+
+        const mutations: Array<(s: Record<string, unknown>) => void> = [
+          (s) => {
+            (s.auditLog as unknown[]).push(null);
+          },
+          (s) => {
+            (s.auditLog as Array<Record<string, unknown>>)[0].ed25519Sig = 'AAAA';
+          },
+          (s) => {
+            (s.auditCheckpoint as Record<string, unknown>).extraField = 123;
+          },
+          (s) => {
+            (s.manifest as Record<string, unknown>).version = 0;
+          },
+          (s) => {
+            s.unexpectedRootKey = 'boom';
+          },
+        ];
+        for (const mutate of mutations) {
+          const copy = JSON.parse(JSON.stringify(valid)) as Record<string, unknown>;
+          mutate(copy);
+          let rejected = false;
+          try {
+            validateVaultStateSchema(copy);
+          } catch (e) {
+            rejected = (e as HisnError).code === 'CRYPTO_INTEGRITY';
+          }
+          assert(rejected, 'قبل validateVaultStateSchema بنية خزنة معطوبة أو بحقل مجهول!');
+        }
+        return 'رُفضت كل حالات فساد AuditEntry ونقطة التثبيت والمانيفست والحقول المجهولة.';
+      },
+    ),
+  );
+
+  // 38. P1 #8: JSON-aware audit redaction + re-redaction on export report
+  results.push(
+    await runOne(
+      'audit-redaction-json-and-export',
+      'تنقيح JSON المتداخل وتنقيح Bearer/PEM وإعادة التنقيح عند تصدير التدقيق',
+      'أمان P1',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        await c.register({ username: 'audit_u', password: 'Aud1t!Redact#Json2026' });
+
+        const nasty = JSON.stringify({
+          note: 'ok',
+          password: 'JSON_SECRET_PW_777',
+          nested: { apiKey: 'SK_LIVE_999', authorization: 'Bearer XYZ_BEARER_TOKEN_123' },
+        });
+        const redJson = redactAuditDetail(nasty);
+        for (const leak of ['JSON_SECRET_PW_777', 'SK_LIVE_999', 'XYZ_BEARER_TOKEN_123']) {
+          assert(!redJson.includes(leak), `تسربت قيمة داخل JSON بعد التنقيح: ${leak}`);
+        }
+
+        const pemAndColon =
+          'token: COLON_TOK_555 Bearer BEAR_999 -----BEGIN PRIVATE KEY-----\nMIIBVQIBADAN\n-----END PRIVATE KEY-----';
+        const redPem = redactAuditDetail(pemAndColon);
+        for (const leak of ['COLON_TOK_555', 'BEAR_999', 'MIIBVQIBADAN']) {
+          assert(!redPem.includes(leak), `تسربت قيمة حساسة (colon/Bearer/PEM): ${leak}`);
+        }
+
+        const state = await mem.read();
+        assert(state !== null, 'الخزنة فارغة');
+        // Simulate a legacy unredacted entry already stored on disk and confirm export re-redacts it
+        state.auditLog[0].detail = 'legacy password=LEGACY_LEAK_444';
+        const report = buildAuditExportReport(state);
+        assert(report !== null && !JSON.stringify(report.entries).includes('LEGACY_LEAK_444'), 'لم يُعد تنقيح السجل عند التصدير!');
+        return 'نُقّحت كائنات JSON وBearer ومفاتيح PEM وأُعيد تنقيح السجلات القديمة عند التصدير.';
+      },
+    ),
+  );
+
+  // 39. P1 #7: Signed TOKEN_REVOKED updates checkpoint & deleting JTI from revokedTokenIds fails integrity
+  results.push(
+    await runOne(
+      'signed-revocation-integrity',
+      'توقيع حدث TOKEN_REVOKED وكشف حذف JTI من revokedTokenIds في فحص النزاهة',
+      'أمان P1',
+      async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'R3v0ke!Signed#Audit2026';
+        const reg = await c.register({ username: 'salma', password: pw });
+        const cpBefore = await c.getAuditCheckpoint();
+        await c.revokeToken(reg.sessionToken, { username: 'salma', password: pw });
+        const cpAfter = await c.getAuditCheckpoint();
+
+        assert(cpBefore !== null && cpAfter !== null && cpAfter.index > cpBefore.index, 'لم يُحدَّث auditCheckpoint بعد TOKEN_REVOKED!');
+        const snap = await mem.read();
+        assert(snap !== null, 'الخزنة فارغة');
+        const revokeEntry = snap.auditLog.find((e) => e.type === 'TOKEN_REVOKED');
+        assert(
+          revokeEntry !== undefined &&
+            revokeEntry.expectSig &&
+            Boolean(revokeEntry.ed25519Sig) &&
+            Boolean(revokeEntry.mlDsa87Sig),
+          'حدث TOKEN_REVOKED غير موقّع بالتوقيع الهجين!',
+        );
+
+        const healthy = await c.verifyVaultIntegrity(cpAfter);
+        assert(healthy.valid, 'فشل فحص النزاهة بعد إبطال سليم!');
+
+        // Attacker deletes the revoked JTI from state.revokedTokenIds to resurrect the session
+        const tampered = JSON.parse(JSON.stringify(snap));
+        tampered.revokedTokenIds = {};
+        await mem.write(tampered);
+        const broken = await c.verifyVaultIntegrity(cpAfter);
+        assert(!broken.valid, 'لم يكشف verifyVaultIntegrity حذف JTI موقّع من revokedTokenIds!');
+        return 'ثبت توقيع TOKEN_REVOKED وتحديث نقطة التثبيت وكشف حذف أي JTI سارٍ.';
       },
     ),
   );

@@ -182,7 +182,8 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   init                                        تهيئة خزنة محلية مشفّرة جديدة (v3)
   register --user <u> [--role <r>]            إنشاء حساب (الأدوار المرتفعة تتطلب --owner-user)
   login --user <u> [--totp <6>]               تسجيل الدخول وإصدار رمز جلسة هجين
-  verify --token <tok> [--perm <p>]           التحقق من الجلسة والمانيفست الموقّع
+  verify --token <tok> [--perm <p>]           التحقق من الجلسة والمانيفست الموقّع والسياسات
+  revoke --token <tok> --user <u> [--totp <6>]  إلغاء جلسة وتوقيع TOKEN_REVOKED وتحديث نقطة التثبيت
   verify-vault [--pin-root <fp>] [--min-manifest-version <n>]  فحص نزاهة المانيفست وسجل التدقيق
   list                                        عرض ملخص الحسابات (بدون أسرار)
   data set --user <u> --key <name>            حفظ سر معزول (القيمة عبر --val-env أو --val-stdin)
@@ -200,7 +201,7 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   import --in <file> [--owner-user <o>]       استيراد نسخة احتياطية (الخزنة القائمة تتطلب المالك الجذري)
   audit                                       فحص سلامة سلسلة التدقيق ونقطة التثبيت الموقّعة
   health                                      تقرير الصحة الأمنية للخزنة (خالي من الأسرار)
-  selftest                                    تشغيل 30 اختباراً أمنياً ومقاومة هجمات
+  selftest                                    تشغيل الاختبارات الأمنية ومقاومة الهجمات
 
 قواعد حماية الأسرار (تمنع تسريبها لسجل الطرفية):
   --password-env <VAR> / --password-stdin
@@ -339,6 +340,27 @@ async function main(): Promise<void> {
       const perm = strFlag(flags, 'perm') as Parameters<HisnCore['verifyToken']>[1];
       const verified = await core.verifyToken(token, perm);
       printOut({ ok: true, ...verified }, asJson);
+      break;
+    }
+
+    case 'revoke': {
+      const token = strFlag(flags, 'token');
+      const username = strFlag(flags, 'user');
+      if (!token || !username) {
+        throw new HisnError('INVALID_INPUT', 'يجب تحديد --token <sessionToken> و --user <signerUsername>.');
+      }
+      const password = await getSecret(flags, {
+        envFlag: 'password-env',
+        stdinFlag: 'password-stdin',
+        promptLabel: `Signer password (${username}): `,
+        forbiddenRawFlag: 'password',
+      });
+      await core.revokeToken(token, {
+        username,
+        password,
+        totpCode: strFlag(flags, 'totp'),
+      });
+      printOut({ ok: true, revoked: true }, asJson);
       break;
     }
 

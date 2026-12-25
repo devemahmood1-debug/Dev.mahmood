@@ -111,6 +111,8 @@ export interface AccountPrivatePayload {
   totpSecret: string | null; // base32 — sole authoritative 2FA gate
   /** Authoritative replay-protection counter encrypted inside payload */
   totpLastStepUsed: number;
+  /** Optional map of enrolled trusted device IDs -> Ed25519 public key (base64url) */
+  trustedDevices?: Record<string, string>;
   secrets: Record<string, string>;
   notes: string;
 }
@@ -154,7 +156,12 @@ export type AuditEventType =
   | 'PQ_MESSAGE_UNSEALED'
   | 'BACKUP_EXPORTED'
   | 'BACKUP_IMPORTED'
-  | 'ACCOUNT_DELETED';
+  | 'ACCOUNT_DELETED'
+  | 'OWNER_APPROVAL_ISSUED'
+  | 'OWNER_APPROVAL_USED'
+  | 'OWNER_APPROVAL_DENIED'
+  | 'DEVICE_REGISTERED'
+  | 'DEVICE_REVOKED';
 
 export interface AuditEntry {
   index: number;
@@ -222,6 +229,8 @@ export interface VaultState {
   auditCheckpoint: SignedAuditCheckpoint | null;
   accounts: Record<string, AccountRecord>; // keyed by normalized username
   revokedTokenIds: Record<string, number>; // jti -> expiry epoch seconds
+  /** Single-use consumed owner approval IDs -> expiry epoch seconds (optional for backwards compat) */
+  usedApprovalIds?: Record<string, number>;
   auditLog: AuditEntry[];
 }
 
@@ -257,6 +266,25 @@ export interface SessionClaims {
   tokenVersion: number;
   iat: number; // epoch seconds
   exp: number; // epoch seconds
+  /** True ONLY when the issuing authentication actually verified TOTP against encrypted payload.totpSecret */
+  mfa?: boolean;
+  /** Set ONLY when the device proved possession of an enrolled trusted device Ed25519 private key */
+  deviceId?: string;
+}
+
+export interface OwnerApprovalToken {
+  schema: 'hisn-approval/v1';
+  approvalId: string; // UUID v4, single-use
+  vaultId: string;
+  ownerId: string;
+  requesterId: string;
+  permission: string;
+  resource?: string;
+  action?: string;
+  iat: number; // epoch seconds
+  exp: number; // epoch seconds
+  ed25519Sig: string;
+  mlDsa87Sig: string;
 }
 
 export interface RegisterResult {
@@ -365,7 +393,9 @@ export type HisnErrorCode =
   | 'CRYPTO_INTEGRITY'
   | 'RECOVERY_FAILED'
   | 'BACKUP_INVALID'
-  | 'LOCK_TIMEOUT';
+  | 'LOCK_TIMEOUT'
+  | 'CAPACITY_EXCEEDED'
+  | 'APPROVAL_REQUIRED';
 
 export class HisnError extends Error {
   public readonly code: HisnErrorCode;
