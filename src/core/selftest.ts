@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: MIT
  *
- * Executes 42 cryptographic and adversarial security self-tests.
+ * Executes 43 cryptographic and adversarial security self-tests.
  */
 
 import { ed25519 } from '@noble/curves/ed25519.js';
@@ -1745,6 +1745,33 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       assert(bulkDenied, 'تمكن الحساب من تصدير جميع الأسرار رغم سياسة المفتاح الواحد.');
 
       return 'سمحت النواة بمفتاح واحد فقط ورفضت المفتاح المحظور وقراءة الخزنة الشاملة.';
+    },
+  ));
+
+  // 43. A root owner's operation changing another account's role must not anchor the owner's tokenVersion.
+  results.push(await runOne(
+    'token-version-target-isolation',
+    'ربط مرساة tokenVersion بالحساب المستهدف لا بمنفذ تغيير الدور',
+    'أمان P0',
+    async () => {
+      const mem = new MemoryStorageAdapter();
+      const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+      const ownerPw = '0wner!Marker#Isolation2026';
+      const memberPw = 'M3mber!Marker#Isolation2026';
+      const owner = await c.register({ username: 'marker_owner', password: ownerPw });
+      const member = await c.register({ username: 'marker_member', password: memberPw });
+      await c.setRole(
+        { username: 'marker_owner', password: ownerPw },
+        'marker_member',
+        'admin',
+      );
+      const ownerSession = await c.verifyToken(owner.sessionToken);
+      assert(ownerSession.account.username === 'marker_owner', 'تم إبطال جلسة المالك عند تغيير دور حساب آخر.');
+      let targetSessionRejected = false;
+      try { await c.verifyToken(member.sessionToken); }
+      catch (e) { targetSessionRejected = (e as HisnError).code === 'TOKEN_INVALID'; }
+      assert(targetSessionRejected, 'لم تُبطل جلسة الحساب المستهدف بعد تغيير دوره.');
+      return 'احتُفظ بجلسة المالك وأُبطلت جلسة الحساب المستهدف فقط.';
     },
   ));
 

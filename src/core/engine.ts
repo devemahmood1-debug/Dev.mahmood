@@ -1315,11 +1315,18 @@ export class HisnCore {
     if (!record || record.username !== claims.username) {
       throw new HisnError('TOKEN_INVALID', 'الحساب المرتبط برمز الجلسة غير موجود أو غير متطابق.');
     }
-    const versionEvent = [...state.auditLog].reverse().find(
-      (entry) =>
-        (entry.actorId === record.id || entry.detail.includes(`targetId=${record.id}`)) &&
-        /(?:^|\s)tokenVersion=/.test(entry.detail),
-    );
+    const versionEvent = [...state.auditLog].reverse().find((entry) => {
+      const isOwnInvalidation =
+        entry.actorId === record.id &&
+        (entry.type === 'PASSWORD_CHANGED' ||
+          entry.type === 'ACCOUNT_RECOVERED' ||
+          entry.type === 'DEVICE_REGISTERED' ||
+          entry.type === 'DEVICE_REVOKED');
+      const isTargetRoleChange =
+        entry.type === 'ROLE_CHANGED' &&
+        entry.detail.split(/\s+/).includes(`targetId=${record.id}`);
+      return (isOwnInvalidation || isTargetRoleChange) && /(?:^|\s)tokenVersion=/.test(entry.detail);
+    });
     if (versionEvent) {
       const versionMatch = /(?:^|\s)tokenVersion=(\d+)(?:\s|$)/.exec(versionEvent.detail);
       if (!versionMatch || Number(versionMatch[1]) !== record.tokenVersion) {
