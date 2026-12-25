@@ -334,7 +334,37 @@ async function main() {
       assert.ok(otherAccountChallenge.challengeId, 'Per-account limit incorrectly blocked another account.');
     });
 
-    // 8. PolicyEngine randomized mutation/fuzz sanity check on default-deny and immutability
+    // 8. Untrusted backup and external checkpoint inputs are bounded before hashing/decoding.
+    await test('Backup and external audit checkpoint input size bounds', async () => {
+      const storage = new MemoryStorageAdapter();
+      const core = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+      await core.init();
+      const passphrase = 'Backup#InputBound2026';
+      const bundle = await core.exportBackup(passphrase, 'interactive');
+      const oversizedBundle = {
+        ...bundle,
+        envelope: {
+          ...bundle.envelope,
+          ct: 'A'.repeat(Math.ceil((MAX_VAULT_FILE_BYTES + 64) * 4 / 3) + 1),
+        },
+      };
+      await assert.rejects(
+        () => new HisnCore({ storage: new MemoryStorageAdapter() }).importBackup(oversizedBundle, passphrase),
+        (err) => err && err.code === 'BACKUP_INVALID',
+      );
+
+      const auditStorage = new MemoryStorageAdapter();
+      const hisn = await Hisn.create({ storage: auditStorage, security: { kdf: 'interactive' } });
+      await hisn.accounts.register({ username: 'checkpoint_u', password: 'Ch3ckpoint!Bound#2026' });
+      const checkpoint = await hisn.audit.checkpoint();
+      assert.ok(checkpoint, 'Expected a signed checkpoint after account registration.');
+      const oversizedCheckpoint = { ...checkpoint, mlDsa87Sig: 'A'.repeat(1_000_000) };
+      const result = await hisn.audit.verify(oversizedCheckpoint);
+      assert.equal(result.valid, false);
+      assert.match(result.reason ?? '', /نقطة التثبيت الخارجية/);
+    });
+
+    // 9. PolicyEngine randomized mutation/fuzz sanity check on default-deny and immutability
     await test('PolicyEngine: randomized scoped rules never leak unauthorized permissions', async () => {
       const pe = new PolicyEngine();
       pe.addPolicy({
