@@ -61,6 +61,7 @@ interface PendingDeviceChallenge {
 export class SessionEngine {
   private readonly pendingDeviceChallenges = new Map<string, PendingDeviceChallenge>();
   private static readonly MAX_PENDING_DEVICE_CHALLENGES = 1024;
+  private static readonly MAX_PENDING_DEVICE_CHALLENGES_PER_ACCOUNT = 16;
   private static readonly DEVICE_CHALLENGE_TTL_SECONDS = 120;
 
   /**
@@ -82,8 +83,17 @@ export class SessionEngine {
         this.pendingDeviceChallenges.delete(id);
       }
     }
-    if (this.pendingDeviceChallenges.size >= SessionEngine.MAX_PENDING_DEVICE_CHALLENGES) {
-      throw new HisnError('CAPACITY_EXCEEDED', 'بلغت تحديات الأجهزة المعلّقة الحد الأقصى؛ أعد المحاولة بعد انتهاء بعضها.');
+    const pendingForAccount = [...this.pendingDeviceChallenges.values()].filter(
+      (pending) => pending.accountId === record.id,
+    ).length;
+    if (
+      pendingForAccount >= SessionEngine.MAX_PENDING_DEVICE_CHALLENGES_PER_ACCOUNT ||
+      this.pendingDeviceChallenges.size >= SessionEngine.MAX_PENDING_DEVICE_CHALLENGES
+    ) {
+      throw new HisnError(
+        'CAPACITY_EXCEEDED',
+        'بلغت تحديات الأجهزة المعلّقة الحد الأقصى لهذا الحساب أو لهذه العملية؛ أعد المحاولة بعد انتهاء بعضها.',
+      );
     }
 
     const challengeId = uuidV4();

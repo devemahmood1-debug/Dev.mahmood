@@ -423,6 +423,23 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       }
       assert(blockedMember, 'تم السماح لعضو عادي باستبدال الخزنة!');
 
+      await core.importBackup(
+        bundle,
+        'Backup#Passphrase!2026',
+        { username: 'alice', password: pwAlice },
+      );
+      const importedState = await storage.read();
+      const importEvent = importedState?.auditLog.at(-1);
+      assert(
+        importEvent?.type === 'BACKUP_IMPORTED' &&
+        importEvent.expectSig === true &&
+        Boolean(importEvent.ed25519Sig) &&
+        Boolean(importEvent.mlDsa87Sig),
+        'لم يُسجّل استيراد النسخة داخل الخزنة نفسها كتدقيق موقّع من المالك الجذري.',
+      );
+      const importAudit = await core.verifyAuditLog();
+      assert(importAudit.valid, `فشل سجل التدقيق بعد الاستعادة المصرّح بها: ${importAudit.reason ?? 'unknown'}`);
+
       // Restoring into an empty vault with correct passphrase must succeed
       const restored = await new HisnCore({ storage: new MemoryStorageAdapter() }).importBackup(
         bundle,
@@ -1572,7 +1589,36 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
           }
           assert(rejected, 'قبل validateVaultStateSchema بنية خزنة معطوبة أو بحقل مجهول!');
         }
-        return 'رُفضت كل حالات فساد AuditEntry ونقطة التثبيت والمانيفست والحقول المجهولة.';
+
+        const schemaPassword = 'Sch3ma!Strict#Full2026';
+        await c.register({ username: 'schema_member', password: 'M3mber!Grant#Anchor2026' });
+        await c.endorseAccount({ username: 'schema_u', password: schemaPassword }, 'schema_member');
+        const completeState = await mem.read();
+        assert(completeState !== null, 'الخزنة فارغة قبل اختبار مراسي الحسابات.');
+
+        const missingGrantAccount = JSON.parse(JSON.stringify(completeState));
+        const removedAccount = missingGrantAccount.accounts.schema_member;
+        missingGrantAccount.archivedPublicKeys[removedAccount.id] = { ...removedAccount.publicKeys };
+        delete missingGrantAccount.accounts.schema_member;
+        await mem.write(missingGrantAccount);
+        const danglingGrantCheck = await c.verifyVaultIntegrity();
+        assert(
+          !danglingGrantCheck.valid &&
+          danglingGrantCheck.issues.some((issue) => issue.includes('منحة المانيفست')),
+          'قُبلت منحة موقّعة لحساب لم يعد موجوداً في جدول الحسابات.',
+        );
+
+        await mem.write(completeState);
+        const missingRootAccount = JSON.parse(JSON.stringify(completeState));
+        delete missingRootAccount.accounts.schema_u;
+        await mem.write(missingRootAccount);
+        const missingRootCheck = await c.verifyVaultIntegrity();
+        assert(
+          !missingRootCheck.valid &&
+          missingRootCheck.issues.some((issue) => issue.includes('حساب المالك الجذري')),
+          'قُبلت خزنة لا تحتوي سجل حساب المالك الجذري المشار إليه.',
+        );
+        return 'رُفضت البنى غير الصالحة، والمنح اليتيمة، وغياب سجل المالك الجذري.';
       },
     ),
   );

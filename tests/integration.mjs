@@ -314,7 +314,27 @@ async function main() {
       }
     });
 
-    // 7. PolicyEngine randomized mutation/fuzz sanity check on default-deny and immutability
+    // 7. Public SDK must not expose destructive audit test hooks; device challenges are bounded per account.
+    await test('SDK surface and per-account pending device challenge cap', async () => {
+      const adapter = new MemoryStorageAdapter();
+      const hisn = await Hisn.create({ storage: adapter, security: { kdf: 'interactive' } });
+      assert.equal('simulateTamper' in hisn.audit, false, 'Public SDK leaked the destructive audit test hook.');
+
+      await hisn.accounts.register({ username: 'challenge_a', password: 'Ch4llenge!A#Bound2026' });
+      for (let i = 0; i < 16; i += 1) {
+        await hisn.devices.challenge('challenge_a', `device-${i}`);
+      }
+      await assert.rejects(
+        () => hisn.devices.challenge('challenge_a', 'device-overflow'),
+        (err) => err && err.code === 'CAPACITY_EXCEEDED',
+      );
+
+      await hisn.accounts.register({ username: 'challenge_b', password: 'Ch4llenge!B#Bound2026' });
+      const otherAccountChallenge = await hisn.devices.challenge('challenge_b', 'device-other');
+      assert.ok(otherAccountChallenge.challengeId, 'Per-account limit incorrectly blocked another account.');
+    });
+
+    // 8. PolicyEngine randomized mutation/fuzz sanity check on default-deny and immutability
     await test('PolicyEngine: randomized scoped rules never leak unauthorized permissions', async () => {
       const pe = new PolicyEngine();
       pe.addPolicy({

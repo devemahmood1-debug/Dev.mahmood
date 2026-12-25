@@ -180,7 +180,6 @@ export interface HisnPlatform {
     list: () => ReturnType<HisnCore['getAuditLog']>;
     checkpoint: () => ReturnType<HisnCore['getAuditCheckpoint']>;
     verify: (externalCheckpoint?: SignedAuditCheckpoint) => ReturnType<HisnCore['verifyAuditLog']>;
-    simulateTamper: () => ReturnType<HisnCore['simulateAuditTamper']>;
     exportReport: (externalCheckpoint?: SignedAuditCheckpoint) => ReturnType<HisnCore['exportAuditReport']>;
   };
   /** Integrity & Diagnostics Engine */
@@ -274,7 +273,6 @@ export const Hisn = {
         list: () => core.getAuditLog(),
         checkpoint: () => core.getAuditCheckpoint(),
         verify: (externalCheckpoint) => core.verifyAuditLog(externalCheckpoint),
-        simulateTamper: () => core.simulateAuditTamper(),
         exportReport: (externalCheckpoint) => core.exportAuditReport(externalCheckpoint),
       },
       integrity: {

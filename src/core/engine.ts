@@ -513,10 +513,21 @@ export class HisnCore {
     }
 
     const rootAcc = this.getAccountById(state, state.rootOwnerId);
-    if (rootAcc) {
-      if (rootAcc.role !== 'owner' || !publicKeysEqual(rootAcc.publicKeys, state.rootOwnerPublicKeys)) {
-        return { valid: false, reason: 'تم تعديل دور أو مفاتيح المالك الجذري داخل ملف الخزنة.' };
-      }
+    if (!rootAcc) {
+      return { valid: false, reason: 'سجل حساب المالك الجذري مفقود رغم بقاء rootOwnerId والمانيفست؛ تُرفض الخزنة.' };
+    }
+    if (rootAcc.role !== 'owner' || !publicKeysEqual(rootAcc.publicKeys, state.rootOwnerPublicKeys)) {
+      return { valid: false, reason: 'تم تعديل دور أو مفاتيح المالك الجذري داخل ملف الخزنة.' };
+    }
+
+    const rootGrant = m.accountGrants[rootAcc.username];
+    if (
+      !rootGrant ||
+      rootGrant.id !== rootAcc.id ||
+      rootGrant.role !== 'owner' ||
+      !publicKeysEqual(rootGrant.publicKeys, rootAcc.publicKeys)
+    ) {
+      return { valid: false, reason: 'منحة المالك الجذري مفقودة أو لا تطابق سجل المالك داخل المانيفست الموقّع.' };
     }
 
     // CRITICAL FIX #3: Verify EVERY account (owner, admin, viewer, AND member) public keys & role!
@@ -537,6 +548,23 @@ export class HisnCore {
             reason: `الحساب (@${acc.username}) يفتقر لتوقيع المانيفست أو الشهادة الذاتية الصالحة (تعديل محتمل في الدور أو المفاتيح العامة).`,
           };
         }
+      }
+    }
+
+    // Reject dangling grants: deleting an endorsed account without a root-signed manifest update
+    // must not leave the old grant silently trusted.
+    for (const [username, grant] of Object.entries(m.accountGrants)) {
+      const acc = this.getAccountByUsername(state, username);
+      if (
+        !acc ||
+        acc.id !== grant.id ||
+        acc.role !== grant.role ||
+        !publicKeysEqual(acc.publicKeys, grant.publicKeys)
+      ) {
+        return {
+          valid: false,
+          reason: `منحة المانيفست للحساب (@${username}) لا تقابل حساباً حياً مطابقاً؛ قد يكون السجل حُذف دون إعادة توقيع المانيفست.`,
+        };
       }
     }
 
@@ -2190,7 +2218,7 @@ export class HisnCore {
     return this.storage.withLock(async () => {
       const existing = await this.storage.read();
       let actingOwner: UnlockedAccount | null = null;
-      if (existing && Object.keys(existing.accounts).length > 0) {
+      if (existing && (Object.keys(existing.accounts).length > 0 || existing.rootOwnerId !== null)) {
         if (!ownerAuth) {
           throw new HisnError(
             'FORBIDDEN',
@@ -2232,6 +2260,22 @@ export class HisnCore {
         plaintext = decryptEnvelope(bundle.envelope, derived, `backup:${bundle.vaultId}`);
         const restored: unknown = JSON.parse(bytesToUtf8(plaintext));
         validateVaultStateSchema(restored);
+        if (restored.vaultId !== bundle.vaultId) {
+          throw new HisnError('CRYPTO_INTEGRITY', 'معرّف الخزنة داخل النسخة لا يطابق معرّف النسخة الخارجي المرتبط بالتشفير.');
+        }
+        if (
+          existing &&
+          existing.rootOwnerId !== null &&
+          existing.vaultId === restored.vaultId &&
+          (
+            existing.rootOwnerId !== restored.rootOwnerId ||
+            !existing.rootOwnerPublicKeys ||
+            !restored.rootOwnerPublicKeys ||
+            !publicKeysEqual(existing.rootOwnerPublicKeys, restored.rootOwnerPublicKeys)
+          )
+        ) {
+          throw new HisnError('CRYPTO_INTEGRITY', 'ترفض الاستعادة تغيير هوية المالك الجذري داخل معرّف الخزنة نفسه.');
+        }
         const mCheck = this.verifyManifestInternal(restored);
         if (!mCheck.valid) {
           throw new HisnError('CRYPTO_INTEGRITY', `النسخة الاحتياطية تفشل فحص المانيفست: ${mCheck.reason}`);
@@ -2247,7 +2291,26 @@ export class HisnCore {
             `النسخة الاحتياطية تفشل فحص سجل التدقيق أو الإبطالات: ${backupIntegrity.issues.join(' | ')}`,
           );
         }
-        this.appendAudit(restored, 'BACKUP_IMPORTED', actingOwner?.record.id ?? null, `sourceVault=${bundle.vaultId}`);
+        const sameVaultOwner =
+          Boolean(
+            actingOwner &&
+            existing &&
+            existing.vaultId === restored.vaultId &&
+            existing.rootOwnerId === restored.rootOwnerId &&
+            actingOwner.record.id === restored.rootOwnerId &&
+            existing.rootOwnerPublicKeys &&
+            restored.rootOwnerPublicKeys &&
+            publicKeysEqual(existing.rootOwnerPublicKeys, restored.rootOwnerPublicKeys),
+          );
+        this.appendAudit(
+          restored,
+          'BACKUP_IMPORTED',
+          sameVaultOwner ? actingOwner!.record.id : null,
+          `sourceVault=${bundle.vaultId}`,
+          sameVaultOwner
+            ? { ed25519Secret: actingOwner!.edSecret, mlDsa87Secret: actingOwner!.pqSecret }
+            : undefined,
+        );
         await this.storage.write(restored);
         return restored;
       } catch (err) {
