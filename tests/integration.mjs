@@ -354,7 +354,7 @@ async function main() {
       );
 
       await assert.rejects(
-        () => hisn.accounts.register({ username: 'oversized_pw', password: 'P'.repeat(4097) }),
+        () => core.register({ username: 'oversized_pw', password: 'P'.repeat(4097) }),
         (err) => err && err.code === 'WEAK_PASSWORD',
       );
       await assert.rejects(
