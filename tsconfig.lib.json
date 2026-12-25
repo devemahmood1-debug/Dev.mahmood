@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+    "lib": ["ES2022", "DOM"],
+    "outDir": "./dist-lib",
+    "rootDir": ".",
+    "declaration": true,
+    "sourceMap": false,
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": ["src/core/**/*.ts", "cli.ts"],
+  "exclude": ["dist", "dist-lib", "node_modules"]
+}

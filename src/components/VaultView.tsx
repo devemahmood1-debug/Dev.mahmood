@@ -18,6 +18,7 @@ interface VaultViewProps {
 export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewProps) {
   const [user, setUser] = useState(accounts[0]?.username ?? '');
   const [pw, setPw] = useState('');
+  const [totp, setTotp] = useState('');
   const [secrets, setSecrets] = useState<Record<string, string> | null>(null);
   const [newKey, setNewKey] = useState('');
   const [newVal, setNewVal] = useState('');
@@ -29,13 +30,14 @@ export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewP
   const [sealedJson, setSealedJson] = useState('');
   const [unsealUser, setUnsealUser] = useState(accounts[0]?.username ?? '');
   const [unsealPw, setUnsealPw] = useState('');
+  const [unsealTotp, setUnsealTotp] = useState('');
   const [unsealedResult, setUnsealedResult] = useState<string | null>(null);
 
   const loadSecrets = async (e?: React.FormEvent) => {
     e?.preventDefault();
     setBusy(true);
     try {
-      const data = await core.getSecrets(user, pw);
+      const data = await core.getSecrets(user, pw, totp || undefined);
       setSecrets(data);
       notify('ok', `تم فك تشفير خزنة @${user} بنجاح.`);
     } catch (err) {
@@ -50,8 +52,8 @@ export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewP
     e.preventDefault();
     setBusy(true);
     try {
-      await core.setSecret(user, pw, newKey, newVal);
-      const data = await core.getSecrets(user, pw);
+      await core.setSecret(user, pw, newKey, newVal, totp || undefined);
+      const data = await core.getSecrets(user, pw, totp || undefined);
       setSecrets(data);
       setNewKey('');
       setNewVal('');
@@ -67,8 +69,8 @@ export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewP
   const removeSecret = async (key: string) => {
     setBusy(true);
     try {
-      await core.deleteSecret(user, pw, key);
-      const data = await core.getSecrets(user, pw);
+      await core.deleteSecret(user, pw, key, totp || undefined);
+      const data = await core.getSecrets(user, pw, totp || undefined);
       setSecrets(data);
       await onVaultUpdated();
       notify('ok', `تم حذف السر "${key}".`);
@@ -99,7 +101,7 @@ export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewP
     setBusy(true);
     try {
       const parsed = JSON.parse(sealedJson) as SealedMessageBundle;
-      const text = await core.unsealMessage(unsealUser, unsealPw, parsed);
+      const text = await core.unsealMessage(unsealUser, unsealPw, parsed, unsealTotp || undefined);
       setUnsealedResult(text);
       await onVaultUpdated();
       notify('ok', 'تم فك الختم الكمي بنجاح والتحقق من سلامة الرسالة.');
@@ -117,11 +119,11 @@ export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewP
         <div>
           <h2 className="text-base font-semibold text-slate-900">الخزنة المعزولة لكل حساب (Encrypted KV Store)</h2>
           <p className="text-xs text-slate-500 mt-1">
-            تُشفَّر كل القيم بمفتاح DEK الخاص بالحساب فقط؛ لا يمكن لأي حساب محلي آخر قراءتها حتى لو امتلك ملف الخزنة الكامل.
+            تُشفَّر كل القيم بمفتاح DEK الخاص بالحساب فقط؛ ويلزم رمز TOTP أيضاً إذا كان مفعّلاً على الحساب.
           </p>
         </div>
 
-        <form onSubmit={loadSecrets} className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <form onSubmit={loadSecrets} className="grid grid-cols-1 gap-3 sm:grid-cols-4">
           <input
             type="text"
             dir="ltr"
@@ -138,6 +140,15 @@ export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewP
             value={pw}
             onChange={(e) => setPw(e.target.value)}
             placeholder="كلمة مرور الحساب"
+            className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-slate-900 focus:outline-none"
+          />
+          <input
+            type="text"
+            dir="ltr"
+            maxLength={6}
+            value={totp}
+            onChange={(e) => setTotp(e.target.value)}
+            placeholder="TOTP (إن وُجد)"
             className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-slate-900 focus:outline-none"
           />
           <button

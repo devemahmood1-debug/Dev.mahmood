@@ -66,10 +66,14 @@ export function AccountsView({
   const [mgUser, setMgUser] = useState('');
   const [mgOldPw, setMgOldPw] = useState('');
   const [mgNewPw, setMgNewPw] = useState('');
+  const [mgTotp, setMgTotp] = useState('');
   const [mgRecKey, setMgRecKey] = useState('');
   const [totpSetup, setTotpSetup] = useState<{ secret: string; otpAuthUri: string; username: string } | null>(null);
   const [roleTarget, setRoleTarget] = useState('');
   const [roleValue, setRoleValue] = useState<AccountRole>('admin');
+  const [ownerAuthUser, setOwnerAuthUser] = useState('');
+  const [ownerAuthPw, setOwnerAuthPw] = useState('');
+  const [ownerAuthTotp, setOwnerAuthTotp] = useState('');
 
   const pwAssessment = useMemo(() => assessPassword(regPw, 12), [regPw]);
 
@@ -160,9 +164,10 @@ export function AccountsView({
     e.preventDefault();
     setBusy(true);
     try {
-      await core.changePassword(mgUser, mgOldPw, mgNewPw);
+      await core.changePassword(mgUser, mgOldPw, mgNewPw, mgTotp || undefined);
       setMgOldPw('');
       setMgNewPw('');
+      setMgTotp('');
       await onVaultUpdated();
       notify('ok', 'تم تغيير كلمة المرور وإعادة تغليف مفتاح DEK وإبطال الجلسات السابقة.');
     } catch (err) {
@@ -192,7 +197,7 @@ export function AccountsView({
   const handleEnableTotp = async () => {
     setBusy(true);
     try {
-      const res = await core.enableTotp(mgUser, mgOldPw);
+      const res = await core.enableTotp(mgUser, mgOldPw, mgTotp || undefined);
       setTotpSetup({ ...res, username: mgUser });
       await onVaultUpdated();
       notify('ok', 'تم تفعيل المصادقة الثنائية TOTP وتشفير السر داخل خزنة الحساب.');
@@ -206,8 +211,9 @@ export function AccountsView({
   const handleDisableTotp = async () => {
     setBusy(true);
     try {
-      await core.disableTotp(mgUser, mgOldPw);
+      await core.disableTotp(mgUser, mgOldPw, mgTotp);
       setTotpSetup(null);
+      setMgTotp('');
       await onVaultUpdated();
       notify('ok', 'تم تعطيل المصادقة الثنائية للحساب.');
     } catch (err) {
@@ -219,15 +225,17 @@ export function AccountsView({
 
   const handleRoleChange = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeToken) {
-      notify('err', 'سجّل الدخول بحساب يملك صلاحية accounts:admin أولاً.');
-      return;
-    }
     setBusy(true);
     try {
-      await core.setRole(activeToken, roleTarget, roleValue);
+      await core.setRole(
+        { username: ownerAuthUser, password: ownerAuthPw, totpCode: ownerAuthTotp || undefined },
+        roleTarget,
+        roleValue,
+      );
+      setOwnerAuthPw('');
+      setOwnerAuthTotp('');
       await onVaultUpdated();
-      notify('ok', `تم تحديث دور الحساب @${roleTarget} إلى ${roleValue}.`);
+      notify('ok', `تم تحديث دور الحساب @${roleTarget} إلى ${roleValue} وإعادة توقيع المانيفست.`);
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'تعذر تحديث الدور.');
     } finally {
@@ -550,6 +558,18 @@ export function AccountsView({
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-slate-900 focus:outline-none"
               />
             </label>
+            <label className="block space-y-1">
+              <span className="text-xs font-semibold text-slate-700">رمز TOTP الحالي (مطلوب عند تفعيل 2FA أو تعطيلها)</span>
+              <input
+                type="text"
+                dir="ltr"
+                maxLength={6}
+                value={mgTotp}
+                onChange={(e) => setMgTotp(e.target.value)}
+                placeholder="000000"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tracking-widest focus:border-slate-900 focus:outline-none"
+              />
+            </label>
             <button
               type="button"
               disabled={busy}
@@ -586,7 +606,7 @@ export function AccountsView({
             <div className="rounded-lg border border-slate-200 bg-white p-6 space-y-4">
               <h2 className="text-base font-semibold text-slate-900">المصادقة الثنائية TOTP (RFC 6238)</h2>
               <p className="text-xs text-slate-600">
-                أدخل اسم المستخدم وكلمة المرور الحالية في اللوحة المقابلة لتفعيل أو تعطيل TOTP.
+                أدخل اسم المستخدم وكلمة المرور الحالية (ورمز TOTP الحالي للتعطيل) في اللوحة المقابلة.
               </p>
               <div className="flex flex-wrap gap-2">
                 <button
@@ -600,7 +620,7 @@ export function AccountsView({
                 </button>
                 <button
                   type="button"
-                  disabled={busy || !mgUser || !mgOldPw}
+                  disabled={busy || !mgUser || !mgOldPw || !mgTotp}
                   onClick={handleDisableTotp}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
                 >
@@ -622,15 +642,46 @@ export function AccountsView({
               )}
             </div>
 
-            <form onSubmit={handleRoleChange} className="rounded-lg border border-slate-200 bg-white p-6 space-y-4">
-              <h2 className="text-base font-semibold text-slate-900">إدارة الأدوار والصلاحيات (RBAC)</h2>
+            <form onSubmit={handleRoleChange} className="rounded-lg border border-slate-200 bg-white p-6 space-y-3">
+              <h2 className="text-base font-semibold text-slate-900">إدارة الأدوار وإعادة توقيع المانيفست</h2>
+              <p className="text-xs text-slate-500">تتطلب بيانات المالك الجذري لإعادة توقيع صلاحيات الخزنة.</p>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <input
                   type="text"
                   dir="ltr"
+                  required
+                  value={ownerAuthUser}
+                  onChange={(e) => setOwnerAuthUser(e.target.value)}
+                  placeholder="owner username"
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-slate-900 focus:outline-none"
+                />
+                <input
+                  type="password"
+                  dir="ltr"
+                  required
+                  value={ownerAuthPw}
+                  onChange={(e) => setOwnerAuthPw(e.target.value)}
+                  placeholder="owner password"
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+              <input
+                type="text"
+                dir="ltr"
+                maxLength={6}
+                value={ownerAuthTotp}
+                onChange={(e) => setOwnerAuthTotp(e.target.value)}
+                placeholder="owner TOTP (إن وُجد)"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-slate-900 focus:outline-none"
+              />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <input
+                  type="text"
+                  dir="ltr"
+                  required
                   value={roleTarget}
                   onChange={(e) => setRoleTarget(e.target.value)}
-                  placeholder="username"
+                  placeholder="target username"
                   className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-slate-900 focus:outline-none"
                 />
                 <select
@@ -650,7 +701,7 @@ export function AccountsView({
                 disabled={busy}
                 className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-900 hover:bg-slate-50 disabled:opacity-50"
               >
-                تحديث الدور (يتطلب جلسة owner/admin)
+                تحديث الدور وإعادة توقيع المانيفست
               </button>
             </form>
           </div>

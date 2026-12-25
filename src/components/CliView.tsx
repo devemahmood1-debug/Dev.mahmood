@@ -14,62 +14,61 @@ interface CliSnippet {
 
 const SNIPPETS: CliSnippet[] = [
   {
-    title: '01. تشغيل الاختبارات الأمنية (12 اختباراً)',
-    desc: 'يتحقق من التشفير المزدوج والتوقيع الهجين ومقاومة التلاعب والقفل التصاعدي.',
+    title: '01. تثبيت المكتبة في أي تطبيق أو Termux بأمر واحد',
+    desc: 'بعد نشر المستودع على GitHub يمكن لأي مطور تثبيتها مباشرة واستدعاء أمر hisn-auth.',
+    cmd: 'npm install github:USERNAME/REPO',
+  },
+  {
+    title: '02. تشغيل الاختبارات الأمنية (16 اختباراً)',
+    desc: 'يشمل التشفير المزدوج، قفل TOTP، منع تجاوز القفل، كشف تزوير المانيفست، وحماية التدقيق والتزامن.',
     cmd: 'npm run -s hisn -- selftest',
   },
   {
-    title: '02. تهيئة خزنة محلية مشفّرة',
-    desc: 'ينشئ ملف .hisn-vault/vault.json بصلاحيات 0700 للمجلد و0600 للملف.',
+    title: '03. تهيئة خزنة محلية مشفّرة (v2)',
+    desc: 'تُكتب بملف قفل متزامن وصلاحيات 0700 للمجلد و0600 للملف.',
     cmd: 'npm run -s hisn -- init --kdf standard --suite cascade --json',
   },
   {
-    title: '03. إنشاء حساب جديد',
-    desc: 'تمرير كلمة المرور عبر متغير بيئة يمنع ظهورها في سجل الطرفية.',
+    title: '04. إنشاء حساب المالك الجذري الأول',
+    desc: 'يُنشئ المالك الجذري ويوقّع مانيفست الصلاحيات ويعيد rootFingerprint للتثبيت داخل تطبيقك.',
     cmd: "HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- register --user admin --password-env HISN_PW --json",
   },
   {
-    title: '04. تسجيل الدخول وإصدار جلسة هجينة',
-    desc: 'يُصدر رمز جلسة موقّع بـ Ed25519 + ML-DSA-87 جاهز للاستخدام في تطبيقك.',
-    cmd: "HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- login --user admin --password-env HISN_PW --json",
+    title: '05. حفظ سر معزول بدون تسريب القيمة بسجل الطرفية',
+    desc: 'تم منع --val المباشر؛ تمرّر القيمة عبر --val-env أو --val-stdin أو الإدخال المخفي.',
+    cmd: "HISN_PW='Str0ng!Vault#Passphrase2026' HISN_VAL='secret-123' npm run -s hisn -- data set --user admin --key api_key --password-env HISN_PW --val-env HISN_VAL --json",
   },
   {
-    title: '05. التحقق من الجلسة وصلاحية RBAC',
-    desc: 'استدعِ هذا الأمر من أي تطبيق (Python / Go / Rust / Electron / Node).',
-    cmd: 'npm run -s hisn -- verify --token "<TOKEN>" --perm accounts:admin --json',
+    title: '06. فحص نزاهة الخزنة والمانيفست مع تثبيت البصمة الجذرية',
+    desc: 'يتحقق من عدم تصعيد الأدوار أو استبدال المفاتيح العامة أو قصّ سجل التدقيق.',
+    cmd: 'npm run -s hisn -- verify-vault --pin-root "<ROOT_FINGERPRINT>" --json',
   },
   {
-    title: '06. حفظ وقراءة الأسرار المعزولة',
-    desc: 'تُشفَّر كل قيمة بمفتاح DEK الخاص بالحساب فقط.',
-    cmd: "HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- data set --user admin --key api_key --val 'secret-123' --password-env HISN_PW --json",
-  },
-  {
-    title: '07. ختم رسالة لما بعد الكم (X25519 + ML-KEM-1024)',
-    desc: 'تشفير سر لحساب آخر باستخدام مفاتيحه العامة فقط دون معرفة كلمة مروره.',
-    cmd: "npm run -s hisn -- seal --to admin --msg 'مفتاح سري' --out sealed.json --json",
-  },
-  {
-    title: '08. فحص سلامة سجل التدقيق',
-    desc: 'يتحقق من سلسلة SHA-512 والتوقيعات الهجينة لكل سجل منذ البداية.',
-    cmd: 'npm run -s hisn -- audit --json',
+    title: '07. استدعاء النسخة الاحتياطية بأمان',
+    desc: 'استبدال خزنة قائمة يتطلب مصادقة المالك الجذري عبر --owner-user و --owner-password-env.',
+    cmd: "HISN_BK='Backup#Passphrase!2026' HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- import --in backup.hisn.json --password-env HISN_BK --owner-user admin --owner-password-env HISN_PW --json",
   },
 ];
 
-const SDK_SNIPPET = `import { HisnCore, FileStorageAdapter } from './src/core/engine.ts';
+const SDK_SNIPPET = `import { HisnCore } from 'hisn-auth';
+import { FileStorageAdapter } from 'hisn-auth/node';
 
 const auth = new HisnCore({
   storage: new FileStorageAdapter('.hisn-vault/vault.json'),
   defaultKdfProfile: 'standard',
+  // optional: pin the rootFingerprint returned by the first register() call
+  // expectedRootFingerprint: process.env.HISN_ROOT_FP,
 });
 
 await auth.init();
-const { account, recoveryKey, sessionToken } = await auth.register({
+const { account, recoveryKey, sessionToken, rootFingerprint } = await auth.register({
   username: 'admin',
   password: process.env.HISN_PW!,
 });
 
 const verified = await auth.verifyToken(sessionToken, 'accounts:admin');
-console.log(verified.signaturesVerified); // { ed25519: true, mlDsa87: true }`;
+const integrity = await auth.verifyVaultIntegrity();
+console.log(verified.manifestVerified, integrity.auditValid);`;
 
 export function CliView() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -83,11 +82,11 @@ export function CliView() {
   return (
     <div className="space-y-6">
       <div className="rounded-lg border border-slate-200 bg-white p-5">
-        <h2 className="text-base font-semibold text-slate-900">التشغيل والاستدعاء بأمر واحد عبر الطرفية</h2>
+        <h2 className="text-base font-semibold text-slate-900">التثبيت والاستدعاء بأمر واحد عبر الطرفية</h2>
         <p className="text-xs leading-relaxed text-slate-600 mt-1">
-          يمكن استدعاء أي أمر عبر <code className="font-mono text-slate-900">npm run hisn --</code> أو مباشرة بـ{' '}
-          <code className="font-mono text-slate-900">npx tsx cli.ts</code>، مع خيار{' '}
-          <code className="font-mono text-slate-900">--json</code> للحصول على استجابة منظمة سهلة القراءة من أي لغة برمجة.
+          تم تجهيز الحزمة باسم <code className="font-mono text-slate-900">hisn-auth</code> مع مخرجات{' '}
+          <code className="font-mono text-slate-900">dist-lib</code> مبنية مسبقاً بدون حاجة لتثبيت أدوات تطوير إضافية على Termux أو السيرفرات،
+          وتمنع تمرير كلمات المرور أو الأسرار مباشرة عبر وسائط سطر الأوامر.
         </p>
       </div>
 

@@ -1,0 +1,470 @@
+/**
+ * @license
+ * SPDX-License-Identifier: MIT
+ */
+import { argon2idAsync } from '@noble/hashes/argon2.js';
+import { hkdf } from '@noble/hashes/hkdf.js';
+import { hmac } from '@noble/hashes/hmac.js';
+import { sha1 } from '@noble/hashes/legacy.js';
+import { sha512 } from '@noble/hashes/sha2.js';
+import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { gcmsiv } from '@noble/ciphers/aes.js';
+import { ed25519, x25519 } from '@noble/curves/ed25519.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
+import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
+import { HisnError, } from './types.js';
+export const KDF_PROFILES = {
+    interactive: {
+        id: 'interactive',
+        m: 16384, // 16 MiB
+        t: 2,
+        p: 1,
+        labelAr: 'تفاعلي (16 MiB · مناسب للتجربة بالمتصفح)',
+        labelEn: 'Interactive (16 MiB, t=2, p=1)',
+    },
+    standard: {
+        id: 'standard',
+        m: 65536, // 64 MiB (OWASP RFC 9106 baseline)
+        t: 3,
+        p: 1,
+        labelAr: 'قياسي قوي (64 MiB · موصى به لـ CLI)',
+        labelEn: 'Standard (64 MiB, t=3, p=1)',
+    },
+    paranoid: {
+        id: 'paranoid',
+        m: 131072, // 128 MiB
+        t: 4,
+        p: 1,
+        labelAr: 'أقصى مقاومة (128 MiB · بطيء عمداً ضد التخمين)',
+        labelEn: 'Paranoid (128 MiB, t=4, p=1)',
+    },
+};
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+export function utf8ToBytes(str) {
+    return utf8Encoder.encode(str);
+}
+export function bytesToUtf8(bytes) {
+    return utf8Decoder.decode(bytes);
+}
+export function randomBytes(length) {
+    if (!Number.isInteger(length) || length <= 0 || length > 1024 * 1024) {
+        throw new HisnError('INVALID_INPUT', 'طول البايتات العشوائية غير صالح.');
+    }
+    const out = new Uint8Array(length);
+    globalThis.crypto.getRandomValues(out);
+    return out;
+}
+export function zeroize(...buffers) {
+    for (const buf of buffers) {
+        if (buf) {
+            buf.fill(0);
+        }
+    }
+}
+export function constantTimeEqual(a, b) {
+    const maxLen = Math.max(a.length, b.length);
+    let diff = a.length ^ b.length;
+    for (let i = 0; i < maxLen; i++) {
+        const av = i < a.length ? a[i] : 0;
+        const bv = i < b.length ? b[i] : 0;
+        diff |= av ^ bv;
+    }
+    return diff === 0;
+}
+export function bytesToBase64Url(bytes) {
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+export function base64UrlToBytes(input) {
+    if (typeof input !== 'string' || !/^[A-Za-z0-9_-]*$/.test(input)) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'ترميز Base64URL غير صالح.');
+    }
+    const padded = input.replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (padded.length % 4)) % 4;
+    const binary = atob(padded + '='.repeat(padLen));
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        out[i] = binary.charCodeAt(i);
+    }
+    return out;
+}
+export function bytesToHex(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+        out += bytes[i].toString(16).padStart(2, '0');
+    }
+    return out;
+}
+export function sha512Base64Url(data) {
+    return bytesToBase64Url(sha512(data));
+}
+export function keyFingerprint(publicKeyBase64Url) {
+    const bytes = base64UrlToBytes(publicKeyBase64Url);
+    const digest = sha512(bytes);
+    return bytesToHex(digest.subarray(0, 8)).toUpperCase().match(/.{1,4}/g)?.join(':') ?? '';
+}
+export function rootOwnerFingerprint(ed25519PublicB64, mlDsa87PublicB64) {
+    const ed = base64UrlToBytes(ed25519PublicB64);
+    const pq = base64UrlToBytes(mlDsa87PublicB64);
+    const combined = new Uint8Array(ed.length + pq.length);
+    combined.set(ed, 0);
+    combined.set(pq, ed.length);
+    return bytesToBase64Url(sha512(combined));
+}
+export function expandDomainKeys(masterKey, salt, context) {
+    const infoBase = `hisn/v1/${context}`;
+    const aesSivKey = hkdf(sha512, masterKey, salt, utf8ToBytes(`${infoBase}/aes-256-gcm-siv`), 32);
+    const xchachaKey = hkdf(sha512, masterKey, salt, utf8ToBytes(`${infoBase}/xchacha20-poly1305`), 32);
+    const authVerifier = hkdf(sha512, masterKey, salt, utf8ToBytes(`${infoBase}/auth-verifier`), 32);
+    return { aesSivKey, xchachaKey, authVerifier };
+}
+export async function derivePasswordKeys(password, salt, kdf, context) {
+    const pwBytes = utf8ToBytes(password.normalize('NFC'));
+    let master = null;
+    try {
+        master = await argon2idAsync(pwBytes, salt, {
+            t: kdf.t,
+            m: kdf.m,
+            p: kdf.p,
+            dkLen: 32,
+        });
+        return expandDomainKeys(master, salt, context);
+    }
+    finally {
+        zeroize(pwBytes, master);
+    }
+}
+export function deriveDekSubkeys(dek, purpose) {
+    const salt = utf8ToBytes(`hisn/v1/dek-salt/${purpose}`);
+    const aesSivKey = hkdf(sha512, dek, salt, utf8ToBytes('hisn/v1/dek/aes-256-gcm-siv'), 32);
+    const xchachaKey = hkdf(sha512, dek, salt, utf8ToBytes('hisn/v1/dek/xchacha20-poly1305'), 32);
+    return { aesSivKey, xchachaKey };
+}
+/**
+ * Dual-layer cascade AEAD encryption (AES-256-GCM-SIV inner + XChaCha20-Poly1305 outer)
+ * or single-layer XChaCha20-Poly1305 with strict AAD context binding.
+ */
+export function encryptEnvelope(plaintext, keys, aadText, suite) {
+    const aad = utf8ToBytes(`hisn/v1|suite=${suite}|aad=${aadText}`);
+    const nOuter = randomBytes(24);
+    if (suite === 'cascade-aes256gcmsiv-xchacha20poly1305') {
+        const nInner = randomBytes(12);
+        const innerCt = gcmsiv(keys.aesSivKey, nInner, aad).encrypt(plaintext);
+        try {
+            const outerCt = xchacha20poly1305(keys.xchachaKey, nOuter, aad).encrypt(innerCt);
+            return {
+                v: 1,
+                suite,
+                nInner: bytesToBase64Url(nInner),
+                nOuter: bytesToBase64Url(nOuter),
+                ct: bytesToBase64Url(outerCt),
+            };
+        }
+        finally {
+            zeroize(innerCt);
+        }
+    }
+    const ct = xchacha20poly1305(keys.xchachaKey, nOuter, aad).encrypt(plaintext);
+    return {
+        v: 1,
+        suite,
+        nOuter: bytesToBase64Url(nOuter),
+        ct: bytesToBase64Url(ct),
+    };
+}
+export function decryptEnvelope(envelope, keys, aadText) {
+    if (!envelope || envelope.v !== 1) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'إصدار غلاف التشفير غير مدعوم.');
+    }
+    const aad = utf8ToBytes(`hisn/v1|suite=${envelope.suite}|aad=${aadText}`);
+    const nOuter = base64UrlToBytes(envelope.nOuter);
+    const ct = base64UrlToBytes(envelope.ct);
+    try {
+        if (envelope.suite === 'cascade-aes256gcmsiv-xchacha20poly1305') {
+            if (!envelope.nInner) {
+                throw new HisnError('CRYPTO_INTEGRITY', 'بيانات التشفير المزدوج غير مكتملة.');
+            }
+            const nInner = base64UrlToBytes(envelope.nInner);
+            const innerCt = xchacha20poly1305(keys.xchachaKey, nOuter, aad).decrypt(ct);
+            try {
+                return gcmsiv(keys.aesSivKey, nInner, aad).decrypt(innerCt);
+            }
+            finally {
+                zeroize(innerCt);
+            }
+        }
+        return xchacha20poly1305(keys.xchachaKey, nOuter, aad).decrypt(ct);
+    }
+    catch (err) {
+        if (err instanceof HisnError)
+            throw err;
+        throw new HisnError('CRYPTO_INTEGRITY', 'فشل التحقق من سلامة البيانات المشفّرة أو مفتاح فك التشفير.');
+    }
+}
+export function generateHybridIdentityKeys() {
+    const ed = ed25519.keygen();
+    const mldsa = ml_dsa87.keygen();
+    const x = x25519.keygen();
+    const mlkem = ml_kem1024.keygen();
+    return {
+        ed25519Public: ed.publicKey,
+        ed25519Secret: ed.secretKey,
+        mlDsa87Public: mldsa.publicKey,
+        mlDsa87Secret: mldsa.secretKey,
+        x25519Public: x.publicKey,
+        x25519Secret: x.secretKey,
+        mlKem1024Public: mlkem.publicKey,
+        mlKem1024Secret: mlkem.secretKey,
+    };
+}
+export function hybridSign(message, ed25519Secret, mlDsa87Secret) {
+    const ed25519Sig = ed25519.sign(message, ed25519Secret);
+    const mlDsa87Sig = ml_dsa87.sign(message, mlDsa87Secret);
+    return { ed25519Sig, mlDsa87Sig };
+}
+export function hybridVerify(message, ed25519Sig, mlDsa87Sig, ed25519Public, mlDsa87Public) {
+    let edOk = false;
+    let pqOk = false;
+    try {
+        edOk = ed25519.verify(ed25519Sig, message, ed25519Public);
+    }
+    catch {
+        edOk = false;
+    }
+    try {
+        pqOk = ml_dsa87.verify(mlDsa87Sig, message, mlDsa87Public);
+    }
+    catch {
+        pqOk = false;
+    }
+    return { ed25519: edOk, mlDsa87: pqOk };
+}
+/**
+ * Hybrid Post-Quantum KEM (X25519 + ML-KEM-1024) combined through HKDF-SHA512.
+ */
+export function hybridKemEncapsulate(recipientX25519Public, recipientMlKem1024Public) {
+    const eph = x25519.keygen();
+    const xShared = x25519.getSharedSecret(eph.secretKey, recipientX25519Public);
+    const { cipherText, sharedSecret: pqShared } = ml_kem1024.encapsulate(recipientMlKem1024Public);
+    const combined = new Uint8Array(xShared.length + pqShared.length);
+    combined.set(xShared, 0);
+    combined.set(pqShared, xShared.length);
+    const salt = sha512(eph.publicKey);
+    try {
+        const aesSivKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v1/hybrid-kem/aes-siv'), 32);
+        const xchachaKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v1/hybrid-kem/xchacha'), 32);
+        return {
+            ephemeralX25519Public: eph.publicKey,
+            mlKem1024Ciphertext: cipherText,
+            keys: { aesSivKey, xchachaKey },
+        };
+    }
+    finally {
+        zeroize(eph.secretKey, xShared, pqShared, combined);
+    }
+}
+export function hybridKemDecapsulate(ephemeralX25519Public, mlKem1024Ciphertext, recipientX25519Secret, recipientMlKem1024Secret) {
+    const xShared = x25519.getSharedSecret(recipientX25519Secret, ephemeralX25519Public);
+    const pqShared = ml_kem1024.decapsulate(mlKem1024Ciphertext, recipientMlKem1024Secret);
+    const combined = new Uint8Array(xShared.length + pqShared.length);
+    combined.set(xShared, 0);
+    combined.set(pqShared, xShared.length);
+    const salt = sha512(ephemeralX25519Public);
+    try {
+        const aesSivKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v1/hybrid-kem/aes-siv'), 32);
+        const xchachaKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v1/hybrid-kem/xchacha'), 32);
+        return { aesSivKey, xchachaKey };
+    }
+    finally {
+        zeroize(xShared, pqShared, combined);
+    }
+}
+/**
+ * Generates a 256-bit recovery key with a 1-byte SHA-512 checksum formatted in 4-char uppercase hex groups.
+ */
+export function generateRecoveryKey() {
+    const raw = randomBytes(32);
+    const checksum = sha512(raw)[0];
+    const withCheck = new Uint8Array(33);
+    withCheck.set(raw, 0);
+    withCheck[32] = checksum;
+    const hex = bytesToHex(withCheck).toUpperCase();
+    const formatted = 'HISN-' + (hex.match(/.{1,6}/g)?.join('-') ?? hex);
+    return { formatted, rawBytes: raw };
+}
+export function parseRecoveryKey(input) {
+    const clean = input.trim().toUpperCase().replace(/^HISN-?/i, '').replace(/[\s-]+/g, '');
+    if (!/^[0-9A-F]{66}$/.test(clean)) {
+        throw new HisnError('RECOVERY_FAILED', 'صيغة مفتاح الاسترداد غير صحيحة.');
+    }
+    const full = new Uint8Array(33);
+    for (let i = 0; i < 33; i++) {
+        full[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    }
+    const raw = full.subarray(0, 32);
+    const check = full[32];
+    const expected = sha512(raw)[0];
+    if (check !== expected) {
+        throw new HisnError('RECOVERY_FAILED', 'رمز التحقق في مفتاح الاسترداد غير متطابق (قد يوجد خطأ كتابي).');
+    }
+    return raw;
+}
+const COMMON_WEAK_PASSWORDS = new Set([
+    '123456',
+    '12345678',
+    '123456789',
+    '1234567890',
+    'password',
+    'password123',
+    'qwerty123',
+    'admin123',
+    'letmein123',
+    'iloveyou',
+    'welcome123',
+    'abc123456',
+]);
+export function assessPassword(password, minLength = 12) {
+    const normalized = password.normalize('NFC');
+    const issues = [];
+    const length = [...normalized].length;
+    let charsetSize = 0;
+    if (/[a-z]/.test(normalized))
+        charsetSize += 26;
+    if (/[A-Z]/.test(normalized))
+        charsetSize += 26;
+    if (/[0-9]/.test(normalized))
+        charsetSize += 10;
+    if (/[^a-zA-Z0-9\s]/.test(normalized))
+        charsetSize += 33;
+    if (/\s/.test(normalized))
+        charsetSize += 1;
+    if (charsetSize === 0)
+        charsetSize = 1;
+    const uniqueChars = new Set([...normalized]).size;
+    const rawEntropy = length * Math.log2(charsetSize);
+    const diversityFactor = Math.min(1, uniqueChars / Math.max(1, Math.min(length, 16)));
+    const entropyBits = Math.round(rawEntropy * (0.65 + 0.35 * diversityFactor));
+    if (length < minLength) {
+        issues.push(`يجب أن لا تقل عن ${minLength} حرفاً أو رمزاً.`);
+    }
+    if (COMMON_WEAK_PASSWORDS.has(normalized.toLowerCase())) {
+        issues.push('كلمة المرور شائعة جداً وسهلة التخمين.');
+    }
+    if (/(.)\1{3,}/.test(normalized)) {
+        issues.push('تحتوي على تكرار مفرط لنفس الرمز.');
+    }
+    if (entropyBits < 56) {
+        issues.push('نوّع بين الأحرف الكبيرة والصغيرة والأرقام والرموز أو استخدم عبارة مرور أطول.');
+    }
+    let score = 0;
+    if (entropyBits >= 36)
+        score = 1;
+    if (entropyBits >= 56)
+        score = 2;
+    if (entropyBits >= 72)
+        score = 3;
+    if (entropyBits >= 96 && length >= 14)
+        score = 4;
+    if (COMMON_WEAK_PASSWORDS.has(normalized.toLowerCase()))
+        score = 0;
+    return {
+        score,
+        entropyBits,
+        length,
+        acceptable: length >= minLength && !COMMON_WEAK_PASSWORDS.has(normalized.toLowerCase()) && entropyBits >= 50,
+        issues,
+    };
+}
+// Base32 (RFC 4648) for TOTP secrets compatible with standard Authenticator apps
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+export function bytesToBase32(bytes) {
+    let bits = 0;
+    let value = 0;
+    let output = '';
+    for (let i = 0; i < bytes.length; i++) {
+        value = (value << 8) | bytes[i];
+        bits += 8;
+        while (bits >= 5) {
+            output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+            bits -= 5;
+        }
+    }
+    if (bits > 0) {
+        output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+    }
+    return output;
+}
+export function base32ToBytes(input) {
+    const clean = input.toUpperCase().replace(/[\s=]+/g, '');
+    let bits = 0;
+    let value = 0;
+    const out = [];
+    for (let i = 0; i < clean.length; i++) {
+        const idx = BASE32_ALPHABET.indexOf(clean[i]);
+        if (idx === -1) {
+            throw new HisnError('TOTP_INVALID', 'سر TOTP غير صالح.');
+        }
+        value = (value << 5) | idx;
+        bits += 5;
+        if (bits >= 8) {
+            out.push((value >>> (bits - 8)) & 0xff);
+            bits -= 8;
+        }
+    }
+    return new Uint8Array(out);
+}
+export function generateTotpSecret() {
+    return bytesToBase32(randomBytes(20)); // 160-bit RFC 4226 recommended secret
+}
+export function computeTotpCode(secretBase32, step) {
+    const key = base32ToBytes(secretBase32);
+    const counter = new Uint8Array(8);
+    let remaining = step;
+    for (let i = 7; i >= 0; i--) {
+        counter[i] = remaining & 0xff;
+        remaining = Math.floor(remaining / 256);
+    }
+    const digest = hmac(sha1, key, counter);
+    const offset = digest[digest.length - 1] & 0x0f;
+    const binary = ((digest[offset] & 0x7f) << 24) |
+        ((digest[offset + 1] & 0xff) << 16) |
+        ((digest[offset + 2] & 0xff) << 8) |
+        (digest[offset + 3] & 0xff);
+    zeroize(key);
+    return (binary % 1_000_000).toString().padStart(6, '0');
+}
+export function verifyTotpCode(secretBase32, code, lastStepUsed, nowMs = Date.now()) {
+    const cleanCode = code.trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+        return { valid: false, matchedStep: -1 };
+    }
+    const currentStep = Math.floor(nowMs / 30_000);
+    const codeBytes = utf8ToBytes(cleanCode);
+    let matchedStep = -1;
+    for (let drift = -1; drift <= 1; drift++) {
+        const step = currentStep + drift;
+        if (step <= lastStepUsed)
+            continue;
+        const expected = utf8ToBytes(computeTotpCode(secretBase32, step));
+        if (constantTimeEqual(codeBytes, expected)) {
+            matchedStep = step;
+        }
+    }
+    return { valid: matchedStep !== -1, matchedStep };
+}
+export function buildOtpAuthUri(secretBase32, username, issuer = 'HisnLocalAuth') {
+    const label = encodeURIComponent(`${issuer}:${username}`);
+    return `otpauth://totp/${label}?secret=${secretBase32}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+}
+export function uuidV4() {
+    const b = randomBytes(16);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = bytesToHex(b);
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}

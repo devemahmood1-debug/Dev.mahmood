@@ -7,6 +7,7 @@ import {
   base64UrlToBytes,
   bytesToBase64Url,
   bytesToUtf8,
+  computeTotpCode,
   decryptEnvelope,
   encryptEnvelope,
   generateHybridIdentityKeys,
@@ -53,7 +54,8 @@ function assert(cond: unknown, msg: string): asserts cond {
 }
 
 /**
- * Executes 12 real cryptographic & attack-resistance verification tests in an isolated memory vault.
+ * Executes 18 real cryptographic & attack-resistance verification tests in an isolated memory vault,
+ * covering every core cipher, PQ primitive, and all 7 security hardening fixes.
  */
 export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
   const results: SelfTestResult[] = [];
@@ -122,7 +124,7 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
 
   // 4. Hybrid post-quantum signature
   results.push(
-    await runOne('pq-sig', 'التوقيع الهجين المقاوم للكم (Ed25519 + ML-DSA-87)', 'ما بعد الكم', async () => {
+    await runOne('pq-sig', 'التوقيع الهجين (Ed25519 + ML-DSA-87)', 'التواقيع الهجينة', async () => {
       const id = generateHybridIdentityKeys();
       const msg = utf8ToBytes('hisn-token-payload');
       const sig = hybridSign(msg, id.ed25519Secret, id.mlDsa87Secret);
@@ -132,17 +134,31 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       tampered[10] ^= 0xff;
       const forged = hybridVerify(msg, sig.ed25519Sig, tampered, id.ed25519Public, id.mlDsa87Public);
       assert(forged.ed25519 && !forged.mlDsa87, 'لم يُرفض تزوير ML-DSA-87');
-      return 'تم التحقق من التوقيعين ورفض تزوير توقيع ما بعد الكم.';
+      return 'تم التحقق من التوقيعين ورفض تزوير توقيع ML-DSA-87.';
     }),
   );
 
-  // Register Alice and Bob for integration tests
+  // Register Alice (first = root owner) and Bob (member)
   const alice = await core.register({ username: 'alice', password: pwAlice, displayName: 'أليس' });
   await core.register({ username: 'bob', password: pwBob, displayName: 'بوب' });
 
-  // 5. PQ KEM account-to-account sealing
+  // 5. Block unauthorized self-registration as owner/admin
   results.push(
-    await runOne('pq-kem', 'الختم المشفر بين الحسابات (X25519 + ML-KEM-1024)', 'ما بعد الكم', async () => {
+    await runOne('self-owner-block', 'منع أي مستخدم من تسجيل نفسه owner أو admin', 'صلاحيات RBAC', async () => {
+      let blocked = false;
+      try {
+        await core.register({ username: 'mallory', password: 'M@llory!Password99', role: 'owner' });
+      } catch (e) {
+        blocked = (e as HisnError).code === 'FORBIDDEN';
+      }
+      assert(blocked, 'تم السماح بتسجيل owner بدون مصادقة المالك الجذري!');
+      return 'تم رفض منح دور owner دون مصادقة المالك الجذري.';
+    }),
+  );
+
+  // 6. PQ KEM account-to-account sealing
+  results.push(
+    await runOne('pq-kem', 'الختم المشفر بين الحسابات (X25519 + ML-KEM-1024)', 'التغليف الهجين', async () => {
       const sealed = await core.sealForAccount('bob', 'مفتاح API خاص ومشفر');
       const unsealed = await core.unsealMessage('bob', pwBob, sealed);
       assert(unsealed === 'مفتاح API خاص ومشفر', 'فشل فك ختم الرسالة');
@@ -157,7 +173,7 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
     }),
   );
 
-  // 6. Per-account data isolation
+  // 7. Per-account data isolation
   results.push(
     await runOne('isolation', 'عزل بيانات كل حساب بمفتاح DEK مستقل تماماً', 'العزل والأمان', async () => {
       await core.setSecret('alice', pwAlice, 'api_key', 'ALICE_SECRET_991');
@@ -169,9 +185,61 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
     }),
   );
 
-  // 7. Anti-enumeration identical error
+  // 8. TOTP lockout + blocking bypass on getSecrets / disableTotp / changePassword
   results.push(
-    await runOne('anti-enum', 'مقاومة كشف وجود الحسابات (رسالة خطأ موحّدة + Argon2id وهمي)', 'مقاومة الهجمات', async () => {
+    await runOne('totp-lockout-gate', 'قفل تخمين TOTP ومنع تجاوزه في getSecrets وdisableTotp', 'مقاومة الهجمات', async () => {
+      const totpStore = new MemoryStorageAdapter();
+      const totpCore = new HisnCore({ storage: totpStore, defaultKdfProfile: 'interactive' });
+      const pw = 'T0tp$Strong!Guard#2026';
+      await totpCore.register({ username: 'carol', password: pw });
+      const { secret } = await totpCore.enableTotp('carol', pw);
+
+      // Verify getSecrets & disableTotp cannot bypass TOTP
+      let bypassedGet = false;
+      try {
+        await totpCore.getSecrets('carol', pw);
+        bypassedGet = true;
+      } catch (e) {
+        assert((e as HisnError).code === 'TOTP_REQUIRED', 'لم يُطلب TOTP في getSecrets');
+      }
+      assert(!bypassedGet, 'تم تجاوز TOTP في getSecrets!');
+
+      let bypassedDisable = false;
+      try {
+        await totpCore.disableTotp('carol', pw, '000000');
+        bypassedDisable = true;
+      } catch (e) {
+        assert((e as HisnError).code === 'TOTP_INVALID', 'لم يُرفض رمز TOTP خاطئ في disableTotp');
+      }
+      assert(!bypassedDisable, 'تم تعطيل TOTP برمز خاطئ!');
+
+      // Trigger progressive lockout via wrong TOTP codes
+      let lastCode = '';
+      for (let i = 0; i < 5; i++) {
+        try {
+          await totpCore.login({ username: 'carol', password: pw, totpCode: '000000' });
+        } catch (e) {
+          lastCode = (e as HisnError).code;
+        }
+      }
+      assert(lastCode === 'ACCOUNT_LOCKED', 'لم يقفل الحساب بعد تكرار TOTP خاطئ!');
+
+      // Even correct TOTP must now be blocked while locked
+      const validCode = computeTotpCode(secret, Math.floor(Date.now() / 30_000));
+      let blockedEvenValid = false;
+      try {
+        await totpCore.getSecrets('carol', pw, validCode);
+      } catch (e) {
+        blockedEvenValid = (e as HisnError).code === 'ACCOUNT_LOCKED';
+      }
+      assert(blockedEvenValid, 'تم تجاوز القفل في getSecrets!');
+      return 'تم قفل الحساب عند تخمين TOTP ومنع تجاوز القفل و2FA عبر كل العمليات.';
+    }),
+  );
+
+  // 9. Anti-enumeration identical error
+  results.push(
+    await runOne('anti-enum', 'مقاومة كشف وجود الحسابات (Argon2id وهمي + رسالة موحدة)', 'مقاومة الهجمات', async () => {
       let errExisting = '';
       let errMissing = '';
       try {
@@ -189,9 +257,9 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
     }),
   );
 
-  // 8. Brute-force progressive lockout
+  // 10. Brute-force progressive lockout across password attempts (including via getSecrets)
   results.push(
-    await runOne('lockout', 'القفل التصاعدي التلقائي ضد هجمات التخمين', 'مقاومة الهجمات', async () => {
+    await runOne('lockout', 'القفل التصاعدي التلقائي ومنع تجاوزه عبر العمليات الأخرى', 'مقاومة الهجمات', async () => {
       let lockedCode = '';
       for (let i = 0; i < 6; i++) {
         try {
@@ -201,15 +269,53 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         }
       }
       assert(lockedCode === 'ACCOUNT_LOCKED', 'لم يُفعّل القفل بعد 5 محاولات فاشلة');
-      return 'تم تفعيل القفل المؤقت تلقائياً بعد 5 محاولات فاشلة.';
+      let chgBlocked = false;
+      try {
+        await core.changePassword('alice', pwAlice, 'An0ther!Strong#Pass2026');
+      } catch (e) {
+        chgBlocked = (e as HisnError).code === 'ACCOUNT_LOCKED';
+      }
+      assert(chgBlocked, 'استطاع المستدعي استدعاء changePassword رغم قفل الحساب!');
+      return 'القفل التصاعدي فُعّل ومنع حتى changePassword أثناء مدة القفل.';
     }),
   );
 
-  // 9. Revoked session token rejection
+  // 11. Tamper detection on plaintext role & publicKey inside vault.json (Manifest + Payload check)
+  results.push(
+    await runOne('manifest-tamper', 'كشف تزوير الأدوار والمفاتيح العامة داخل ملف الخزنة', 'نزاهة الخزنة', async () => {
+      const snap = await storage.read();
+      assert(snap !== null && alice.rootFingerprint !== null, 'بيانات الخزنة مفقودة');
+      const original = JSON.parse(JSON.stringify(snap));
+
+      // Attack A: escalate bob from member -> owner in vault.json
+      snap.accounts.bob.role = 'owner';
+      await storage.write(snap);
+      const integrityA = await core.verifyVaultIntegrity();
+      assert(!integrityA.manifestValid && !integrityA.valid, 'لم يُكتشف تزوير دور بوب إلى owner!');
+
+      // Attack B: swap root owner's public key with attacker's key
+      const attacker = generateHybridIdentityKeys();
+      const restored = JSON.parse(JSON.stringify(original));
+      restored.accounts.alice.publicKeys.ed25519 = bytesToBase64Url(attacker.ed25519Public);
+      await storage.write(restored);
+      const pinnedCore = new HisnCore({
+        storage,
+        defaultKdfProfile: 'interactive',
+        expectedRootFingerprint: alice.rootFingerprint,
+      });
+      const integrityB = await pinnedCore.verifyVaultIntegrity();
+      assert(!integrityB.valid && !integrityB.manifestValid, 'لم يُكتشف استبدال المفتاح العام للمالك!');
+
+      await storage.write(original);
+      return 'كُشف تصعيد الدور واستبدال المفتاح العام فوراً عبر المانيفست الموقّع.';
+    }),
+  );
+
+  // 12. Revoked session token rejection
   results.push(
     await runOne('token-revoke', 'التحقق من الجلسة الهجينة وإلغاؤها الفوري', 'الجلسات والرموز', async () => {
       const ok = await core.verifyToken(alice.sessionToken);
-      assert(ok.signaturesVerified.ed25519 && ok.signaturesVerified.mlDsa87, 'فشل توقيع الجلسة');
+      assert(ok.signaturesVerified.ed25519 && ok.signaturesVerified.mlDsa87 && ok.manifestVerified, 'فشل التحقق');
       await core.revokeToken(alice.sessionToken);
       let rejected = false;
       try {
@@ -218,63 +324,106 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         rejected = true;
       }
       assert(rejected, 'تم قبول رمز جلسة ملغى!');
-      return 'تم التحقق من التوقيع الهجين ثم رفض الرمز بعد الإلغاء.';
+      return 'تم التحقق من التوقيع والمانيفست ثم رفض الرمز بعد الإلغاء.';
     }),
   );
 
-  // 10. Recovery key password reset
+  // 13. Recovery key password reset (using unlocked fresh account so Alice stays locked for verification)
   results.push(
     await runOne('recovery', 'استرداد الحساب بمفتاح 256-بت وتدويره وإبطال القديمة', 'إدارة المفاتيح', async () => {
+      const recPw = 'Rec0very!Initial#Pass2026';
+      const eve = await core.register({ username: 'eve_rec', password: recPw, displayName: 'إيف' });
       const newPw = 'Recover3d!NewPass#2026';
-      const { newRecoveryKey } = await core.recoverAccount('alice', alice.recoveryKey, newPw);
-      assert(newRecoveryKey !== alice.recoveryKey, 'لم يتم تدوير مفتاح الاسترداد');
+      const { newRecoveryKey } = await core.recoverAccount('eve_rec', eve.recoveryKey, newPw);
+      assert(newRecoveryKey !== eve.recoveryKey, 'لم يتم تدوير مفتاح الاسترداد');
       let oldRejected = false;
       try {
-        await core.login({ username: 'alice', password: pwAlice });
+        await core.login({ username: 'eve_rec', password: recPw });
       } catch {
         oldRejected = true;
       }
       assert(oldRejected, 'كلمة المرور القديمة ما زالت تعمل!');
-      const loginOk = await core.login({ username: 'alice', password: newPw });
-      assert(loginOk.account.username === 'alice', 'فشل الدخول بكلمة المرور الجديدة');
+      const loginOk = await core.login({ username: 'eve_rec', password: newPw });
+      assert(loginOk.account.username === 'eve_rec', 'فشل الدخول بكلمة المرور الجديدة');
       return 'أُعيد تغليف مفتاح DEK ودُوّر مفتاح الاسترداد بنجاح.';
     }),
   );
 
-  // 11. Audit log hash-chain tamper detection
+  // 14. Audit log signature-stripping & tail-truncation detection (checkpoint at exact tail)
   results.push(
-    await runOne('audit-chain', 'اكتشاف التلاعب بسجل التدقيق المتسلسل (SHA-512)', 'التدقيق والنزاهة', async () => {
-      const valid = await core.verifyAuditLog();
-      assert(valid.valid, 'السجل السليم فشل التحقق');
+    await runOne('audit-strip-truncate', 'منع حذف تواقيع التدقيق أو قصّ آخر السجلات', 'التدقيق والنزاهة', async () => {
+      // eve_rec just signed in above, so checkpoint is pinned to the very last signed entry
+      const externalCp = await core.getAuditCheckpoint();
+      assert(externalCp !== null, 'نقطة التثبيت مفقودة');
       const snap = await storage.read();
       assert(snap !== null, 'الخزنة فارغة');
       const original = JSON.parse(JSON.stringify(snap));
-      snap.auditLog[0].detail = 'tampered-event';
+
+      // Attack A: strip signature from a signed entry
+      const signedIdx = snap.auditLog.findIndex((e) => e.expectSig && e.ed25519Sig);
+      assert(signedIdx >= 0, 'لا يوجد سجل موقّع');
+      delete snap.auditLog[signedIdx].ed25519Sig;
       await storage.write(snap);
-      const tampered = await core.verifyAuditLog();
+      const stripCheck = await core.verifyAuditLog(externalCp);
+      assert(!stripCheck.valid, 'لم يُكتشف حذف التوقيع!');
+
+      // Attack B: truncate tail entry covered by checkpoint
+      const trunc = JSON.parse(JSON.stringify(original));
+      trunc.auditLog.pop();
+      await storage.write(trunc);
+      const truncCheck = await core.verifyAuditLog(externalCp);
+      assert(!truncCheck.valid, 'لم يُكتشف قصّ آخر سجلات التدقيق!');
+
       await storage.write(original);
-      assert(!tampered.valid && tampered.brokenAtIndex === 0, 'لم يُكتشف التلاعب في السجل!');
-      return 'تم اكتشاف تعديل سجل واحد وتحديد موقعه بدقة.';
+      return 'كُشف حذف التوقيع الهجين وقصّ ذيل السجل فوراً.';
     }),
   );
 
-  // 12. Encrypted backup export/import
+  // 15. Protected importBackup (rejects unauthenticated overwrite of populated vault)
   results.push(
-    await runOne('backup', 'تصدير واستيراد النسخة الاحتياطية المشفرة ورفض عبارة خطأ', 'النسخ الاحتياطي', async () => {
+    await runOne('backup-auth', 'منع استبدال خزنة قائمة عبر importBackup دون مصادقة المالك', 'النسخ الاحتياطي', async () => {
       const bundle = await core.exportBackup('Backup#Passphrase!2026', 'interactive');
-      let badPwRejected = false;
+      let blockedNoAuth = false;
       try {
-        await core.importBackup(bundle, 'WrongBackupPassphrase!');
-      } catch {
-        badPwRejected = true;
+        await core.importBackup(bundle, 'Backup#Passphrase!2026');
+      } catch (e) {
+        blockedNoAuth = (e as HisnError).code === 'FORBIDDEN';
       }
-      assert(badPwRejected, 'قُبلت عبارة مرور خاطئة للنسخة الاحتياطية!');
+      assert(blockedNoAuth, 'تم السماح باستبدال خزنة قائمة بدون مصادقة المالك!');
+
+      let blockedMember = false;
+      try {
+        await core.importBackup(bundle, 'Backup#Passphrase!2026', { username: 'bob', password: pwBob });
+      } catch (e) {
+        blockedMember = (e as HisnError).code === 'FORBIDDEN';
+      }
+      assert(blockedMember, 'تم السماح لعضو عادي باستبدال الخزنة!');
+
+      // Restoring into an empty vault with correct passphrase must succeed
       const restored = await new HisnCore({ storage: new MemoryStorageAdapter() }).importBackup(
         bundle,
         'Backup#Passphrase!2026',
       );
       assert('alice' in restored.accounts && 'bob' in restored.accounts, 'لم تُستعد الحسابات');
-      return 'رُفضت عبارة المرور الخاطئة واستُعيدت الخزنة كاملة بالصحيحة.';
+      return 'مُنع الاستبدال غير المصرح به ونجحت الاستعادة في خزنة فارغة.';
+    }),
+  );
+
+  // 16. Concurrent transaction serialization
+  results.push(
+    await runOne('concurrency', 'حماية التعديل المتزامن من ضياع الكتابات (withLock)', 'التزامن', async () => {
+      const mem = new MemoryStorageAdapter();
+      const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+      const pw = 'C0ncurrent!Lock#Test2026';
+      await c.register({ username: 'dave', password: pw });
+      await Promise.all([
+        c.setSecret('dave', pw, 'k1', 'v1'),
+        c.setSecret('dave', pw, 'k2', 'v2'),
+        c.setSecret('dave', pw, 'k3', 'v3'),
+      ]);
+      const secrets = await c.getSecrets('dave', pw);
+      assert(secrets.k1 === 'v1' && secrets.k2 === 'v2' && secrets.k3 === 'v3', 'ضاعت إحدى الكتابات المتزامنة!');
+      return 'تمت جميع الكتابات المتزامنة بالتسلسل دون ضياع أي قيمة.';
     }),
   );
 

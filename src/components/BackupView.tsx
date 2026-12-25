@@ -19,6 +19,9 @@ export function BackupView({ core, onVaultUpdated, notify }: BackupViewProps) {
   const [exportProfile, setExportProfile] = useState<KdfProfileId>('interactive');
   const [importPass, setImportPass] = useState('');
   const [importJson, setImportJson] = useState('');
+  const [ownerUser, setOwnerUser] = useState('');
+  const [ownerPw, setOwnerPw] = useState('');
+  const [ownerTotp, setOwnerTotp] = useState('');
   const [busy, setBusy] = useState(false);
 
   const handleExport = async (e: React.FormEvent) => {
@@ -57,9 +60,14 @@ export function BackupView({ core, onVaultUpdated, notify }: BackupViewProps) {
     setBusy(true);
     try {
       const bundle = JSON.parse(importJson) as BackupBundle;
-      const restored = await core.importBackup(bundle, importPass);
+      const ownerAuth = ownerUser
+        ? { username: ownerUser, password: ownerPw, totpCode: ownerTotp || undefined }
+        : undefined;
+      const restored = await core.importBackup(bundle, importPass, ownerAuth);
       setImportPass('');
       setImportJson('');
+      setOwnerPw('');
+      setOwnerTotp('');
       await onVaultUpdated();
       notify('ok', `تمت استعادة الخزنة بنجاح (${Object.keys(restored.accounts).length} حساب).`);
     } catch (err) {
@@ -115,7 +123,7 @@ export function BackupView({ core, onVaultUpdated, notify }: BackupViewProps) {
         <div>
           <h2 className="text-base font-semibold text-slate-900">استيراد نسخة احتياطية مشفّرة</h2>
           <p className="text-xs text-slate-500 mt-1">
-            يتم التحقق من بصمة SHA-512 وسلامة طبقتي التشفير قبل استبدال الخزنة الحالية.
+            إذا كانت الخزنة الحالية تحتوي على حسابات، يلزم مصادقة المالك الجذري قبل الاستبدال.
           </p>
         </div>
         <label className="block space-y-1.5">
@@ -129,10 +137,10 @@ export function BackupView({ core, onVaultUpdated, notify }: BackupViewProps) {
         </label>
         <textarea
           dir="ltr"
-          rows={4}
+          rows={3}
           value={importJson}
           onChange={(e) => setImportJson(e.target.value)}
-          placeholder='{"schema":"hisn-backup/v1", ...}'
+          placeholder='{"schema":"hisn-backup/v2", ...}'
           className="w-full rounded-lg border border-slate-300 p-2.5 font-mono text-xs focus:border-slate-900 focus:outline-none"
         />
         <label className="block space-y-1.5">
@@ -146,6 +154,36 @@ export function BackupView({ core, onVaultUpdated, notify }: BackupViewProps) {
             className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-slate-900 focus:outline-none"
           />
         </label>
+        <div className="border-t border-slate-200 pt-3 space-y-2">
+          <div className="text-xs font-semibold text-slate-700">مصادقة المالك الجذري (مطلوبة لاستبدال خزنة قائمة)</div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <input
+              type="text"
+              dir="ltr"
+              value={ownerUser}
+              onChange={(e) => setOwnerUser(e.target.value)}
+              placeholder="owner username"
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-slate-900 focus:outline-none"
+            />
+            <input
+              type="password"
+              dir="ltr"
+              value={ownerPw}
+              onChange={(e) => setOwnerPw(e.target.value)}
+              placeholder="owner password"
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+          <input
+            type="text"
+            dir="ltr"
+            maxLength={6}
+            value={ownerTotp}
+            onChange={(e) => setOwnerTotp(e.target.value)}
+            placeholder="owner TOTP (إن وُجد)"
+            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-slate-900 focus:outline-none"
+          />
+        </div>
         <button
           type="submit"
           disabled={busy || !importJson}

@@ -76,7 +76,19 @@ export interface TotpState {
   lastStepUsed: number;
 }
 
+export interface AccountPublicKeys {
+  ed25519: string;
+  mlDsa87: string;
+  x25519: string;
+  mlKem1024: string;
+}
+
 export interface AccountPrivatePayload {
+  /** Authoritative encrypted bindings verified on every unlock against plaintext record */
+  accountId: string;
+  username: string;
+  vaultId: string;
+  publicKeys: AccountPublicKeys;
   displayName: string;
   ed25519SecretKey: string; // base64url (32 bytes)
   mlDsa87SecretKey: string; // base64url (4896 bytes)
@@ -94,13 +106,8 @@ export interface AccountRecord {
   role: AccountRole;
   createdAt: string;
   updatedAt: string;
-  /** Hybrid public identity keys (safe to share for verification & PQ sealing) */
-  publicKeys: {
-    ed25519: string;
-    mlDsa87: string;
-    x25519: string;
-    mlKem1024: string;
-  };
+  /** Hybrid public identity keys (verified against encrypted payload + root manifest for elevated roles) */
+  publicKeys: AccountPublicKeys;
   passwordWrap: KeyWrapRecord;
   recoveryWrap: RecoveryWrapRecord;
   encryptedPayload: CipherEnvelope;
@@ -137,13 +144,45 @@ export interface AuditEntry {
   actorId: string | null;
   detail: string;
   prevHash: string; // base64url SHA-512 of previous entry (or 'GENESIS')
+  /** Immutable flag hashed into the entry — prevents stripping signatures later */
+  expectSig: boolean;
   hash: string; // base64url SHA-512 of canonical entry content
   ed25519Sig?: string;
   mlDsa87Sig?: string;
 }
 
+export interface SignedAuditCheckpoint {
+  index: number; // index of the entry at headHash
+  length: number; // minimum required auditLog length
+  headHash: string; // SHA-512 hash at index
+  signedCount: number; // minimum required number of hybrid-signed entries up to index
+  signerId: string; // account id of the signer (root owner or acting account)
+  timestamp: string;
+  ed25519Sig: string;
+  mlDsa87Sig: string;
+}
+
+export interface ManifestAccountGrant {
+  id: string;
+  username: string;
+  role: AccountRole;
+  publicKeys: AccountPublicKeys;
+}
+
+export interface SignedVaultManifest {
+  v: 1;
+  vaultId: string;
+  rootOwnerId: string;
+  updatedAt: string;
+  /** Hybrid-signed authority grants for all privileged accounts (owner/admin) */
+  privilegedGrants: Record<string, ManifestAccountGrant>;
+  /** Hybrid signature by the vault's root owner private keys */
+  ed25519Sig: string;
+  mlDsa87Sig: string;
+}
+
 export interface VaultState {
-  schema: 'hisn-vault/v1';
+  schema: 'hisn-vault/v2';
   vaultId: string;
   createdAt: string;
   updatedAt: string;
@@ -151,6 +190,15 @@ export interface VaultState {
   defaultCipherSuite: CipherSuiteId;
   /** Deterministic salt used exclusively for anti-enumeration dummy Argon2id runs */
   dummySalt: string;
+  /** Anchored root owner identity (SHA-512 fingerprint can be pinned externally by host apps) */
+  rootOwnerId: string | null;
+  rootOwnerPublicKeys: AccountPublicKeys | null;
+  /** Root-owner hybrid-signed manifest protecting privileged roles & public keys */
+  manifest: SignedVaultManifest | null;
+  /** Archived public keys of deleted accounts so historical audit signatures remain verifiable */
+  archivedPublicKeys: Record<string, { ed25519: string; mlDsa87: string }>;
+  /** Latest hybrid-signed audit checkpoint preventing truncation & history rewrites */
+  auditCheckpoint: SignedAuditCheckpoint | null;
   accounts: Record<string, AccountRecord>; // keyed by normalized username
   revokedTokenIds: Record<string, number>; // jti -> expiry epoch seconds
   auditLog: AuditEntry[];
@@ -194,6 +242,8 @@ export interface RegisterResult {
   account: AccountSummary;
   recoveryKey: string;
   sessionToken: string;
+  /** Pin this SHA-512 fingerprint in your host app if this is the first (root owner) account */
+  rootFingerprint: string | null;
 }
 
 export interface LoginResult {
@@ -210,6 +260,16 @@ export interface VerifiedSession {
     ed25519: true;
     mlDsa87: true;
   };
+  manifestVerified: boolean;
+}
+
+export interface VaultIntegrityResult {
+  valid: boolean;
+  rootFingerprint: string | null;
+  pinnedMatch: boolean | null;
+  manifestValid: boolean;
+  auditValid: boolean;
+  issues: string[];
 }
 
 export interface SealedMessageBundle {
@@ -223,7 +283,7 @@ export interface SealedMessageBundle {
 }
 
 export interface BackupBundle {
-  schema: 'hisn-backup/v1';
+  schema: 'hisn-backup/v2';
   vaultId: string;
   exportedAt: string;
   kdf: {
@@ -242,6 +302,7 @@ export interface AuditVerificationResult {
   valid: boolean;
   totalEntries: number;
   signedEntries: number;
+  checkpointVerified: boolean;
   brokenAtIndex: number | null;
   reason: string | null;
 }
@@ -259,6 +320,11 @@ export interface StorageAdapter {
   read(): Promise<VaultState | null>;
   write(state: VaultState): Promise<void>;
   clear(): Promise<void>;
+  /**
+   * Executes a read -> modify -> write transaction under an exclusive lock
+   * (cross-process OS lockfile in Node.js, async mutex in Memory/IndexedDB).
+   */
+  withLock<T>(fn: () => Promise<T>): Promise<T>;
 }
 
 export type HisnErrorCode =
@@ -274,7 +340,8 @@ export type HisnErrorCode =
   | 'NOT_FOUND'
   | 'CRYPTO_INTEGRITY'
   | 'RECOVERY_FAILED'
-  | 'BACKUP_INVALID';
+  | 'BACKUP_INVALID'
+  | 'LOCK_TIMEOUT';
 
 export class HisnError extends Error {
   public readonly code: HisnErrorCode;

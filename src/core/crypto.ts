@@ -129,6 +129,15 @@ export function keyFingerprint(publicKeyBase64Url: string): string {
   return bytesToHex(digest.subarray(0, 8)).toUpperCase().match(/.{1,4}/g)?.join(':') ?? '';
 }
 
+export function rootOwnerFingerprint(ed25519PublicB64: string, mlDsa87PublicB64: string): string {
+  const ed = base64UrlToBytes(ed25519PublicB64);
+  const pq = base64UrlToBytes(mlDsa87PublicB64);
+  const combined = new Uint8Array(ed.length + pq.length);
+  combined.set(ed, 0);
+  combined.set(pq, ed.length);
+  return bytesToBase64Url(sha512(combined));
+}
+
 export interface DerivedKeys {
   aesSivKey: Uint8Array;
   xchachaKey: Uint8Array;

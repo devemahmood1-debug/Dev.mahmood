@@ -1,53 +1,64 @@
-# حصن (Hisn) — نواة حسابات محلية مفتوحة المصدر
+# hisn-auth (حصن) — نواة حسابات محلية مشفّرة مفتوحة المصدر
 
-نواة إدارة حسابات ومصادقة محلية مفتوحة المصدر (رخصة **MIT**) تعمل بدون سيرفر أو سحابة، مبنية بتشفير عالمي هجين مقاوم للكم وقابلة للتشغيل والاستدعاء بأمر واحد من الطرفية أو كـ SDK داخل أي تطبيق TypeScript/JavaScript.
+مكتبة وأداة طرفية مفتوحة المصدر (رخصة **MIT**) تتيح لأي مطور دمج نظام حسابات ومصادقة محلية مشفّرة داخل تطبيقه (Node.js، Termux، Electron، Tauri، أو تطبيقات الويب المحلية Offline-First) بدون خادم خارجي.
 
-## المواصفات التشفيرية (مكتبات `@noble/*` مدقّقة)
-
-- **اشتقاق المفاتيح وتجزئة كلمات المرور:** Argon2id (RFC 9106) مع `salt` عشوائي 256-بت وتوسيع مفاتيح معزولة النطاق عبر HKDF-SHA512.
-- **التشفير المزدوج المتسلسل (Cascade AEAD):** AES-256-GCM-SIV (RFC 8452) داخل XChaCha20-Poly1305 (256-بت / nonce 192-بت) مع ربط السياق عبر AAD.
-- **التوقيع الهجين المقاوم للكم:** Ed25519 + ML-DSA-87 (NIST FIPS 204 Level-5) على رموز الجلسات وسجل التدقيق.
-- **تبادل المفاتيح الهجين:** X25519 + ML-KEM-1024 (NIST FIPS 203 Level-5) لختم الأسرار بين الحسابات دون مشاركة كلمات المرور.
-- **الحماية من الهجمات:** مقارنة بزمن ثابت (constant-time)، مقاومة كشف وجود الحسابات (Argon2id وهمي + رسالة موحّدة)، قفل تصاعدي ضد التخمين، تصفير المفاتيح في الذاكرة، مصادقة ثنائية TOTP (RFC 6238)، سجل تدقيق متسلسل بـ SHA-512 وموقّع هجيناً، وكتابة ملفات ذرّية بصلاحيات `0700 / 0600`.
-
-## التشغيل السريع بأمر واحد من الطرفية
+## التثبيت بأمر واحد (Node / Termux / أي طرفية)
 
 ```bash
-# 1. تشغيل الاختبارات الأمنية (12 اختباراً حقيقياً)
-npm run -s hisn -- selftest
+# بعد رفع المستودع على GitHub:
+npm install github:USERNAME/REPO
 
-# 2. تهيئة خزنة محلية مشفّرة
-npm run -s hisn -- init --kdf standard --json
-
-# 3. إنشاء حساب (كلمة المرور عبر متغير بيئة لتجنب حفظها بسجل الطرفية)
-HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- register --user admin --password-env HISN_PW --json
-
-# 4. تسجيل الدخول وإصدار رمز جلسة هجين
-HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- login --user admin --password-env HISN_PW --json
-
-# 5. التحقق من رمز الجلسة وصلاحية معينة
-npm run -s hisn -- verify --token "<TOKEN>" --perm accounts:admin --json
-
-# 6. حفظ وقراءة سر معزول داخل خزنة الحساب
-HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- data set --user admin --key api_key --val "secret-value" --password-env HISN_PW --json
-HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- data get --user admin --password-env HISN_PW --json
-
-# 7. فحص سلامة سجل التدقيق
-npm run -s hisn -- audit --json
+# أو للبناء والتشغيل المحلي من هذا المجلد:
+npm run build:lib
+node dist-lib/cli.js selftest
 ```
 
-يمكن استبدال `npm run -s hisn --` مباشرة بـ `npx tsx cli.ts` لاستدعائها من أي لغة برمجة (Python, Go, Rust, C#, Bash, Electron, Tauri) مع `--json`.
+## المنظومة التشفيرية المستخدمة (بدون تبسيط)
+
+- **اشتقاق المفاتيح:** `Argon2id` (RFC 9106) + `HKDF-SHA512` (RFC 5869) بمفاتيح معزولة النطاق.
+- **التشفير المتماثل المزدوج (Cascade AEAD):** `AES-256-GCM-SIV` (RFC 8452) داخل `XChaCha20-Poly1305` (256-بت / nonce 192-بت) مع ربط السياق عبر `AAD`.
+- **التوقيع الهجين:** `Ed25519` + `ML-DSA-87` (FIPS 204) على الجلسات ومانيفست الصلاحيات وسجل التدقيق ونقطة التثبيت.
+- **تبادل المفاتيح الهجين:** `X25519` + `ML-KEM-1024` (FIPS 203) لختم الأسرار بين الحسابات دون معرفة كلمة مرور المستقبِل.
+- **الصدق الهندسي بشأن حالة التدقيق:** الحزم الكلاسيكية (`@noble/hashes`، `@noble/ciphers`، `@noble/curves`) ناضجة ومدقَّقة مستقلّاً تاريخياً ضمن منظومة Noble، بينما حزمة `@noble/post-quantum` أحدث عمراً ويجب مراجعة إصدارها وملاحظاتها الأمنية قبل اعتمادها في أنظمة شديدة الحساسية.
+
+## الحمايات المطبّقة في الإصدار `0.2.0`
+
+- قفل تصاعدي موحّد يطبّق على أخطاء **كلمة المرور وTOTP ومفتاح الاسترداد** معاً.
+- بوابة تحقق واحدة (`authenticateAndUnlock`) في جميع العمليات الحساسة (`login`, `getSecrets`, `setSecret`, `deleteSecret`, `unsealMessage`, `changePassword`, `enableTotp`, `disableTotp`, `deleteAccount`, `setRole`, `importBackup`).
+- منع تسجيل أي حساب كـ `owner` أو `admin` بدون مصادقة المالك الجذري، وتوقيع مانيفست الصلاحيات والمفاتيح العامة هجيناً (`SignedVaultManifest`) مع دعم تثبيت البصمة الجذرية (`expectedRootFingerprint`).
+- منع استبدال خزنة قائمة عبر `importBackup` دون مصادقة المالك الجذري.
+- حماية سجل التدقيق بعلم `expectSig` مدمج في الهاش ونقطة تثبيت موقّعة (`SignedAuditCheckpoint`) تكشف حذف التواقيع وقصّ الذيل وإعادة كتابة التاريخ.
+- قفل ملف ذرّي عابر للعمليات (`O_CREAT | O_EXCL` via `'wx'`) مع تسلسل داخلي للمعاملات داخل `Node`، و`AsyncMutex` + Web Locks في المتصفح.
+- منع تمرير الأسرار (`--password`, `--val`, `--key` للاسترداد) مباشرة على سطر الأوامر لمنع حفظها في سجل الطرفية.
+
+## أمثلة CLI بأمر واحد
+
+```bash
+npm run -s hisn -- selftest
+npm run -s hisn -- init --kdf standard --suite cascade --json
+HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- register --user admin --password-env HISN_PW --json
+HISN_PW='Str0ng!Vault#Passphrase2026' HISN_VAL='secret-123' npm run -s hisn -- data set --user admin --key api_key --password-env HISN_PW --val-env HISN_VAL --json
+npm run -s hisn -- verify-vault --pin-root "<ROOT_FINGERPRINT>" --json
+npm run -s hisn -- audit --json
+```
 
 ## الدمج كمكتبة (SDK)
 
 ```ts
-import { HisnCore, MemoryStorageAdapter } from './src/core/index.ts';
+import { HisnCore } from 'hisn-auth';
+import { FileStorageAdapter } from 'hisn-auth/node';
 
-const auth = new HisnCore({ storage: new MemoryStorageAdapter() });
-await auth.init({ kdfProfile: 'standard' });
-const { account, recoveryKey, sessionToken } = await auth.register({
-  username: 'admin',
-  password: 'Str0ng!Vault#Passphrase2026',
+const auth = new HisnCore({
+  storage: new FileStorageAdapter('.hisn-vault/vault.json'),
+  defaultKdfProfile: 'standard',
+  expectedRootFingerprint: process.env.HISN_ROOT_FP,
 });
+
+await auth.init();
+const { account, recoveryKey, sessionToken, rootFingerprint } = await auth.register({
+  username: 'admin',
+  password: process.env.HISN_PW!,
+});
+
 const verified = await auth.verifyToken(sessionToken, 'accounts:admin');
 ```

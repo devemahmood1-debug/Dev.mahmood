@@ -1,0 +1,517 @@
+#!/usr/bin/env node
+/**
+ * @license
+ * SPDX-License-Identifier: MIT
+ *
+ * hisn-auth — Local encrypted accounts & zero-knowledge vault CLI.
+ * Designed so any developer can install once and invoke from Termux, Linux, macOS, Windows,
+ * or spawn from Python / Go / Rust / Electron / Tauri / Node with --json.
+ */
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import readline from 'node:readline';
+import { HisnCore } from './src/core/engine.js';
+import { FileStorageAdapter } from './src/core/node-storage.js';
+import { runSecuritySelfTests } from './src/core/selftest.js';
+import { HisnError, } from './src/core/types.js';
+function parseArgs(argv) {
+    const positionals = [];
+    const flags = {};
+    for (let i = 0; i < argv.length; i++) {
+        const token = argv[i];
+        if (token.startsWith('--')) {
+            const eq = token.indexOf('=');
+            if (eq !== -1) {
+                flags[token.slice(2, eq)] = token.slice(eq + 1);
+            }
+            else {
+                const key = token.slice(2);
+                const next = argv[i + 1];
+                if (next !== undefined && !next.startsWith('--')) {
+                    flags[key] = next;
+                    i++;
+                }
+                else {
+                    flags[key] = true;
+                }
+            }
+        }
+        else {
+            positionals.push(token);
+        }
+    }
+    return {
+        command: positionals[0] ?? 'help',
+        subcommand: positionals[1] ?? null,
+        flags,
+    };
+}
+function strFlag(flags, key) {
+    const val = flags[key];
+    return typeof val === 'string' ? val : undefined;
+}
+async function readStdin() {
+    const chunks = [];
+    for await (const chunk of process.stdin) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
+}
+async function promptSecret(label) {
+    if (!process.stdin.isTTY) {
+        throw new HisnError('INVALID_INPUT', 'مرّر القيمة السرية عبر متغير بيئة (*-env) أو stdin (*-stdin) عند التشغيل غير التفاعلي.');
+    }
+    return new Promise((resolve, reject) => {
+        const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stderr,
+            terminal: true,
+        });
+        const mutable = rl;
+        const originalWrite = mutable._writeToOutput.bind(rl);
+        process.stderr.write(label);
+        mutable.stdoutMuted = true;
+        mutable._writeToOutput = (s) => {
+            if (mutable.stdoutMuted) {
+                if (s.includes('\n') || s.includes('\r'))
+                    originalWrite('\n');
+            }
+            else {
+                originalWrite(s);
+            }
+        };
+        rl.question('', (answer) => {
+            rl.close();
+            resolve(answer);
+        });
+        rl.on('SIGINT', () => {
+            rl.close();
+            reject(new HisnError('INVALID_INPUT', 'تم إلغاء العملية.'));
+        });
+    });
+}
+async function getSecret(flags, opts) {
+    // Block raw secret values on argv so they never leak into shell history or `ps`!
+    if (opts.forbiddenRawFlag && flags[opts.forbiddenRawFlag] !== undefined) {
+        throw new HisnError('INVALID_INPUT', `يُمنع تمرير الأسرار مباشرة عبر --${opts.forbiddenRawFlag} لتجنب حفظها في سجل الطرفية. استخدم --${opts.envFlag} أو --${opts.stdinFlag} أو الإدخال التفاعلي المخفي.`);
+    }
+    const envName = strFlag(flags, opts.envFlag);
+    if (envName) {
+        const val = process.env[envName];
+        if (!val && opts.required !== false) {
+            throw new HisnError('INVALID_INPUT', `متغير البيئة ${envName} غير مضبوط أو فارغ.`);
+        }
+        return val ?? '';
+    }
+    if (flags[opts.stdinFlag] === true) {
+        return readStdin();
+    }
+    return promptSecret(opts.promptLabel);
+}
+async function getOptionalAuthority(flags) {
+    const ownerUser = strFlag(flags, 'owner-user');
+    if (!ownerUser)
+        return undefined;
+    const password = await getSecret(flags, {
+        envFlag: 'owner-password-env',
+        stdinFlag: 'owner-password-stdin',
+        promptLabel: `Owner password (${ownerUser}): `,
+        forbiddenRawFlag: 'owner-password',
+    });
+    return {
+        username: ownerUser,
+        password,
+        totpCode: strFlag(flags, 'owner-totp'),
+    };
+}
+function resolveSafeFile(target) {
+    const base = path.resolve(process.cwd());
+    const resolved = path.resolve(base, target);
+    if (resolved !== base && !resolved.startsWith(base + path.sep)) {
+        throw new HisnError('INVALID_INPUT', 'المسار خارج المجلد الحالي غير مسموح به.');
+    }
+    return resolved;
+}
+function printOut(data, asJson) {
+    if (asJson) {
+        process.stdout.write(JSON.stringify(data, null, 2) + '\n');
+    }
+    else if (typeof data === 'string') {
+        process.stdout.write(data + '\n');
+    }
+    else {
+        process.stdout.write(JSON.stringify(data, null, 2) + '\n');
+    }
+}
+function printHelp() {
+    const help = `
+hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسابات المحلية المشفّرة
+
+الاستخدام:
+  hisn-auth <الأمر> [الخيارات]
+  (أو محلياً: npm run -s hisn -- <الأمر> [الخيارات])
+
+الأوامر الرئيسية:
+  init                                        تهيئة خزنة محلية مشفّرة جديدة (v2)
+  register --user <u> [--role <r>]            إنشاء حساب (الأدوار المرتفعة تتطلب --owner-user)
+  login --user <u> [--totp <6>]               تسجيل الدخول وإصدار رمز جلسة هجين
+  verify --token <tok> [--perm <p>]           التحقق من الجلسة والمانيفست الموقّع
+  verify-vault [--pin-root <fp>]              فحص نزاهة المانيفست وسجل التدقيق بالكامل
+  list                                        عرض ملخص الحسابات (بدون أسرار)
+  data set --user <u> --key <name>            حفظ سر معزول (القيمة عبر --val-env أو --val-stdin)
+  data get --user <u> [--totp <6>]            قراءة أسرار الحساب المعزولة
+  data del --user <u> --key <name>            حذف سر من خزنة الحساب
+  seal --to <u> --msg <text> [--out <file>]   ختم رسالة (X25519 + ML-KEM-1024)
+  unseal --user <u> --in <file> [--totp <6>]  فك ختم رسالة مشفّرة
+  totp enable --user <u>                      تفعيل المصادقة الثنائية TOTP (RFC 6238)
+  totp disable --user <u> --totp <6>          تعطيل المصادقة الثنائية (يتطلب الرمز الحالي)
+  role set --owner-user <o> --user <u> --role <r>   تعديل الدور وإعادة توقيع المانيفست
+  passwd --user <u> [--totp <6>]              تغيير كلمة المرور (إعادة تغليف DEK)
+  recover --user <u>                          استرداد الحساب (--recovery-key-env أو --recovery-key-stdin)
+  export --out <file>                         تصدير نسخة احتياطية مشفّرة
+  import --in <file> [--owner-user <o>]       استيراد نسخة احتياطية (الخزنة القائمة تتطلب المالك الجذري)
+  audit                                       فحص سلامة سلسلة التدقيق ونقطة التثبيت الموقّعة
+  selftest                                    تشغيل 16 اختباراً أمنياً ومقاومة هجمات
+
+قواعد حماية الأسرار (تمنع تسريبها لسجل الطرفية):
+  --password-env <VAR> / --password-stdin
+  --new-password-env <VAR> / --new-password-stdin
+  --owner-password-env <VAR> / --owner-password-stdin
+  --val-env <VAR> / --val-stdin
+  --recovery-key-env <VAR> / --recovery-key-stdin
+
+خيارات عامة:
+  --vault <path>                              مسار ملف الخزنة (الافتراضي: .hisn-vault/vault.json)
+  --kdf <interactive|standard|paranoid>       ملف قوة Argon2id (الافتراضي: standard)
+  --suite <cascade|xchacha>                   منظومة التشفير (الافتراضي: cascade)
+  --pin-root <fingerprint>                    تثبيت بصمة المالك الجذري للتحقق من عدم الاستبدال
+  --json                                      إخراج JSON نظيف للدمج مع أي لغة برمجة
+`;
+    process.stdout.write(help.trimStart());
+}
+async function main() {
+    const { command, subcommand, flags } = parseArgs(process.argv.slice(2));
+    const asJson = flags.json === true;
+    if (command === 'help' || command === '--help' || flags.help === true) {
+        printHelp();
+        return;
+    }
+    if (command === 'selftest') {
+        const results = await runSecuritySelfTests();
+        const allPassed = results.every((r) => r.passed);
+        if (asJson) {
+            printOut({ ok: allPassed, passed: results.filter((r) => r.passed).length, total: results.length, results }, true);
+        }
+        else {
+            for (const r of results) {
+                const mark = r.passed ? 'PASS' : 'FAIL';
+                process.stdout.write(`[${mark}] (${r.durationMs}ms) ${r.nameAr} — ${r.detail}\n`);
+            }
+            process.stdout.write(`\nالنتيجة: ${results.filter((r) => r.passed).length}/${results.length} اختبار ناجح.\n`);
+        }
+        if (!allPassed)
+            process.exitCode = 1;
+        return;
+    }
+    const vaultPath = strFlag(flags, 'vault') ?? '.hisn-vault/vault.json';
+    const kdfArg = (strFlag(flags, 'kdf') ?? 'standard');
+    const kdfProfile = ['interactive', 'standard', 'paranoid'].includes(kdfArg) ? kdfArg : 'standard';
+    const suiteArg = strFlag(flags, 'suite') ?? 'cascade';
+    const cipherSuite = suiteArg === 'xchacha' ? 'xchacha20-poly1305' : 'cascade-aes256gcmsiv-xchacha20poly1305';
+    const storage = new FileStorageAdapter(vaultPath);
+    const core = new HisnCore({
+        storage,
+        defaultKdfProfile: kdfProfile,
+        defaultCipherSuite: cipherSuite,
+        expectedRootFingerprint: strFlag(flags, 'pin-root'),
+    });
+    switch (command) {
+        case 'init': {
+            const state = await core.init({ kdfProfile, cipherSuite });
+            printOut({
+                ok: true,
+                schema: state.schema,
+                vaultId: state.vaultId,
+                vaultPath: storage.filePath,
+                kdfProfile: state.defaultKdfProfile,
+                cipherSuite: state.defaultCipherSuite,
+            }, asJson);
+            break;
+        }
+        case 'register': {
+            const username = strFlag(flags, 'user');
+            if (!username)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --user <username>.');
+            const password = await getSecret(flags, {
+                envFlag: 'password-env',
+                stdinFlag: 'password-stdin',
+                promptLabel: 'Password: ',
+                forbiddenRawFlag: 'password',
+            });
+            const role = strFlag(flags, 'role');
+            const authority = await getOptionalAuthority(flags);
+            const result = await core.register({
+                username,
+                password,
+                displayName: strFlag(flags, 'name'),
+                role,
+                authority,
+                kdfProfile,
+                cipherSuite,
+                allowWeakPassword: flags['allow-weak'] === true,
+            });
+            printOut({ ok: true, ...result }, asJson);
+            break;
+        }
+        case 'login': {
+            const username = strFlag(flags, 'user');
+            if (!username)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --user <username>.');
+            const password = await getSecret(flags, {
+                envFlag: 'password-env',
+                stdinFlag: 'password-stdin',
+                promptLabel: 'Password: ',
+                forbiddenRawFlag: 'password',
+            });
+            const ttl = strFlag(flags, 'ttl') ? Number(strFlag(flags, 'ttl')) : undefined;
+            const result = await core.login({
+                username,
+                password,
+                totpCode: strFlag(flags, 'totp'),
+                ttlSeconds: ttl,
+            });
+            printOut({ ok: true, ...result }, asJson);
+            break;
+        }
+        case 'verify': {
+            const token = strFlag(flags, 'token');
+            if (!token)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --token <sessionToken>.');
+            const perm = strFlag(flags, 'perm');
+            const verified = await core.verifyToken(token, perm);
+            printOut({ ok: true, ...verified }, asJson);
+            break;
+        }
+        case 'verify-vault': {
+            const result = await core.verifyVaultIntegrity();
+            printOut({ ok: result.valid, ...result }, asJson);
+            if (!result.valid)
+                process.exitCode = 1;
+            break;
+        }
+        case 'list': {
+            const accounts = await core.listAccounts();
+            printOut({ ok: true, count: accounts.length, accounts }, asJson);
+            break;
+        }
+        case 'data': {
+            const username = strFlag(flags, 'user');
+            if (!username)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --user <username>.');
+            const password = await getSecret(flags, {
+                envFlag: 'password-env',
+                stdinFlag: 'password-stdin',
+                promptLabel: 'Password: ',
+                forbiddenRawFlag: 'password',
+            });
+            const totpCode = strFlag(flags, 'totp');
+            if (subcommand === 'set') {
+                const key = strFlag(flags, 'key');
+                if (!key)
+                    throw new HisnError('INVALID_INPUT', 'يجب تحديد --key <secretName>.');
+                const val = await getSecret(flags, {
+                    envFlag: 'val-env',
+                    stdinFlag: 'val-stdin',
+                    promptLabel: `Secret value for "${key}": `,
+                    forbiddenRawFlag: 'val',
+                });
+                await core.setSecret(username, password, key, val, totpCode);
+                printOut({ ok: true, saved: key }, asJson);
+            }
+            else if (subcommand === 'get') {
+                const secrets = await core.getSecrets(username, password, totpCode);
+                printOut({ ok: true, secrets }, asJson);
+            }
+            else if (subcommand === 'del') {
+                const key = strFlag(flags, 'key');
+                if (!key)
+                    throw new HisnError('INVALID_INPUT', 'يجب تحديد --key <secretName>.');
+                await core.deleteSecret(username, password, key, totpCode);
+                printOut({ ok: true, deleted: key }, asJson);
+            }
+            else {
+                throw new HisnError('INVALID_INPUT', 'أمر data غير معروف. استخدم set أو get أو del.');
+            }
+            break;
+        }
+        case 'seal': {
+            const to = strFlag(flags, 'to');
+            const msg = strFlag(flags, 'msg');
+            if (!to || msg === undefined)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --to و --msg.');
+            const bundle = await core.sealForAccount(to, msg);
+            const outPath = strFlag(flags, 'out');
+            if (outPath) {
+                const resolved = resolveSafeFile(outPath);
+                await fs.writeFile(resolved, JSON.stringify(bundle, null, 2), { mode: 0o600 });
+                printOut({ ok: true, savedTo: resolved }, asJson);
+            }
+            else {
+                printOut({ ok: true, bundle }, asJson);
+            }
+            break;
+        }
+        case 'unseal': {
+            const username = strFlag(flags, 'user');
+            const inPath = strFlag(flags, 'in');
+            if (!username || !inPath)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --user و --in.');
+            const password = await getSecret(flags, {
+                envFlag: 'password-env',
+                stdinFlag: 'password-stdin',
+                promptLabel: 'Password: ',
+                forbiddenRawFlag: 'password',
+            });
+            const raw = await fs.readFile(resolveSafeFile(inPath), 'utf8');
+            const message = await core.unsealMessage(username, password, JSON.parse(raw), strFlag(flags, 'totp'));
+            printOut({ ok: true, message }, asJson);
+            break;
+        }
+        case 'totp': {
+            const username = strFlag(flags, 'user');
+            if (!username)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --user.');
+            const password = await getSecret(flags, {
+                envFlag: 'password-env',
+                stdinFlag: 'password-stdin',
+                promptLabel: 'Password: ',
+                forbiddenRawFlag: 'password',
+            });
+            if (subcommand === 'enable') {
+                const res = await core.enableTotp(username, password, strFlag(flags, 'totp'));
+                printOut({ ok: true, ...res }, asJson);
+            }
+            else if (subcommand === 'disable') {
+                const totpCode = strFlag(flags, 'totp');
+                if (!totpCode)
+                    throw new HisnError('TOTP_REQUIRED', 'تعطيل TOTP يتطلب رمز التحقق الحالي عبر --totp.');
+                await core.disableTotp(username, password, totpCode);
+                printOut({ ok: true, totpEnabled: false }, asJson);
+            }
+            else {
+                throw new HisnError('INVALID_INPUT', 'استخدم totp enable أو totp disable.');
+            }
+            break;
+        }
+        case 'role': {
+            if (subcommand !== 'set')
+                throw new HisnError('INVALID_INPUT', 'استخدم role set.');
+            const username = strFlag(flags, 'user');
+            const role = strFlag(flags, 'role');
+            if (!username || !role) {
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --owner-user و --user و --role.');
+            }
+            const ownerAuth = await getOptionalAuthority(flags);
+            if (!ownerAuth) {
+                throw new HisnError('FORBIDDEN', 'تعديل الأدوار يتطلب مصادقة المالك الجذري عبر --owner-user و --owner-password-env/--owner-password-stdin.');
+            }
+            const account = await core.setRole(ownerAuth, username, role);
+            printOut({ ok: true, account }, asJson);
+            break;
+        }
+        case 'passwd': {
+            const username = strFlag(flags, 'user');
+            if (!username)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --user.');
+            const oldPassword = await getSecret(flags, {
+                envFlag: 'password-env',
+                stdinFlag: 'password-stdin',
+                promptLabel: 'Current password: ',
+                forbiddenRawFlag: 'password',
+            });
+            const newPassword = await getSecret(flags, {
+                envFlag: 'new-password-env',
+                stdinFlag: 'new-password-stdin',
+                promptLabel: 'New password: ',
+                forbiddenRawFlag: 'new-password',
+            });
+            await core.changePassword(username, oldPassword, newPassword, strFlag(flags, 'totp'), flags['allow-weak'] === true);
+            printOut({ ok: true, changed: true }, asJson);
+            break;
+        }
+        case 'recover': {
+            const username = strFlag(flags, 'user');
+            if (!username)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --user.');
+            // Block passing recovery key via raw --key flag!
+            const recoveryKey = await getSecret(flags, {
+                envFlag: 'recovery-key-env',
+                stdinFlag: 'recovery-key-stdin',
+                promptLabel: 'Recovery key (HISN-...): ',
+                forbiddenRawFlag: 'key',
+            });
+            const newPassword = await getSecret(flags, {
+                envFlag: 'new-password-env',
+                stdinFlag: 'new-password-stdin',
+                promptLabel: 'New password: ',
+                forbiddenRawFlag: 'new-password',
+            });
+            const res = await core.recoverAccount(username, recoveryKey, newPassword, flags['allow-weak'] === true);
+            printOut({ ok: true, ...res }, asJson);
+            break;
+        }
+        case 'export': {
+            const outPath = strFlag(flags, 'out');
+            if (!outPath)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --out <file>.');
+            const passphrase = await getSecret(flags, {
+                envFlag: 'password-env',
+                stdinFlag: 'password-stdin',
+                promptLabel: 'Backup passphrase: ',
+                forbiddenRawFlag: 'password',
+            });
+            const bundle = await core.exportBackup(passphrase, kdfProfile);
+            const resolved = resolveSafeFile(outPath);
+            await fs.writeFile(resolved, JSON.stringify(bundle, null, 2), { mode: 0o600 });
+            printOut({ ok: true, exportedTo: resolved }, asJson);
+            break;
+        }
+        case 'import': {
+            const inPath = strFlag(flags, 'in');
+            if (!inPath)
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --in <file>.');
+            const passphrase = await getSecret(flags, {
+                envFlag: 'password-env',
+                stdinFlag: 'password-stdin',
+                promptLabel: 'Backup passphrase: ',
+                forbiddenRawFlag: 'password',
+            });
+            const ownerAuth = await getOptionalAuthority(flags);
+            const raw = await fs.readFile(resolveSafeFile(inPath), 'utf8');
+            const restored = await core.importBackup(JSON.parse(raw), passphrase, ownerAuth);
+            printOut({ ok: true, vaultId: restored.vaultId, accounts: Object.keys(restored.accounts).length }, asJson);
+            break;
+        }
+        case 'audit': {
+            const check = await core.verifyAuditLog();
+            printOut({ ok: check.valid, ...check }, asJson);
+            if (!check.valid)
+                process.exitCode = 1;
+            break;
+        }
+        default:
+            throw new HisnError('INVALID_INPUT', `أمر غير معروف: ${command}. استخدم help لعرض الأوامر.`);
+    }
+}
+main().catch((err) => {
+    const isJson = process.argv.includes('--json');
+    const code = err instanceof HisnError ? err.code : 'INTERNAL_ERROR';
+    const message = err instanceof Error ? err.message : String(err);
+    if (isJson) {
+        process.stdout.write(JSON.stringify({ ok: false, code, error: message }, null, 2) + '\n');
+    }
+    else {
+        process.stderr.write(`[${code}] ${message}\n`);
+    }
+    process.exitCode = 1;
+});

@@ -9,11 +9,30 @@ function cloneState<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+class AsyncMutex {
+  private chain: Promise<void> = Promise.resolve();
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.chain;
+    let release!: () => void;
+    this.chain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+}
+
 /**
- * In-memory adapter ideal for automated tests, ephemeral sessions, and custom integrations.
+ * In-memory adapter with serialized async transaction lock (ideal for tests and embedded ephemeral apps).
  */
 export class MemoryStorageAdapter implements StorageAdapter {
   private state: VaultState | null = null;
+  private readonly mutex = new AsyncMutex();
 
   async read(): Promise<VaultState | null> {
     return this.state ? cloneState(this.state) : null;
@@ -26,10 +45,26 @@ export class MemoryStorageAdapter implements StorageAdapter {
   async clear(): Promise<void> {
     this.state = null;
   }
+
+  async withLock<T>(fn: () => Promise<T>): Promise<T> {
+    return this.mutex.run(fn);
+  }
+}
+
+const idbMutexMap = new Map<string, AsyncMutex>();
+
+function getDbMutex(dbName: string): AsyncMutex {
+  let m = idbMutexMap.get(dbName);
+  if (!m) {
+    m = new AsyncMutex();
+    idbMutexMap.set(dbName, m);
+  }
+  return m;
 }
 
 /**
- * Browser-local IndexedDB storage adapter — persists encrypted vaults strictly on device.
+ * Browser-local IndexedDB storage adapter with per-database async transaction serialization
+ * (plus Web Locks API when available for cross-tab safety).
  */
 export class IndexedDbStorageAdapter implements StorageAdapter {
   private readonly dbName: string;
@@ -61,7 +96,10 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
         const tx = db.transaction(this.storeName, 'readonly');
         const store = tx.objectStore(this.storeName);
         const req = store.get(this.key);
-        req.onsuccess = () => resolve((req.result as VaultState | undefined) ?? null);
+        req.onsuccess = () => {
+          const val = req.result as VaultState | undefined;
+          resolve(val && val.schema === 'hisn-vault/v2' ? val : null);
+        };
         req.onerror = () => reject(req.error ?? new Error('Failed to read vault'));
       });
     } finally {
@@ -97,5 +135,16 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
     } finally {
       db.close();
     }
+  }
+
+  async withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const localRun = () => getDbMutex(this.dbName).run(fn);
+    const navLocks = typeof globalThis !== 'undefined' && 'navigator' in globalThis
+      ? (globalThis.navigator as Navigator & { locks?: { request: <R>(name: string, cb: () => Promise<R>) => Promise<R> } }).locks
+      : undefined;
+    if (navLocks && typeof navLocks.request === 'function') {
+      return navLocks.request(`hisn-vault:${this.dbName}`, localRun);
+    }
+    return localRun();
   }
 }

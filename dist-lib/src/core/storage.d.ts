@@ -1,0 +1,31 @@
+/**
+ * @license
+ * SPDX-License-Identifier: MIT
+ */
+import { StorageAdapter, VaultState } from './types.ts';
+/**
+ * In-memory adapter with serialized async transaction lock (ideal for tests and embedded ephemeral apps).
+ */
+export declare class MemoryStorageAdapter implements StorageAdapter {
+    private state;
+    private readonly mutex;
+    read(): Promise<VaultState | null>;
+    write(state: VaultState): Promise<void>;
+    clear(): Promise<void>;
+    withLock<T>(fn: () => Promise<T>): Promise<T>;
+}
+/**
+ * Browser-local IndexedDB storage adapter with per-database async transaction serialization
+ * (plus Web Locks API when available for cross-tab safety).
+ */
+export declare class IndexedDbStorageAdapter implements StorageAdapter {
+    private readonly dbName;
+    private readonly storeName;
+    private readonly key;
+    constructor(dbName?: string);
+    private openDb;
+    read(): Promise<VaultState | null>;
+    write(state: VaultState): Promise<void>;
+    clear(): Promise<void>;
+    withLock<T>(fn: () => Promise<T>): Promise<T>;
+}
