@@ -17,12 +17,13 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   Hisn,
-  HisnCore,
   IndexedDbStorageAdapter,
+  MemoryStorageAdapter,
   MAX_VAULT_FILE_BYTES,
   PolicyEngine,
 } from '../dist-lib/src/core/index.js';
 import { FileStorageAdapter } from '../dist-lib/src/core/node-storage.js';
+import { HisnCore } from '../dist-lib/src/core/engine.js';
 
 const results = [];
 
@@ -276,7 +277,8 @@ async function main() {
         const abortWriteMock = createMockIndexedDb({ delayWriteCommit: true, abortWrite: true });
         globalThis.indexedDB = abortWriteMock.mockIndexedDB;
         const abortAdapter = new IndexedDbStorageAdapter('hisn_test_abort_w');
-        await assert.rejects(() => abortAdapter.write({}), /abort/i);
+        const validInitialState = await new HisnCore({ storage: new MemoryStorageAdapter() }).init();
+        await assert.rejects(() => abortAdapter.write(validInitialState), /abort/i);
 
         // Case C: aborted clear rejects
         const abortClearMock = createMockIndexedDb({ abortClear: true });

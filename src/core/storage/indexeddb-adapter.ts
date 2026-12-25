@@ -120,7 +120,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
             return;
           }
           try {
-            const rawSize = JSON.stringify(value).length;
+            const rawSize = new TextEncoder().encode(JSON.stringify(value)).byteLength;
             if (rawSize > MAX_VAULT_FILE_BYTES) {
               throw new HisnError('CRYPTO_INTEGRITY', 'حجم الخزنة في IndexedDB يتجاوز الحد الأقصى المسموح.');
             }
@@ -145,9 +145,10 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
 
   async write(state: VaultState): Promise<void> {
     const serialized = JSON.stringify(state);
-    if (serialized.length > MAX_VAULT_FILE_BYTES) {
+    if (new TextEncoder().encode(serialized).byteLength > MAX_VAULT_FILE_BYTES) {
       throw new HisnError('CAPACITY_EXCEEDED', 'حجم الخزنة يتجاوز الحد الأقصى المسموح (16 MiB).');
     }
+    validateVaultStateSchema(state);
     const db = await this.openDb();
     try {
       await new Promise<void>((resolve, reject) => {

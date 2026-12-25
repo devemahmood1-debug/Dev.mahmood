@@ -61,7 +61,7 @@ function assert(cond: unknown, msg: string): asserts cond {
 }
 
 /**
- * Executes 39 real cryptographic & attack-resistance verification tests in isolated memory vaults,
+ * Executes 41 cryptographic and adversarial security self-tests in isolated memory vaults,
  * covering every core cipher, PQ primitive, KDF bounds, and all P0/P1 HISN 2.0 security hardening fixes.
  * (FileStorageAdapter symlink/size-cap/multi-process locking & IndexedDB tests live in tests/integration.mjs.)
  */
@@ -1063,6 +1063,16 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
           'يجب إعادة PENDING_OWNER_APPROVAL مع allowed=false عند اشتراط موافقة المالك!',
         );
 
+        // A scoped allow policy must not fall through to broad RBAC outside its resource.
+        pe.addPolicy({
+          id: 'scope-one-document', effect: 'allow', roles: ['owner'],
+          permissions: ['vault:write'], resources: ['secret:allowed_*'], actions: ['write'],
+        });
+        const outsideScope = pe.evaluate({
+          accountId: 'acc-1', username: 'owner1', role: 'owner',
+          permission: 'vault:write', resource: 'secret:restricted', action: 'write',
+        });
+        assert(!outsideScope.allowed, 'سمح RBAC بالالتفاف حول نطاق ABAC المحدد للمورد!');
         // Explicit deny overrides allow
         pe.addPolicy({
           id: 'block-user1',
@@ -1261,29 +1271,37 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         assert(setBlocked, 'سمحت setSecret بالكتابة دون إثبات الجهاز المطلوب!');
 
         // Wrong private key signature MUST be rejected
-        const nowSec = Math.floor(Date.now() / 1000);
-        const challenge = utf8ToBytes(`hisn-device-auth:${(await mem.read())!.vaultId}:${reg.account.id}:laptop-01:${nowSec}`);
-        const forgedSig = ed25519.sign(challenge, otherPriv);
+        const forgedChallenge = await c.createDeviceChallenge('omar', 'laptop-01');
+        const forgedSig = ed25519.sign(utf8ToBytes(forgedChallenge.message), otherPriv);
         let forgedDevRejected = false;
         try {
           await c.login({
             username: 'omar',
             password: pw,
-            deviceProof: { deviceId: 'laptop-01', timestamp: nowSec, signature: bytesToBase64Url(forgedSig) },
+            deviceProof: { deviceId: 'laptop-01', challengeId: forgedChallenge.challengeId, signature: bytesToBase64Url(forgedSig) },
           });
         } catch (e) {
           forgedDevRejected = (e as HisnError).code === 'AUTH_FAILED';
         }
         assert(forgedDevRejected, 'قبل النظام توقيع جهاز بمفتاح غير مسجّل!');
 
-        // Valid Ed25519 proof succeeds and binds claims.deviceId
-        const validSig = ed25519.sign(challenge, devPriv);
-        const proof = { deviceId: 'laptop-01', timestamp: nowSec, signature: bytesToBase64Url(validSig) };
+        // A fresh server challenge must be signed for every proof.
+        const validChallenge = await c.createDeviceChallenge('omar', 'laptop-01');
+        const validSig = ed25519.sign(utf8ToBytes(validChallenge.message), devPriv);
+        const proof = { deviceId: 'laptop-01', challengeId: validChallenge.challengeId, signature: bytesToBase64Url(validSig) };
         const devLogin = await c.login({ username: 'omar', password: pw, deviceProof: proof });
         assert(devLogin.claims.deviceId === 'laptop-01', 'لم يُربط deviceId داخل الرمز الموقّع!');
         const allowed = await c.checkPermission(devLogin.sessionToken, 'vault:write');
         assert(allowed.allowed, 'رُفض جهاز موثوق بعد إثبات Ed25519 صحيح!');
-        await c.setSecret('omar', pw, 'k', 'v', undefined, { deviceProof: proof });
+        let replayRejected = false;
+        try { await c.login({ username: 'omar', password: pw, deviceProof: proof }); }
+        catch (e) { replayRejected = (e as HisnError).code === 'AUTH_FAILED'; }
+        assert(replayRejected, 'قُبل إثبات جهاز سابق بعد استهلاك التحدي!');
+        const actionChallenge = await c.createDeviceChallenge('omar', 'laptop-01');
+        const actionSig = ed25519.sign(utf8ToBytes(actionChallenge.message), devPriv);
+        await c.setSecret('omar', pw, 'k', 'v', undefined, {
+          deviceProof: { deviceId: 'laptop-01', challengeId: actionChallenge.challengeId, signature: bytesToBase64Url(actionSig) },
+        });
         return 'ثبت ربط الجهاز بتوقيع Ed25519 ومنع التراجع لـ RBAC عند غياب أو فشل الإثبات.';
       },
     ),
@@ -1433,8 +1451,14 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
 
         // Valid resource succeeds ONCE
         await c.setSecret('dev_a', memPw, 'prod_db', 'val1', undefined, { ownerApproval: approval });
+        const usedState = await mem.read();
+        assert(usedState !== null && usedState.auditLog.some(
+          (entry) => entry.type === 'OWNER_APPROVAL_USED' && entry.detail.includes(`approvalId=${approval.approvalId}`),
+        ), 'لم يُثبّت استهلاك الموافقة في سجل التدقيق الموقّع!');
+        usedState!.usedApprovalIds = {};
+        await mem.write(usedState!);
 
-        // Replay of the same approval token MUST fail
+        // Replay of the same approval token MUST fail even after the local cache entry is removed.
         let replayRejected = false;
         try {
           await c.setSecret('dev_a', memPw, 'prod_db', 'val3', undefined, { ownerApproval: approval });
@@ -1626,10 +1650,56 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         await mem.write(tampered);
         const broken = await c.verifyVaultIntegrity(cpAfter);
         assert(!broken.valid, 'لم يكشف verifyVaultIntegrity حذف JTI موقّع من revokedTokenIds!');
-        return 'ثبت توقيع TOKEN_REVOKED وتحديث نقطة التثبيت وكشف حذف أي JTI سارٍ.';
+        let verifyPathRejected = false;
+        try { await c.verifyToken(reg.sessionToken); }
+        catch (e) { verifyPathRejected = (e as HisnError).code === 'CRYPTO_INTEGRITY'; }
+        assert(verifyPathRejected, 'استمر verifyToken بقبول جلسة بعد حذف سجل الإبطال الموقّع!');
+        return 'فرض verifyToken سلامة سلسلة التدقيق واتساق الإبطالات قبل قبول الجلسة.';
       },
     ),
   );
+
+  // 40. Core derives resource/action from the actual secret operation.
+  results.push(await runOne('abac-resource-override-block','منع تزوير المورد عبر خيارات العملية','أمان P0',async () => {
+    const mem = new MemoryStorageAdapter();
+    const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+    const pw = 'ABAC!Scope#Override2026';
+    await c.register({ username: 'scope_user', password: pw });
+    c.addPolicy({
+      id: 'deny-restricted-secret', effect: 'deny', usernames: ['scope_user'],
+      permissions: ['vault:write'], resources: ['secret:restricted'], actions: ['write'],
+    });
+    let denied = false;
+    try {
+      await c.setSecret('scope_user', pw, 'restricted', 'blocked', undefined, {
+        resource: 'secret:harmless', action: 'write',
+      });
+    } catch (e) { denied = (e as HisnError).code === 'FORBIDDEN'; }
+    assert(denied, 'استطاع المستدعي استبدال المورد الفعلي عبر options.resource!');
+    return 'فُرض المورد والإجراء الفعليان داخل النواة.';
+  }));
+
+  // 41. Detect tokenVersion rollback against its latest signed audit marker.
+  results.push(await runOne('token-version-audit-anchor','كشف إرجاع tokenVersion إلى قيمة قديمة','أمان P0',async () => {
+    const mem = new MemoryStorageAdapter();
+    const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+    const oldPassword = '0ld!Password#Rollback2026';
+    const newPassword = 'N3w!Password#Rollback2026';
+    const reg = await c.register({ username: 'version_guard', password: oldPassword });
+    const before = await mem.read();
+    assert(before !== null, 'الخزنة فارغة قبل التغيير.');
+    const oldTokenVersion = before.accounts.version_guard.tokenVersion;
+    await c.changePassword('version_guard', oldPassword, newPassword);
+    const snap = await mem.read();
+    assert(snap !== null, 'الخزنة فارغة بعد التغيير.');
+    snap.accounts.version_guard.tokenVersion = oldTokenVersion;
+    await mem.write(snap);
+    let rejected = false;
+    try { await c.verifyToken(reg.sessionToken); }
+    catch (e) { rejected = (e as HisnError).code === 'CRYPTO_INTEGRITY'; }
+    assert(rejected, 'قُبل tokenVersion قديم رغم وجود مرساة موقّعة أحدث!');
+    return 'رُفض إرجاع إصدار الجلسات لأن سجل التدقيق يثبت القيمة الأحدث.';
+  }));
 
   return results;
 }

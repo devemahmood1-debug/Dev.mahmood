@@ -135,6 +135,21 @@ async function getSecret(
   return promptSecret(opts.promptLabel);
 }
 
+async function getOptionalSecret(flags: Record<string, string | boolean>, opts: { envFlag: string; stdinFlag: string; forbiddenRawFlag: string }): Promise<string | undefined> {
+  if (flags[opts.forbiddenRawFlag] !== undefined) {
+    throw new HisnError('INVALID_INPUT', `يُمنع تمرير السر مباشرة عبر --${opts.forbiddenRawFlag}. استخدم --${opts.envFlag} أو --${opts.stdinFlag}.`);
+  }
+  const envName = strFlag(flags, opts.envFlag);
+  if (envName !== undefined) {
+    if (!envName.trim()) throw new HisnError('INVALID_INPUT', `اسم متغير البيئة --${opts.envFlag} فارغ.`);
+    const value = process.env[envName];
+    if (!value) throw new HisnError('INVALID_INPUT', `متغير البيئة ${envName} غير مضبوط أو فارغ.`);
+    return value;
+  }
+  if (flags[opts.stdinFlag] === true) return readStdin();
+  return undefined;
+}
+
 async function getOptionalAuthority(flags: Record<string, string | boolean>): Promise<AuthorityCredentials | undefined> {
   const ownerUser = strFlag(flags, 'owner-user');
   if (!ownerUser) return undefined;
@@ -147,7 +162,7 @@ async function getOptionalAuthority(flags: Record<string, string | boolean>): Pr
   return {
     username: ownerUser,
     password,
-    totpCode: strFlag(flags, 'owner-totp'),
+    totpCode: await getOptionalSecret(flags, { envFlag: 'owner-totp-env', stdinFlag: 'owner-totp-stdin', forbiddenRawFlag: 'owner-totp' }),
   };
 }
 
@@ -182,8 +197,8 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   init                                        تهيئة خزنة محلية مشفّرة جديدة (v3)
   register --user <u> [--role <r>]            إنشاء حساب (الأدوار المرتفعة تتطلب --owner-user)
   login --user <u> [--totp <6>]               تسجيل الدخول وإصدار رمز جلسة هجين
-  verify --token <tok> [--perm <p>]           التحقق من الجلسة والمانيفست الموقّع والسياسات
-  revoke --token <tok> --user <u> [--totp <6>]  إلغاء جلسة وتوقيع TOKEN_REVOKED وتحديث نقطة التثبيت
+  verify [--perm <p>]                        التحقق من الجلسة (الرمز عبر --token-env/--token-stdin)
+  revoke --user <u>                          إلغاء جلسة (الرمز عبر --token-env/--token-stdin)
   verify-vault [--pin-root <fp>] [--min-manifest-version <n>]  فحص نزاهة المانيفست وسجل التدقيق
   list                                        عرض ملخص الحسابات (بدون أسرار)
   data set --user <u> --key <name>            حفظ سر معزول (القيمة عبر --val-env أو --val-stdin)
@@ -207,6 +222,9 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   --password-env <VAR> / --password-stdin
   --new-password-env <VAR> / --new-password-stdin
   --owner-password-env <VAR> / --owner-password-stdin
+  --token-env <VAR> / --token-stdin
+  --totp-env <VAR> / --totp-stdin
+  --owner-totp-env <VAR> / --owner-totp-stdin
   --val-env <VAR> / --val-stdin
   --recovery-key-env <VAR> / --recovery-key-stdin
 
@@ -327,7 +345,7 @@ async function main(): Promise<void> {
       const result = await core.login({
         username,
         password,
-        totpCode: strFlag(flags, 'totp'),
+        totpCode: await getOptionalSecret(flags, { envFlag: 'totp-env', stdinFlag: 'totp-stdin', forbiddenRawFlag: 'totp' }),
         ttlSeconds: ttl,
       });
       printOut({ ok: true, ...result }, asJson);
@@ -335,8 +353,7 @@ async function main(): Promise<void> {
     }
 
     case 'verify': {
-      const token = strFlag(flags, 'token');
-      if (!token) throw new HisnError('INVALID_INPUT', 'يجب تحديد --token <sessionToken>.');
+      const token = await getSecret(flags, { envFlag: 'token-env', stdinFlag: 'token-stdin', promptLabel: 'Session token: ', forbiddenRawFlag: 'token' });
       const perm = strFlag(flags, 'perm') as Parameters<HisnCore['verifyToken']>[1];
       const verified = await core.verifyToken(token, perm);
       printOut({ ok: true, ...verified }, asJson);
@@ -344,11 +361,9 @@ async function main(): Promise<void> {
     }
 
     case 'revoke': {
-      const token = strFlag(flags, 'token');
+      const token = await getSecret(flags, { envFlag: 'token-env', stdinFlag: 'token-stdin', promptLabel: 'Session token: ', forbiddenRawFlag: 'token' });
       const username = strFlag(flags, 'user');
-      if (!token || !username) {
-        throw new HisnError('INVALID_INPUT', 'يجب تحديد --token <sessionToken> و --user <signerUsername>.');
-      }
+      if (!username) throw new HisnError('INVALID_INPUT', 'يجب تحديد --user <signerUsername>.');
       const password = await getSecret(flags, {
         envFlag: 'password-env',
         stdinFlag: 'password-stdin',
@@ -358,7 +373,7 @@ async function main(): Promise<void> {
       await core.revokeToken(token, {
         username,
         password,
-        totpCode: strFlag(flags, 'totp'),
+        totpCode: await getOptionalSecret(flags, { envFlag: 'totp-env', stdinFlag: 'totp-stdin', forbiddenRawFlag: 'totp' }),
       });
       printOut({ ok: true, revoked: true }, asJson);
       break;
@@ -386,7 +401,7 @@ async function main(): Promise<void> {
         promptLabel: 'Password: ',
         forbiddenRawFlag: 'password',
       });
-      const totpCode = strFlag(flags, 'totp');
+      const totpCode = await getOptionalSecret(flags, { envFlag: 'totp-env', stdinFlag: 'totp-stdin', forbiddenRawFlag: 'totp' });
 
       if (subcommand === 'set') {
         const key = strFlag(flags, 'key');
@@ -444,7 +459,7 @@ async function main(): Promise<void> {
         username,
         password,
         JSON.parse(raw) as SealedMessageBundle,
-        strFlag(flags, 'totp'),
+        await getOptionalSecret(flags, { envFlag: 'totp-env', stdinFlag: 'totp-stdin', forbiddenRawFlag: 'totp' }),
       );
       printOut({ ok: true, message }, asJson);
       break;
@@ -460,11 +475,10 @@ async function main(): Promise<void> {
         forbiddenRawFlag: 'password',
       });
       if (subcommand === 'enable') {
-        const res = await core.enableTotp(username, password, strFlag(flags, 'totp'));
+        const res = await core.enableTotp(username, password, await getOptionalSecret(flags, { envFlag: 'totp-env', stdinFlag: 'totp-stdin', forbiddenRawFlag: 'totp' }));
         printOut({ ok: true, ...res }, asJson);
       } else if (subcommand === 'disable') {
-        const totpCode = strFlag(flags, 'totp');
-        if (!totpCode) throw new HisnError('TOTP_REQUIRED', 'تعطيل TOTP يتطلب رمز التحقق الحالي عبر --totp.');
+        const totpCode = await getSecret(flags, { envFlag: 'totp-env', stdinFlag: 'totp-stdin', promptLabel: 'Current TOTP code: ', forbiddenRawFlag: 'totp' });
         await core.disableTotp(username, password, totpCode);
         printOut({ ok: true, totpEnabled: false }, asJson);
       } else {
@@ -522,7 +536,7 @@ async function main(): Promise<void> {
         username,
         oldPassword,
         newPassword,
-        strFlag(flags, 'totp'),
+        await getOptionalSecret(flags, { envFlag: 'totp-env', stdinFlag: 'totp-stdin', forbiddenRawFlag: 'totp' }),
         flags['allow-weak'] === true,
       );
       printOut({ ok: true, changed: true }, asJson);
