@@ -175,25 +175,29 @@ async function getOptionalAuthority(flags: Record<string, string | boolean>): Pr
 
 async function resolveSafeFile(target: string): Promise<string> {
   const base = await fs.realpath(process.cwd());
+  const isWithinBase = (candidate: string): boolean => {
+    const relative = path.relative(base, candidate);
+    return relative === '' ||
+      (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+  };
   const resolved = path.resolve(base, target);
-  if (resolved !== base && !resolved.startsWith(base + path.sep)) {
+  if (!isWithinBase(resolved)) {
     throw new HisnError('FORBIDDEN', 'مسار الملف خارج مجلد العمل الحالي.');
   }
 
-  let linkInfo;
   try {
-    linkInfo = await fs.lstat(resolved);
+    await fs.lstat(resolved);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     const parent = await fs.realpath(path.dirname(resolved));
-    if (parent !== base && !parent.startsWith(base + path.sep)) {
+    if (!isWithinBase(parent)) {
       throw new HisnError('FORBIDDEN', 'المجلد الحقيقي للملف خارج مجلد العمل الحالي.');
     }
     return path.join(parent, path.basename(resolved));
   }
 
   const real = await fs.realpath(resolved);
-  if (real !== base && !real.startsWith(base + path.sep)) {
+  if (!isWithinBase(real)) {
     throw new HisnError('FORBIDDEN', 'الملف أو الرابط الرمزي يشير إلى مسار خارج مجلد العمل الحالي.');
   }
   return real;
