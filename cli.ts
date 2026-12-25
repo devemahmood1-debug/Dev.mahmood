@@ -196,21 +196,21 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
 الأوامر الرئيسية:
   init                                        تهيئة خزنة محلية مشفّرة جديدة (v3)
   register --user <u> [--role <r>]            إنشاء حساب (الأدوار المرتفعة تتطلب --owner-user)
-  login --user <u> [--totp <6>]               تسجيل الدخول وإصدار رمز جلسة هجين
+  login --user <u> [--totp-env <VAR>|--totp-stdin]  تسجيل الدخول وإصدار رمز جلسة هجين
   verify [--perm <p>]                        التحقق من الجلسة (الرمز عبر --token-env/--token-stdin)
   revoke --user <u>                          إلغاء جلسة (الرمز عبر --token-env/--token-stdin)
   verify-vault [--pin-root <fp>] [--min-manifest-version <n>]  فحص نزاهة المانيفست وسجل التدقيق
   list                                        عرض ملخص الحسابات (بدون أسرار)
   data set --user <u> --key <name>            حفظ سر معزول (القيمة عبر --val-env أو --val-stdin)
-  data get --user <u> [--totp <6>]            قراءة أسرار الحساب المعزولة
+  data get --user <u> [--totp-env <VAR>|--totp-stdin]  قراءة أسرار الحساب المعزولة
   data del --user <u> --key <name>            حذف سر من خزنة الحساب
-  seal --to <u> --msg <text> [--out <file>]   ختم رسالة (X25519 + ML-KEM-1024)
-  unseal --user <u> --in <file> [--totp <6>]  فك ختم رسالة مشفّرة
+  seal --to <u> [--msg-env <VAR>|--msg-stdin] [--out <file>]  ختم رسالة دون وضع النص في argv
+  unseal --user <u> --in <file> [--totp-env <VAR>|--totp-stdin]  فك ختم رسالة مشفّرة
   totp enable --user <u>                      تفعيل المصادقة الثنائية TOTP (RFC 6238)
-  totp disable --user <u> --totp <6>          تعطيل المصادقة الثنائية (يتطلب الرمز الحالي)
+  totp disable --user <u>                      تعطيل المصادقة الثنائية (الرمز عبر env/stdin أو الإدخال المخفي)
   role set --owner-user <o> --user <u> --role <r>   تعديل الدور وإعادة توقيع المانيفست (يرفع الإصدار)
   endorse --owner-user <o> --user <u>         توثيق مفاتيح عضو في المانيفست الموقّع
-  passwd --user <u> [--totp <6>]              تغيير كلمة المرور (إعادة تغليف DEK)
+  passwd --user <u> [--totp-env <VAR>|--totp-stdin]  تغيير كلمة المرور (إعادة تغليف DEK)
   recover --user <u>                          استرداد الحساب (--recovery-key-env أو --recovery-key-stdin)
   export --out <file>                         تصدير نسخة احتياطية مشفّرة
   import --in <file> [--owner-user <o>]       استيراد نسخة احتياطية (الخزنة القائمة تتطلب المالك الجذري)
@@ -226,6 +226,7 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   --totp-env <VAR> / --totp-stdin
   --owner-totp-env <VAR> / --owner-totp-stdin
   --val-env <VAR> / --val-stdin
+  --msg-env <VAR> / --msg-stdin
   --recovery-key-env <VAR> / --recovery-key-stdin
 
 خيارات عامة:
@@ -430,8 +431,13 @@ async function main(): Promise<void> {
 
     case 'seal': {
       const to = strFlag(flags, 'to');
-      const msg = strFlag(flags, 'msg');
-      if (!to || msg === undefined) throw new HisnError('INVALID_INPUT', 'يجب تحديد --to و --msg.');
+      if (!to) throw new HisnError('INVALID_INPUT', 'يجب تحديد --to.');
+      const msg = await getSecret(flags, {
+        envFlag: 'msg-env',
+        stdinFlag: 'msg-stdin',
+        promptLabel: 'Message to seal: ',
+        forbiddenRawFlag: 'msg',
+      });
       const bundle = await core.sealForAccount(to, msg);
       const outPath = strFlag(flags, 'out');
       if (outPath) {
