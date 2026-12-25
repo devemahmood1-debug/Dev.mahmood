@@ -64,10 +64,16 @@ function strFlag(flags: Record<string, string | boolean>, key: string): string |
   return typeof val === 'string' ? val : undefined;
 }
 
-async function readStdin(): Promise<string> {
+async function readStdin(maxBytes = 1024 * 1024 + 1): Promise<string> {
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of process.stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += bytes.byteLength;
+    if (totalBytes > maxBytes) {
+      throw new HisnError('CAPACITY_EXCEEDED', 'مدخل stdin يتجاوز الحد الأقصى المسموح (1 MiB).');
+    }
+    chunks.push(bytes);
   }
   return Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
 }
