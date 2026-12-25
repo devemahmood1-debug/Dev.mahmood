@@ -1785,12 +1785,23 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
       const pw = 'T0TP!Session#Invalidation2026';
       const reg = await c.register({ username: 'totp_guard', password: pw });
-      await c.enableTotp('totp_guard', pw);
+      const { secret } = await c.enableTotp('totp_guard', pw);
       let preMfaRejected = false;
       try { await c.verifyToken(reg.sessionToken); }
       catch (e) { preMfaRejected = (e as HisnError).code === 'TOKEN_INVALID'; }
       assert(preMfaRejected, 'بقيت جلسة صادرة قبل تفعيل TOTP صالحة بعد تغيير حالة MFA.');
-      return 'تفعيل TOTP يرفع tokenVersion ويبطل مطالبات الجلسات الصادرة قبل تغيير حالة MFA.';
+
+      const loginCode = computeTotpCode(secret, Math.floor(Date.now() / 30_000));
+      const mfaSession = await c.login({ username: 'totp_guard', password: pw, totpCode: loginCode });
+      assert(mfaSession.claims.mfa === true, 'لم تُصدر جلسة MFA بعد نجاح TOTP الفعلي.');
+      const disableCode = computeTotpCode(secret, Math.floor(Date.now() / 30_000) + 1);
+      await c.disableTotp('totp_guard', pw, disableCode);
+
+      let postMfaRejected = false;
+      try { await c.verifyToken(mfaSession.sessionToken); }
+      catch (e) { postMfaRejected = (e as HisnError).code === 'TOKEN_INVALID'; }
+      assert(postMfaRejected, 'بقيت جلسة تحمل claims.mfa صالحة بعد تعطيل TOTP.');
+      return 'تفعيل TOTP وتعطيله يرفعان tokenVersion ويبطلان جلسات الحالة السابقة.';
     },
   ));
 
