@@ -3,4 +3,4 @@
  * SPDX-License-Identifier: MIT
  */
 
-export * from './storage/indexeddb-adapter.ts';
+export { IndexedDbStorageAdapter } from './storage/indexeddb-adapter.ts';

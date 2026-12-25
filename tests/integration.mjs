@@ -18,12 +18,12 @@ import path from 'node:path';
 import {
   Hisn,
   IndexedDbStorageAdapter,
-  MemoryStorageAdapter,
   MAX_VAULT_FILE_BYTES,
   PolicyEngine,
 } from '../dist-lib/src/core/index.js';
 import { FileStorageAdapter } from '../dist-lib/src/core/node-storage.js';
 import { HisnCore } from '../dist-lib/src/core/engine.js';
+import { MemoryStorageAdapter } from '../dist-lib/src/core/storage/indexeddb-adapter.js';
 
 const results = [];
 

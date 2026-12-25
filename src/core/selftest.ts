@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: MIT
  *
- * Executes 45 cryptographic and adversarial security self-tests.
+ * Executes 46 cryptographic and adversarial security self-tests.
  */
 
 import { ed25519 } from '@noble/curves/ed25519.js';
@@ -25,7 +25,7 @@ import {
 import { HisnCore } from './engine.ts';
 import { PolicyEngine } from './policy.ts';
 import { Hisn } from './sdk.ts';
-import { MemoryStorageAdapter } from './storage.ts';
+import { MemoryStorageAdapter } from './storage/indexeddb-adapter.ts';
 import { HisnError, SelfTestResult } from './types.ts';
 import { MAX_REVOKED_TOKENS, pruneRevokedTokens, validateVaultStateSchema } from './validation.ts';
 
@@ -1816,6 +1816,26 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       }
       assert(rejected, 'نفّذت النواة عملية كتابة بكلمة مرور صحيحة رغم فساد سجل التدقيق.');
       return 'توقفت عملية الكتابة قبل تعديل الأسرار لأن سلسلة التدقيق لم تجتز التحقق.';
+    },
+  ));
+
+  // 46. Authenticated owner can recover from a corrupted audit chain by explicitly wiping the vault.
+  results.push(await runOne(
+    'owner-wipe-audit-recovery',
+    'السماح للمالك الموثّق بمسح خزنة فسد سجل تدقيقها',
+    'استعادة آمنة',
+    async () => {
+      const mem = new MemoryStorageAdapter();
+      const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+      const pw = 'Wipe!Recovery#Owner2026';
+      await c.register({ username: 'wipe_owner', password: pw });
+      const snap = await mem.read();
+      assert(snap !== null && snap.auditLog.length > 0, 'لا يوجد سجل تدقيق لاختبار الاستعادة.');
+      snap.auditLog[0].detail += ' tampered=true';
+      await mem.write(snap);
+      await c.wipeVault({ username: 'wipe_owner', password: pw });
+      assert(!(await c.isInitialized()), 'لم تُمسح الخزنة بعد مصادقة المالك الجذري.');
+      return 'اجتازت مصادقة المالك الجذري رغم فساد السجل، ثم نُفّذ مسح الخزنة صراحةً.';
     },
   ));
 

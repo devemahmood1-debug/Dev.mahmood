@@ -2305,6 +2305,8 @@ export class HisnCore {
           ownerAuth.password,
           ownerAuth.totpCode,
           Date.now(),
+          undefined,
+          { allowAuditRecovery: true },
         );
         try {
           if (owner.record.id !== existing.rootOwnerId || owner.record.role !== 'owner') {

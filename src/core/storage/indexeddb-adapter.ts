@@ -28,6 +28,11 @@ class AsyncMutex {
   }
 }
 
+/**
+ * Internal test adapter only. Writes intentionally remain tamper-injectable so self-tests can
+ * exercise integrity failures; this class is not re-exported from the public package surface.
+ * Do not use it to persist production vault data.
+ */
 export class MemoryStorageAdapter implements StorageAdapter {
   private state: VaultState | null = null;
   private readonly mutex = new AsyncMutex();

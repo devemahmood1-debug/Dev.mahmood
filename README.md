@@ -25,7 +25,7 @@ node dist-lib/cli.js selftest
 
 ## المعمارية المعيارية لمنصة `HISN 2.0` (إصدار الحزمة `0.4.0` — متوافق مع `hisn-vault/v3`)
 
-> **ملاحظة الإصدار والهيكلة:** رقم الحزمة في `package.json` هو `0.3.0`، بينما يشير `HISN 2.0` إلى مرحلة المعمارية المعيارية الجديدة داخل `src/core/`. تبقى حزم React/Vite/Tailwind في نفس `package.json` لتشغيل العرض التفاعلي في بيئة المعاينة الموحّدة؛ ويمكن فصل المكتبة لاحقاً إلى monorepo مستقل (`packages/core`, `packages/cli`, `apps/demo`) عند النشر التجاري.
+> **ملاحظة الإصدار والهيكلة:** رقم الحزمة في `package.json` هو `0.4.0`، بينما يشير `HISN 2.0` إلى مرحلة المعمارية المعيارية الجديدة داخل `src/core/`. تبقى حزم React/Vite/Tailwind في نفس `package.json` لتشغيل العرض التفاعلي في بيئة المعاينة الموحّدة؛ ويمكن فصل المكتبة لاحقاً إلى monorepo مستقل (`packages/core`, `packages/cli`, `apps/demo`) عند النشر التجاري.
 
 أُعيد تنظيم النواة إلى وحدات مجال مستقلة. الواجهة المدعومة للمستهلكين هي `Hisn.create()`، وتبقى `HisnCore` ومحركات التشفير والتفويض والتدقيق تفاصيل داخلية غير مصدّرة من جذر الحزمة:
 
@@ -46,9 +46,9 @@ node dist-lib/cli.js selftest
 - **إبطال رموز الجلسة الموقّع وسياسة عدم الطرد (`CAPACITY_EXCEEDED`):** تتطلب `revokeToken(token, signerAuth)` مصادقة صاحب الجلسة أو المالك الجذري لتوقيع `TOKEN_REVOKED` وتحديث `auditCheckpoint`؛ ولا تُحذف الرموز غير المنتهية إطلاقاً عند الامتلاء بل تفشل العملية بـ `CAPACITY_EXCEEDED`. يتحقق `IntegrityEngine` من تطابق أحداث `TOKEN_REVOKED` مع `state.revokedTokenIds`.
 - **التحقق البنيوي وحدّ `16 MiB`:** تُطبّق `validateVaultStateSchema()` قبل الكتابة وبعد القراءة في محوّلات التخزين الدائمة؛ ويُحسب الحد بوحدات بايت UTF-8 لا بعدد محارف JavaScript.
 - **تنقيح سجل التدقيق المتقدم:** تنقيح متكرر لكائنات JSON وحقول الأسرار و`Bearer` ومفاتيح `PEM` و`hisn1.*` و`eyJ*` و`HISN-*`، مع إعادة التنقيح عند تصدير تقرير التدقيق (`buildAuditExportReport()`).
-- **تخزين IndexedDB وFileStorageAdapter:** ينتظر `IndexedDbStorageAdapter` اكتمال المعاملة (`tx.oncomplete`) ويدعم Web Locks API عند توفرها؛ ويفرض `FileStorageAdapter` احتواء `realpath`، وحدّ `16 MiB`، وقفل PID حي مع `fsync()` للمجلد الأب.
+- **تخزين IndexedDB وFileStorageAdapter:** ينتظر `IndexedDbStorageAdapter` اكتمال المعاملة (`tx.oncomplete`) ويدعم Web Locks API عند توفرها؛ ويفرض `FileStorageAdapter` احتواء `realpath`، والتحقق البنيوي قبل الكتابة وبعد القراءة، وحدّ `16 MiB` بوحدات UTF-8 bytes. محوّل `MemoryStorageAdapter` داخلي للاختبارات فقط ويسمح بحقن حالات تالفة عمداً.
 
-## أمثلة CLI والاختبارات (45 اختباراً أمنياً) واختبارات تكامل Node
+## أمثلة CLI والاختبارات (46 اختباراً أمنياً) واختبارات تكامل Node
 
 ```bash
 npm test
