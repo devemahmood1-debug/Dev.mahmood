@@ -167,6 +167,9 @@ function assertSafeKey(key: string, label: string): string {
   if (typeof key !== 'string') {
     throw new HisnError('INVALID_INPUT', `${label} غير صالح.`);
   }
+  if (key.length > 512) {
+    throw new HisnError('INVALID_INPUT', `${label} يتجاوز الحد الأقصى قبل التطبيع.`);
+  }
   const trimmed = key.normalize('NFC').trim();
   if (!trimmed || FORBIDDEN_KEYS.has(trimmed)) {
     throw new HisnError('INVALID_INPUT', `${label} غير مسموح به.`);
@@ -177,6 +180,9 @@ function assertSafeKey(key: string, label: string): string {
 function normalizeUsername(raw: string): string {
   if (typeof raw !== 'string') {
     throw new HisnError('INVALID_INPUT', 'اسم المستخدم غير صالح.');
+  }
+  if (raw.length > 256) {
+    throw new HisnError('INVALID_INPUT', 'اسم المستخدم أطول من الحد المسموح قبل التطبيع.');
   }
   const normalized = raw.normalize('NFC').trim().toLowerCase();
   if (!USERNAME_PATTERN.test(normalized) || FORBIDDEN_KEYS.has(normalized)) {
@@ -1219,6 +1225,13 @@ export class HisnCore {
     totpCode?: string,
   ): Promise<{ deviceId: string }> {
     const safeDeviceId = normalizeDeviceId(deviceId);
+    if (
+      typeof deviceEd25519PublicBase64Url !== 'string' ||
+      deviceEd25519PublicBase64Url.length !== 43 ||
+      !/^[A-Za-z0-9_-]{43}$/.test(deviceEd25519PublicBase64Url)
+    ) {
+      throw new HisnError('INVALID_INPUT', 'ترميز مفتاح الجهاز العام Ed25519 غير صالح.');
+    }
     const pubBytes = base64UrlToBytes(deviceEd25519PublicBase64Url);
     if (pubBytes.length !== CRYPTO_KEY_LENGTHS.ed25519Public) {
       throw new HisnError('INVALID_INPUT', 'طول مفتاح الجهاز العام (Ed25519) غير صالح.');

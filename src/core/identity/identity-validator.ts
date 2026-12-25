@@ -16,6 +16,9 @@ export function assertSafeKey(key: string, label: string): string {
   if (typeof key !== 'string') {
     throw new HisnError('INVALID_INPUT', `${label} غير صالح.`);
   }
+  if (key.length > 512) {
+    throw new HisnError('INVALID_INPUT', `${label} يتجاوز الحد الأقصى قبل التطبيع.`);
+  }
   const trimmed = key.normalize('NFC').trim();
   if (!trimmed || FORBIDDEN_KEYS.has(trimmed)) {
     throw new HisnError('INVALID_INPUT', `${label} غير مسموح به.`);
@@ -26,6 +29,9 @@ export function assertSafeKey(key: string, label: string): string {
 export function normalizeUsername(raw: string): string {
   if (typeof raw !== 'string') {
     throw new HisnError('INVALID_INPUT', 'اسم المستخدم غير صالح.');
+  }
+  if (raw.length > 256) {
+    throw new HisnError('INVALID_INPUT', 'اسم المستخدم أطول من الحد المسموح قبل التطبيع.');
   }
   const normalized = raw.normalize('NFC').trim().toLowerCase();
   if (!USERNAME_PATTERN.test(normalized) || FORBIDDEN_KEYS.has(normalized)) {
@@ -40,6 +46,9 @@ export function normalizeUsername(raw: string): string {
 export function normalizeDeviceId(raw: string): string {
   if (typeof raw !== 'string') {
     throw new HisnError('INVALID_INPUT', 'معرّف الجهاز غير صالح.');
+  }
+  if (raw.length > 128) {
+    throw new HisnError('INVALID_INPUT', 'معرّف الجهاز أطول من الحد المسموح قبل التطبيع.');
   }
   const trimmed = raw.trim();
   if (!DEVICE_ID_PATTERN.test(trimmed) || FORBIDDEN_KEYS.has(trimmed)) {

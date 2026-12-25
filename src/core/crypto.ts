@@ -22,6 +22,8 @@ import {
   PasswordAssessment,
 } from './types.ts';
 
+export const MAX_PASSWORD_CODE_UNITS = 4096;
+
 export const KDF_PROFILES: Record<KdfProfileId, KdfParams> = {
   interactive: {
     id: 'interactive',
@@ -219,6 +221,9 @@ export async function derivePasswordKeys(
   kdf: { alg?: unknown; m: number; t: number; p: number },
   context: string,
 ): Promise<DerivedKeys> {
+  if (typeof password !== 'string' || password.length > MAX_PASSWORD_CODE_UNITS) {
+    throw new HisnError('INVALID_INPUT', `طول كلمة المرور يتجاوز الحد الأقصى ${MAX_PASSWORD_CODE_UNITS} وحدة UTF-16.`);
+  }
   assertValidKdfParams(kdf);
   if (!(salt instanceof Uint8Array) || salt.length < KDF_LIMITS.minSaltBytes || salt.length > KDF_LIMITS.maxSaltBytes) {
     throw new HisnError(
@@ -469,6 +474,15 @@ const COMMON_WEAK_PASSWORDS = new Set([
 ]);
 
 export function assessPassword(password: string, minLength = 12): PasswordAssessment {
+  if (typeof password !== 'string' || password.length > MAX_PASSWORD_CODE_UNITS) {
+    return {
+      score: 0,
+      entropyBits: 0,
+      length: typeof password === 'string' ? password.length : 0,
+      acceptable: false,
+      issues: [`يجب ألا يتجاوز طول كلمة المرور ${MAX_PASSWORD_CODE_UNITS} وحدة UTF-16.`],
+    };
+  }
   const normalized = password.normalize('NFC');
   const issues: string[] = [];
   const length = [...normalized].length;
