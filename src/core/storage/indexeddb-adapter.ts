@@ -41,7 +41,7 @@ export class MemoryStorageAdapter implements StorageAdapter {
 
   async write(state: VaultState): Promise<void> {
     const serialized = JSON.stringify(state);
-    if (serialized.length > MAX_VAULT_FILE_BYTES) {
+    if (new TextEncoder().encode(serialized).byteLength > MAX_VAULT_FILE_BYTES) {
       throw new HisnError('CAPACITY_EXCEEDED', 'حجم الخزنة يتجاوز الحد الأقصى المسموح (16 MiB).');
     }
     this.state = cloneState(state);

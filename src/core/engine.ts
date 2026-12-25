@@ -1304,17 +1304,6 @@ export class HisnCore {
     if (!state) {
       throw new HisnError('TOKEN_INVALID', 'الخزنة غير مهيّأة.');
     }
-    const integrity = this.integrityEngine.verify(
-      state,
-      this.verifyManifestInternal(state),
-      this.verifyRootPin(state),
-    );
-    if (!integrity.valid) {
-      throw new HisnError(
-        'CRYPTO_INTEGRITY',
-        `تعذر قبول الجلسة لأن سلامة الخزنة لم تجتز التحقق: ${integrity.issues.join(' | ')}`,
-      );
-    }
     const nowSec = Math.floor(Date.now() / 1000);
     const { bodyB64, edSigB64, pqSigB64, claims } = this.sessionEngine.parseAndValidate(token, state.vaultId, nowSec);
 
@@ -1329,10 +1318,10 @@ export class HisnCore {
     const versionEvent = [...state.auditLog].reverse().find(
       (entry) =>
         (entry.actorId === record.id || entry.detail.includes(`targetId=${record.id}`)) &&
-        /(?:^|\\s)tokenVersion=/.test(entry.detail),
+        /(?:^|\s)tokenVersion=/.test(entry.detail),
     );
     if (versionEvent) {
-      const versionMatch = /(?:^|\\s)tokenVersion=(\\d+)(?:\\s|$)/.exec(versionEvent.detail);
+      const versionMatch = /(?:^|\s)tokenVersion=(\d+)(?:\s|$)/.exec(versionEvent.detail);
       if (!versionMatch || Number(versionMatch[1]) !== record.tokenVersion) {
         throw new HisnError('CRYPTO_INTEGRITY', 'إصدار الجلسات المخزّن لا يطابق آخر إصدار موثّق في سجل التدقيق.');
       }
@@ -1348,6 +1337,17 @@ export class HisnCore {
       throw new HisnError('TOKEN_INVALID', 'فشل التحقق من التوقيع الرقمي الهجين (Ed25519 + ML-DSA-87).');
     }
 
+    const integrity = this.integrityEngine.verify(
+      state,
+      this.verifyManifestInternal(state),
+      this.verifyRootPin(state),
+    );
+    if (!integrity.valid) {
+      throw new HisnError(
+        'CRYPTO_INTEGRITY',
+        `تعذر قبول الجلسة لأن سلامة الخزنة لم تجتز التحقق: ${integrity.issues.join(' | ')}`,
+      );
+    }
     const currentPermissions = ROLE_PERMISSIONS[record.role];
     // P0 FIX: Always route requiredPermission through PolicyEngine (ABAC + MFA + device + deny overrides + owner approval)
     if (requiredPermission) {
@@ -1673,6 +1673,43 @@ export class HisnCore {
           mlDsa87Secret: unlocked.pqSecret,
         });
         await this.storage.write(state);
+      } finally {
+        this.disposeUnlocked(unlocked);
+      }
+    });
+  }
+
+  async getSecret(
+    username: string,
+    password: string,
+    key: string,
+    totpCode?: string,
+    options?: AuthorizationContext & { deviceProof?: DeviceProof },
+  ): Promise<string | null> {
+    const safeKey = assertSafeKey(key, 'اسم المفتاح');
+    if (safeKey.length > MAX_SECRET_KEY_LEN) {
+      throw new HisnError('INVALID_INPUT', 'اسم المفتاح يتجاوز الحد الأقصى المسموح.');
+    }
+    return this.storage.withLock(async () => {
+      const state = await this.ensureStateUnlocked();
+      const unlocked = await this.authenticateAndUnlock(
+        state,
+        username,
+        password,
+        totpCode,
+        Date.now(),
+        options?.deviceProof,
+      );
+      try {
+        this.authorizeUnlockedOrThrow(state, unlocked, 'vault:read', {
+          resource: `secret:${safeKey}`,
+          action: 'read',
+          ownerApproval: options?.ownerApproval,
+        });
+        await this.storage.write(state);
+        return Object.hasOwn(unlocked.payload.secrets, safeKey)
+          ? unlocked.payload.secrets[safeKey]
+          : null;
       } finally {
         this.disposeUnlocked(unlocked);
       }

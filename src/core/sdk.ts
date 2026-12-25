@@ -120,6 +120,13 @@ export interface HisnPlatform {
   };
   /** Isolated Encrypted Vault Engine (core-enforced RBAC/ABAC/MFA/device/approval) */
   readonly vault: {
+    getSecret: (
+      username: string,
+      password: string,
+      key: string,
+      totpCode?: string,
+      options?: VaultOperationOptions,
+    ) => ReturnType<HisnCore['getSecret']>;
     getSecrets: (
       username: string,
       password: string,
@@ -243,6 +250,8 @@ export const Hisn = {
         disable: (username, password, totpCode) => core.disableTotp(username, password, totpCode),
       },
       vault: {
+        getSecret: (username, password, key, totpCode, opOptions) =>
+          core.getSecret(username, password, key, totpCode, opOptions),
         getSecrets: (username, password, totpCode, opOptions) =>
           core.getSecrets(username, password, totpCode, opOptions),
         setSecret: (username, password, key, value, totpCode, opOptions) =>

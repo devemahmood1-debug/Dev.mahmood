@@ -75,7 +75,12 @@ export class SessionEngine {
     nowSec: number = Math.floor(Date.now() / 1000),
   ): DeviceChallenge {
     for (const [id, pending] of this.pendingDeviceChallenges) {
-      if (pending.expiresAt <= nowSec) this.pendingDeviceChallenges.delete(id);
+      if (
+        pending.expiresAt <= nowSec ||
+        (pending.accountId === record.id && pending.deviceId === deviceId)
+      ) {
+        this.pendingDeviceChallenges.delete(id);
+      }
     }
     if (this.pendingDeviceChallenges.size >= SessionEngine.MAX_PENDING_DEVICE_CHALLENGES) {
       throw new HisnError('CAPACITY_EXCEEDED', 'بلغت تحديات الأجهزة المعلّقة الحد الأقصى؛ أعد المحاولة بعد انتهاء بعضها.');
