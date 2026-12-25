@@ -353,6 +353,15 @@ async function main() {
         (err) => err && err.code === 'BACKUP_INVALID',
       );
 
+      await assert.rejects(
+        () => hisn.accounts.register({ username: 'oversized_pw', password: 'P'.repeat(4097) }),
+        (err) => err && err.code === 'WEAK_PASSWORD',
+      );
+      await assert.rejects(
+        () => core.sealForAccount('unused_user', 'M'.repeat(1024 * 1024 + 1)),
+        (err) => err && err.code === 'CAPACITY_EXCEEDED',
+      );
+
       const auditStorage = new MemoryStorageAdapter();
       const hisn = await Hisn.create({ storage: auditStorage, security: { kdf: 'interactive' } });
       await hisn.accounts.register({ username: 'checkpoint_u', password: 'Ch3ckpoint!Bound#2026' });
