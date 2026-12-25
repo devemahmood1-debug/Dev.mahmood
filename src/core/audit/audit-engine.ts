@@ -24,6 +24,41 @@ import {
   SignedAuditCheckpoint,
   VaultState,
 } from '../types.ts';
+import { CRYPTO_KEY_LENGTHS, MAX_AUDIT_ENTRIES } from '../validation.ts';
+
+const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
+const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function hasBase64UrlLength(value: unknown, byteLength: number): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length === Math.ceil((byteLength * 4) / 3) &&
+    BASE64URL_PATTERN.test(value)
+  );
+}
+
+function isValidCheckpointShape(value: unknown): value is SignedAuditCheckpoint {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const cp = value as Record<string, unknown>;
+  return (
+    Number.isInteger(cp.index) &&
+    Number.isInteger(cp.length) &&
+    Number.isInteger(cp.signedCount) &&
+    (cp.index as number) >= 0 &&
+    (cp.length as number) === (cp.index as number) + 1 &&
+    (cp.length as number) <= MAX_AUDIT_ENTRIES &&
+    (cp.signedCount as number) >= 0 &&
+    (cp.signedCount as number) <= (cp.length as number) &&
+    typeof cp.headHash === 'string' &&
+    hasBase64UrlLength(cp.headHash, 64) &&
+    typeof cp.signerId === 'string' &&
+    UUID_V4_PATTERN.test(cp.signerId) &&
+    typeof cp.timestamp === 'string' &&
+    Number.isFinite(Date.parse(cp.timestamp)) &&
+    hasBase64UrlLength(cp.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature) &&
+    hasBase64UrlLength(cp.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature)
+  );
+}
 
 export const ALWAYS_SIGNED_AUDIT_TYPES = new Set<AuditEventType>([
   'ACCOUNT_REGISTER',
@@ -257,6 +292,27 @@ export function verifyAuditLogState(
     };
   }
 
+  if (state.auditCheckpoint && !isValidCheckpointShape(state.auditCheckpoint)) {
+    return {
+      valid: false,
+      totalEntries: state.auditLog.length,
+      signedEntries: 0,
+      checkpointVerified: false,
+      brokenAtIndex: null,
+      reason: 'بنية نقطة التثبيت الداخلية غير صالحة أو تحتوي تواقيع بأحجام غير مقبولة.',
+    };
+  }
+  if (externalCheckpoint && !isValidCheckpointShape(externalCheckpoint)) {
+    return {
+      valid: false,
+      totalEntries: state.auditLog.length,
+      signedEntries: 0,
+      checkpointVerified: false,
+      brokenAtIndex: null,
+      reason: 'نقطة التثبيت الخارجية غير صالحة أو تحتوي تواقيع بأحجام غير مقبولة.',
+    };
+  }
+
   let expectedPrev = 'GENESIS';
   let signedEntries = 0;
 
@@ -306,7 +362,12 @@ export function verifyAuditLogState(
 
     const mustBeSigned = Boolean(entry.expectSig) || ALWAYS_SIGNED_AUDIT_TYPES.has(entry.type);
     if (mustBeSigned) {
-      if (!entry.expectSig || !entry.ed25519Sig || !entry.mlDsa87Sig || !entry.actorId) {
+      if (
+        !entry.expectSig ||
+        !entry.actorId ||
+        !hasBase64UrlLength(entry.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature) ||
+        !hasBase64UrlLength(entry.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature)
+      ) {
         return {
           valid: false,
           totalEntries: state.auditLog.length,
