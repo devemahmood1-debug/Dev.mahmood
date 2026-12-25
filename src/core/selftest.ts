@@ -63,7 +63,7 @@ function assert(cond: unknown, msg: string): asserts cond {
 }
 
 /**
- * Executes 41 cryptographic and adversarial security self-tests in isolated memory vaults,
+ * Executes 46 cryptographic and adversarial security self-tests in isolated memory vaults,
  * covering every core cipher, PQ primitive, KDF bounds, and all P0/P1 HISN 2.0 security hardening fixes.
  * (FileStorageAdapter symlink/size-cap/multi-process locking & IndexedDB tests live in tests/integration.mjs.)
  */
@@ -1785,12 +1785,26 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
       const pw = 'T0TP!Session#Invalidation2026';
       const reg = await c.register({ username: 'totp_guard', password: pw });
-      await c.enableTotp('totp_guard', pw);
-      let staleRejected = false;
+      const totp = await c.enableTotp('totp_guard', pw);
+      let preMfaRejected = false;
       try { await c.verifyToken(reg.sessionToken); }
-      catch (e) { staleRejected = (e as HisnError).code === 'TOKEN_INVALID'; }
-      assert(staleRejected, 'بقيت جلسة صادرة قبل تفعيل TOTP صالحة بعد تغيير حالة MFA.');
-      return 'تغيير حالة TOTP يرفع tokenVersion ويمنع إعادة استخدام مطالبات جلسات قديمة.';
+      catch (e) { preMfaRejected = (e as HisnError).code === 'TOKEN_INVALID'; }
+      assert(preMfaRejected, 'بقيت جلسة صادرة قبل تفعيل TOTP صالحة بعد تغيير حالة MFA.');
+
+      const loginStep = Math.floor(Date.now() / 30_000);
+      const mfaSession = await c.login({
+        username: 'totp_guard',
+        password: pw,
+        totpCode: computeTotpCode(totp.secret, loginStep),
+      });
+      const disableStep = Math.floor(Date.now() / 30_000) + 1;
+      await c.disableTotp('totp_guard', pw, computeTotpCode(totp.secret, disableStep));
+
+      let postMfaRejected = false;
+      try { await c.verifyToken(mfaSession.sessionToken); }
+      catch (e) { postMfaRejected = (e as HisnError).code === 'TOKEN_INVALID'; }
+      assert(postMfaRejected, 'بقيت جلسة تحمل claims.mfa صالحة بعد تعطيل TOTP.');
+      return 'تفعيل TOTP وتعطيله يرفعان tokenVersion ويبطلان جلسات الحالة السابقة.';
     },
   ));
 
