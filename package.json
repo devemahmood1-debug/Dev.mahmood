@@ -1,6 +1,6 @@
 {
   "name": "hisn-auth",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Local zero-knowledge user accounts & auth core for offline-first apps (Argon2id + HKDF-SHA512 + AES-256-GCM-SIV + XChaCha20-Poly1305 + Ed25519/ML-DSA-87 + X25519/ML-KEM-1024)",
   "license": "MIT",
   "type": "module",
@@ -29,6 +29,7 @@
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "build:lib": "tsc -p tsconfig.lib.json && chmod +x dist-lib/cli.js",
+    "test": "npm run build:lib && node dist-lib/cli.js selftest && node tests/integration.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-lib server.js",
     "lint": "tsc --noEmit",
