@@ -12,6 +12,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 import { HisnCore, AuthorityCredentials } from './src/core/engine.ts';
+import { MAX_VAULT_FILE_BYTES } from './src/core/validation.ts';
 import { FileStorageAdapter } from './src/core/node-storage.ts';
 import { runSecuritySelfTests } from './src/core/selftest.ts';
 import {
@@ -172,13 +173,55 @@ async function getOptionalAuthority(flags: Record<string, string | boolean>): Pr
   };
 }
 
-function resolveSafeFile(target: string): string {
-  const base = path.resolve(process.cwd());
+async function resolveSafeFile(target: string): Promise<string> {
+  const base = await fs.realpath(process.cwd());
   const resolved = path.resolve(base, target);
   if (resolved !== base && !resolved.startsWith(base + path.sep)) {
-    throw new HisnError('INVALID_INPUT', 'المسار خارج المجلد الحالي غير مسموح به.');
+    throw new HisnError('FORBIDDEN', 'مسار الملف خارج مجلد العمل الحالي.');
   }
-  return resolved;
+
+  let linkInfo;
+  try {
+    linkInfo = await fs.lstat(resolved);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    const parent = await fs.realpath(path.dirname(resolved));
+    if (parent !== base && !parent.startsWith(base + path.sep)) {
+      throw new HisnError('FORBIDDEN', 'المجلد الحقيقي للملف خارج مجلد العمل الحالي.');
+    }
+    return path.join(parent, path.basename(resolved));
+  }
+
+  const real = await fs.realpath(resolved);
+  if (real !== base && !real.startsWith(base + path.sep)) {
+    throw new HisnError('FORBIDDEN', 'الملف أو الرابط الرمزي يشير إلى مسار خارج مجلد العمل الحالي.');
+  }
+  return real;
+}
+
+const MAX_BACKUP_JSON_BYTES = Math.ceil((MAX_VAULT_FILE_BYTES + 64) * 4 / 3) + 16 * 1024;
+const MAX_SEALED_JSON_BYTES = Math.ceil((1024 * 1024 + 32) * 4 / 3) + 16 * 1024;
+
+async function readJsonFileBounded(target: string, maxBytes: number, label: string): Promise<unknown> {
+  const resolved = await resolveSafeFile(target);
+  const handle = await fs.open(resolved, 'r');
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > maxBytes) {
+      throw new HisnError('CAPACITY_EXCEEDED', `ملف ${label} يتجاوز حد الحجم المسموح.`);
+    }
+    const contents = await handle.readFile();
+    if (contents.byteLength > maxBytes) {
+      throw new HisnError('CAPACITY_EXCEEDED', `ملف ${label} تجاوز حد الحجم أثناء القراءة.`);
+    }
+    try {
+      return JSON.parse(contents.toString('utf8')) as unknown;
+    } catch {
+      throw new HisnError('BACKUP_INVALID', `محتوى ملف ${label} ليس JSON صالحاً.`);
+    }
+  } finally {
+    await handle.close();
+  }
 }
 
 function printOut(data: unknown, asJson: boolean): void {
@@ -447,7 +490,7 @@ async function main(): Promise<void> {
       const bundle = await core.sealForAccount(to, msg);
       const outPath = strFlag(flags, 'out');
       if (outPath) {
-        const resolved = resolveSafeFile(outPath);
+        const resolved = await resolveSafeFile(outPath);
         await fs.writeFile(resolved, JSON.stringify(bundle, null, 2), { mode: 0o600 });
         printOut({ ok: true, savedTo: resolved }, asJson);
       } else {
@@ -466,11 +509,11 @@ async function main(): Promise<void> {
         promptLabel: 'Password: ',
         forbiddenRawFlag: 'password',
       });
-      const raw = await fs.readFile(resolveSafeFile(inPath), 'utf8');
+      const sealedBundle = await readJsonFileBounded(inPath, MAX_SEALED_JSON_BYTES, 'الرسالة المختومة');
       const message = await core.unsealMessage(
         username,
         password,
-        JSON.parse(raw) as SealedMessageBundle,
+        sealedBundle as SealedMessageBundle,
         await getOptionalSecret(flags, { envFlag: 'totp-env', stdinFlag: 'totp-stdin', forbiddenRawFlag: 'totp' }),
       );
       printOut({ ok: true, message }, asJson);
@@ -586,7 +629,7 @@ async function main(): Promise<void> {
         forbiddenRawFlag: 'password',
       });
       const bundle = await core.exportBackup(passphrase, kdfProfile);
-      const resolved = resolveSafeFile(outPath);
+      const resolved = await resolveSafeFile(outPath);
       await fs.writeFile(resolved, JSON.stringify(bundle, null, 2), { mode: 0o600 });
       printOut({ ok: true, exportedTo: resolved }, asJson);
       break;
@@ -602,8 +645,8 @@ async function main(): Promise<void> {
         forbiddenRawFlag: 'password',
       });
       const ownerAuth = await getOptionalAuthority(flags);
-      const raw = await fs.readFile(resolveSafeFile(inPath), 'utf8');
-      const restored = await core.importBackup(JSON.parse(raw) as BackupBundle, passphrase, ownerAuth);
+      const backupBundle = await readJsonFileBounded(inPath, MAX_BACKUP_JSON_BYTES, 'النسخة الاحتياطية');
+      const restored = await core.importBackup(backupBundle as BackupBundle, passphrase, ownerAuth);
       printOut({ ok: true, vaultId: restored.vaultId, accounts: Object.keys(restored.accounts).length }, asJson);
       break;
     }
