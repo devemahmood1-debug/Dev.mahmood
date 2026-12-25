@@ -1321,7 +1321,9 @@ export class HisnCore {
         (entry.type === 'PASSWORD_CHANGED' ||
           entry.type === 'ACCOUNT_RECOVERED' ||
           entry.type === 'DEVICE_REGISTERED' ||
-          entry.type === 'DEVICE_REVOKED');
+          entry.type === 'DEVICE_REVOKED' ||
+          entry.type === 'TOTP_ENABLED' ||
+          entry.type === 'TOTP_DISABLED');
       const isTargetRoleChange =
         entry.type === 'ROLE_CHANGED' &&
         entry.detail.split(/\s+/).includes(`targetId=${record.id}`);
@@ -1829,7 +1831,8 @@ export class HisnCore {
           unlocked.record.encryptedPayload.suite,
         );
         unlocked.record.totp = { enabled: true, lastStepUsed: -1 };
-        this.appendAudit(state, 'TOTP_ENABLED', unlocked.record.id, `username=${unlocked.record.username}`, {
+        unlocked.record.tokenVersion += 1;
+        this.appendAudit(state, 'TOTP_ENABLED', unlocked.record.id, `username=${unlocked.record.username} tokenVersion=${unlocked.record.tokenVersion}`, {
           ed25519Secret: unlocked.edSecret,
           mlDsa87Secret: unlocked.pqSecret,
         });
@@ -1855,7 +1858,8 @@ export class HisnCore {
           unlocked.record.encryptedPayload.suite,
         );
         unlocked.record.totp = { enabled: false, lastStepUsed: -1 };
-        this.appendAudit(state, 'TOTP_DISABLED', unlocked.record.id, `username=${unlocked.record.username}`, {
+        unlocked.record.tokenVersion += 1;
+        this.appendAudit(state, 'TOTP_DISABLED', unlocked.record.id, `username=${unlocked.record.username} tokenVersion=${unlocked.record.tokenVersion}`, {
           ed25519Secret: unlocked.edSecret,
           mlDsa87Secret: unlocked.pqSecret,
         });

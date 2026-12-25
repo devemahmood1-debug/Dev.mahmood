@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: MIT
  *
- * Executes 43 cryptographic and adversarial security self-tests.
+ * Executes 44 cryptographic and adversarial security self-tests.
  */
 
 import { ed25519 } from '@noble/curves/ed25519.js';
@@ -1772,6 +1772,25 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       catch (e) { targetSessionRejected = (e as HisnError).code === 'TOKEN_INVALID'; }
       assert(targetSessionRejected, 'لم تُبطل جلسة الحساب المستهدف بعد تغيير دوره.');
       return 'احتُفظ بجلسة المالك وأُبطلت جلسة الحساب المستهدف فقط.';
+    },
+  ));
+
+  // 44. Enabling or disabling MFA invalidates all previously issued session claims.
+  results.push(await runOne(
+    'totp-change-invalidates-sessions',
+    'إبطال الجلسات عند تغيير حالة المصادقة الثنائية',
+    'أمان P0',
+    async () => {
+      const mem = new MemoryStorageAdapter();
+      const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+      const pw = 'T0TP!Session#Invalidation2026';
+      const reg = await c.register({ username: 'totp_guard', password: pw });
+      await c.enableTotp('totp_guard', pw);
+      let staleRejected = false;
+      try { await c.verifyToken(reg.sessionToken); }
+      catch (e) { staleRejected = (e as HisnError).code === 'TOKEN_INVALID'; }
+      assert(staleRejected, 'بقيت جلسة صادرة قبل تفعيل TOTP صالحة بعد تغيير حالة MFA.');
+      return 'تغيير حالة TOTP يرفع tokenVersion ويمنع إعادة استخدام مطالبات جلسات قديمة.';
     },
   ));
 

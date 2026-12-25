@@ -48,7 +48,7 @@ node dist-lib/cli.js selftest
 - **تنقيح سجل التدقيق المتقدم:** تنقيح متكرر لكائنات JSON وحقول الأسرار و`Bearer` ومفاتيح `PEM` و`hisn1.*` و`eyJ*` و`HISN-*`، مع إعادة التنقيح عند تصدير تقرير التدقيق (`buildAuditExportReport()`).
 - **تخزين IndexedDB وFileStorageAdapter:** ينتظر `IndexedDbStorageAdapter` اكتمال المعاملة (`tx.oncomplete`) ويدعم Web Locks API عند توفرها؛ ويفرض `FileStorageAdapter` احتواء `realpath`، وحدّ `16 MiB`، وقفل PID حي مع `fsync()` للمجلد الأب.
 
-## أمثلة CLI والاختبارات (42 اختباراً أمنياً) واختبارات تكامل Node
+## أمثلة CLI والاختبارات (44 اختباراً أمنياً) واختبارات تكامل Node
 
 ```bash
 npm test
