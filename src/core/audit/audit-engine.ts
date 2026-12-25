@@ -52,8 +52,10 @@ function isValidCheckpointShape(value: unknown): value is SignedAuditCheckpoint 
     typeof cp.headHash === 'string' &&
     hasBase64UrlLength(cp.headHash, 64) &&
     typeof cp.signerId === 'string' &&
+    cp.signerId.length === 36 &&
     UUID_V4_PATTERN.test(cp.signerId) &&
     typeof cp.timestamp === 'string' &&
+    cp.timestamp.length <= 64 &&
     Number.isFinite(Date.parse(cp.timestamp)) &&
     hasBase64UrlLength(cp.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature) &&
     hasBase64UrlLength(cp.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature)

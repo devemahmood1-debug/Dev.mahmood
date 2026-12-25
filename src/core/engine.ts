@@ -2259,6 +2259,7 @@ export class HisnCore {
       !bundle ||
       bundle.schema !== 'hisn-backup/v3' ||
       typeof bundle.vaultId !== 'string' ||
+      bundle.vaultId.length !== 36 ||
       !UUID_V4_PATTERN.test(bundle.vaultId) ||
       typeof bundle.integritySha512 !== 'string' ||
       bundle.integritySha512.length !== 86 ||

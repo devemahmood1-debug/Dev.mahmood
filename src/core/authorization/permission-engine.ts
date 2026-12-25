@@ -125,6 +125,7 @@ export class PermissionEngine {
     if (
       rec.schema !== 'hisn-approval/v1' ||
       typeof rec.approvalId !== 'string' ||
+      rec.approvalId.length !== 36 ||
       !UUID_PATTERN.test(rec.approvalId) ||
       rec.vaultId !== state.vaultId ||
       !state.rootOwnerId ||

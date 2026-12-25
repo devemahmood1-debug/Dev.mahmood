@@ -126,6 +126,8 @@ export class SessionEngine {
       !proof ||
       typeof proof.deviceId !== 'string' ||
       typeof proof.challengeId !== 'string' ||
+      proof.challengeId.length !== 36 ||
+      !/^[0-9a-f-]{36}$/i.test(proof.challengeId) ||
       typeof proof.signature !== 'string'
     ) {
       throw new HisnError('AUTH_FAILED', 'إثبات ملكية الجهاز غير مكتمل؛ اطلب تحدياً جديداً.');
