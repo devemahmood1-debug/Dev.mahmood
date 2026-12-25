@@ -18,22 +18,25 @@ function isProcessAlive(pid) {
     }
     catch (err) {
         const code = err.code;
-        return code === 'EPERM'; // exists but owned by another user
+        return code === 'EPERM'; // exists, owned by another user
     }
 }
 /**
  * Node.js atomic filesystem storage adapter with:
  * - Path traversal confinement (must stay inside allowedBaseDir)
- * - Cross-process exclusive lockfile (O_CREAT | O_EXCL via 'wx') with stale-lock recovery
+ * - In-process promise queue + cross-process exclusive lockfile (O_CREAT | O_EXCL via 'wx')
+ * - Race-free stale-lock breaker: NEVER evicts a lock owned by a live PID, and uses an
+ *   exclusive `.breaking` guard + token re-verification before unlinking any dead-PID lock
  * - Atomic temp-file write + fsync + rename
  * - Strict POSIX permissions (0700 directory / 0600 file)
  */
 export class FileStorageAdapter {
     filePath;
     lockPath;
+    breakerPath;
     baseDir;
     lockTimeoutMs;
-    staleLockMs;
+    corruptLockGraceMs;
     inProcessChain = Promise.resolve();
     constructor(targetPath, optionsOrBaseDir = process.cwd()) {
         const opts = typeof optionsOrBaseDir === 'string' ? { allowedBaseDir: optionsOrBaseDir } : optionsOrBaseDir;
@@ -48,8 +51,9 @@ export class FileStorageAdapter {
         this.baseDir = base;
         this.filePath = resolved;
         this.lockPath = `${resolved}.lock`;
+        this.breakerPath = `${resolved}.lock.breaking`;
         this.lockTimeoutMs = opts.lockTimeoutMs ?? 15_000;
-        this.staleLockMs = opts.staleLockMs ?? 60_000;
+        this.corruptLockGraceMs = opts.corruptLockGraceMs ?? 10_000;
     }
     getAllowedBaseDir() {
         return this.baseDir;
@@ -64,31 +68,107 @@ export class FileStorageAdapter {
             // Non-POSIX filesystems (e.g. Windows)
         }
     }
-    async tryBreakStaleLock() {
+    async readLockMeta(file) {
         try {
-            const raw = await fs.readFile(this.lockPath, 'utf8');
-            let meta = null;
+            const raw = await fs.readFile(file, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (parsed &&
+                typeof parsed.pid === 'number' &&
+                Number.isInteger(parsed.pid) &&
+                typeof parsed.token === 'string' &&
+                parsed.token.length > 0 &&
+                typeof parsed.createdAt === 'number') {
+                return parsed;
+            }
+            return null;
+        }
+        catch {
+            return null;
+        }
+    }
+    async tryBreakDeadLock() {
+        // Step 1: inspect candidate lock. NEVER break a lock whose owner PID is still alive!
+        const candidate = await this.readLockMeta(this.lockPath);
+        let candidateDeadToken = null;
+        let candidateIsCorruptOld = false;
+        if (candidate) {
+            if (isProcessAlive(candidate.pid)) {
+                return; // Live owner — never steal its lock regardless of age!
+            }
+            candidateDeadToken = candidate.token;
+        }
+        else {
             try {
-                meta = JSON.parse(raw);
+                const stat = await fs.stat(this.lockPath);
+                if (Date.now() - stat.mtimeMs < this.corruptLockGraceMs) {
+                    return; // Still inside initial write grace window
+                }
+                candidateIsCorruptOld = true;
             }
             catch {
-                // Corrupt lock file; check mtime below
+                return; // Disappeared already
             }
-            const now = Date.now();
-            if (meta && typeof meta.pid === 'number' && typeof meta.createdAt === 'number') {
-                const ageMs = now - meta.createdAt;
-                if (ageMs > this.staleLockMs || !isProcessAlive(meta.pid)) {
+        }
+        // Step 2: acquire exclusive `.breaking` guard so only ONE waiter evaluates & unlinks
+        const guardToken = bytesToHex(randomBytes(12));
+        let guardHeld = false;
+        try {
+            const h = await fs.open(this.breakerPath, 'wx', 0o600);
+            try {
+                await h.writeFile(JSON.stringify({ pid: process.pid, token: guardToken, createdAt: Date.now() }), 'utf8');
+                await h.sync();
+            }
+            finally {
+                await h.close();
+            }
+            guardHeld = true;
+        }
+        catch (err) {
+            const code = err.code;
+            if (code === 'EEXIST') {
+                // Only remove a `.breaking` guard if its own PID is dead
+                const gMeta = await this.readLockMeta(this.breakerPath);
+                if (gMeta && !isProcessAlive(gMeta.pid)) {
+                    try {
+                        await fs.unlink(this.breakerPath);
+                    }
+                    catch {
+                        // Ignored
+                    }
+                }
+            }
+            return;
+        }
+        // Step 3: re-verify inside `.breaking` guard before unlinking!
+        try {
+            const current = await this.readLockMeta(this.lockPath);
+            if (candidateDeadToken !== null) {
+                if (current && current.token === candidateDeadToken && !isProcessAlive(current.pid)) {
                     await fs.unlink(this.lockPath);
                 }
-                return;
             }
-            const stat = await fs.stat(this.lockPath);
-            if (now - stat.mtimeMs > this.staleLockMs) {
-                await fs.unlink(this.lockPath);
+            else if (candidateIsCorruptOld && current === null) {
+                const stat = await fs.stat(this.lockPath);
+                if (Date.now() - stat.mtimeMs >= this.corruptLockGraceMs) {
+                    await fs.unlink(this.lockPath);
+                }
             }
         }
         catch {
-            // Lock disappeared or cannot be broken yet
+            // Lock already removed or changed
+        }
+        finally {
+            if (guardHeld) {
+                try {
+                    const gMeta = await this.readLockMeta(this.breakerPath);
+                    if (gMeta && gMeta.token === guardToken) {
+                        await fs.unlink(this.breakerPath);
+                    }
+                }
+                catch {
+                    // Ignored
+                }
+            }
         }
     }
     async acquireLock() {
@@ -112,7 +192,7 @@ export class FileStorageAdapter {
                 const code = err.code;
                 if (code !== 'EEXIST')
                     throw err;
-                await this.tryBreakStaleLock();
+                await this.tryBreakDeadLock();
                 const jitter = 15 + Math.floor(Math.random() * 35);
                 await sleep(jitter);
             }
@@ -121,9 +201,8 @@ export class FileStorageAdapter {
     }
     async releaseLock(token) {
         try {
-            const raw = await fs.readFile(this.lockPath, 'utf8');
-            const meta = JSON.parse(raw);
-            if (meta.token === token) {
+            const meta = await this.readLockMeta(this.lockPath);
+            if (meta && meta.token === token) {
                 await fs.unlink(this.lockPath);
             }
         }
@@ -154,8 +233,8 @@ export class FileStorageAdapter {
         try {
             const raw = await fs.readFile(this.filePath, 'utf8');
             const parsed = JSON.parse(raw);
-            if (!parsed || parsed.schema !== 'hisn-vault/v2') {
-                throw new HisnError('CRYPTO_INTEGRITY', 'ملف الخزنة تالف أو غير متوافق مع الإصدار v2.');
+            if (!parsed || parsed.schema !== 'hisn-vault/v3') {
+                throw new HisnError('CRYPTO_INTEGRITY', 'ملف الخزنة تالف أو غير متوافق مع الإصدار v3.');
             }
             return parsed;
         }

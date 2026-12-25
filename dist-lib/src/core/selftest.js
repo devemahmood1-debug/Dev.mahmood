@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: MIT
  */
-import { base64UrlToBytes, bytesToBase64Url, bytesToUtf8, computeTotpCode, decryptEnvelope, encryptEnvelope, generateHybridIdentityKeys, hybridSign, hybridVerify, randomBytes, utf8ToBytes, } from './crypto.js';
+import { base64UrlToBytes, bytesToBase64Url, bytesToUtf8, computeTotpCode, decryptEnvelope, encryptEnvelope, generateHybridIdentityKeys, hybridSign, hybridVerify, randomBytes, sha512Base64Url, utf8ToBytes, } from './crypto.js';
 import { HisnCore } from './engine.js';
 import { MemoryStorageAdapter } from './storage.js';
 async function runOne(id, nameAr, category, fn) {
@@ -34,8 +34,9 @@ function assert(cond, msg) {
         throw new Error(msg);
 }
 /**
- * Executes 18 real cryptographic & attack-resistance verification tests in an isolated memory vault,
- * covering every core cipher, PQ primitive, and all 7 security hardening fixes.
+ * Executes 21 real cryptographic & attack-resistance verification tests in an isolated memory vault,
+ * covering every core cipher, PQ primitive, and all v2/v3 security hardening fixes.
+ * (Cross-process live-PID lockfile race protection is verified separately in Node against FileStorageAdapter.)
  */
 export async function runSecuritySelfTests() {
     const results = [];
@@ -351,6 +352,195 @@ export async function runSecuritySelfTests() {
         const secrets = await c.getSecrets('dave', pw);
         assert(secrets.k1 === 'v1' && secrets.k2 === 'v2' && secrets.k3 === 'v3', 'ضاعت إحدى الكتابات المتزامنة!');
         return 'تمت جميع الكتابات المتزامنة بالتسلسل دون ضياع أي قيمة.';
+    }));
+    // 17. Audit checkpoint deletion + expectSig=false + full SHA-512 chain recomputation MUST FAIL
+    results.push(await runOne('audit-no-checkpoint-forged-chain', 'رفض حذف auditCheckpoint وتزوير expectSig:false مع إعادة حساب السلسلة', 'التدقيق والنزاهة', async () => {
+        const snap = await storage.read();
+        assert(snap !== null, 'الخزنة فارغة');
+        const original = JSON.parse(JSON.stringify(snap));
+        // Attack A: remove auditCheckpoint (null)
+        snap.auditCheckpoint = null;
+        await storage.write(snap);
+        const noCpCheck = await core.verifyAuditLog();
+        assert(!noCpCheck.valid, 'تم قبول سجل تدقيق بدون auditCheckpoint!');
+        // Attack B: omit auditCheckpoint key, strip all signatures, set expectSig:false, recompute SHA-512 chain
+        delete snap.auditCheckpoint;
+        let prev = 'GENESIS';
+        for (let i = 0; i < snap.auditLog.length; i++) {
+            const e = snap.auditLog[i];
+            e.expectSig = false;
+            delete e.ed25519Sig;
+            delete e.mlDsa87Sig;
+            e.prevHash = prev;
+            e.hash = sha512Base64Url(utf8ToBytes(JSON.stringify([e.index, e.timestamp, e.type, e.actorId ?? '', e.detail, e.prevHash, 0])));
+            prev = e.hash;
+        }
+        await storage.write(snap);
+        const forgedChainCheck = await core.verifyAuditLog();
+        assert(!forgedChainCheck.valid, 'تم قبول سلسلة معاد حسابها بعد حذف التواقيع ونقطة التثبيت!');
+        await storage.write(original);
+        return 'رُفض حذف نقطة التثبيت ورُفضت السلسلة المعاد حسابها بعد قلب expectSig.';
+    }));
+    // 18. TOTP enforced strictly from encrypted payload (tampering record.totp in vault.json fails)
+    results.push(await runOne('totp-file-tamper', 'منع تعطيل TOTP أو إعادة إرسال رمزه عبر تعديل ملف الخزنة', 'مقاومة الهجمات', async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'T0tp$Encrypted!Payload#2026';
+        await c.register({ username: 'zara', password: pw });
+        const { secret } = await c.enableTotp('zara', pw);
+        // Tamper plaintext display hint in vault.json
+        const snap = await mem.read();
+        assert(snap !== null, 'الخزنة فارغة');
+        snap.accounts.zara.totp.enabled = false;
+        await mem.write(snap);
+        let bypassed = false;
+        try {
+            await c.getSecrets('zara', pw);
+            bypassed = true;
+        }
+        catch (e) {
+            assert(e.code === 'TOTP_REQUIRED', 'خطأ غير متوقع عند تعطيل الحقل الظاهري');
+        }
+        assert(!bypassed, 'تم تعطيل TOTP بتعديل record.totp.enabled في الملف!');
+        // Authenticate once with a valid TOTP code
+        const validCode = computeTotpCode(secret, Math.floor(Date.now() / 30_000));
+        await c.login({ username: 'zara', password: pw, totpCode: validCode });
+        // Reset plaintext lastStepUsed to -1 and attempt replay
+        const afterLogin = await mem.read();
+        assert(afterLogin !== null, 'الخزنة فارغة');
+        afterLogin.accounts.zara.totp.lastStepUsed = -1;
+        await mem.write(afterLogin);
+        let replayed = false;
+        try {
+            await c.login({ username: 'zara', password: pw, totpCode: validCode });
+            replayed = true;
+        }
+        catch (e) {
+            assert(e.code === 'TOTP_INVALID', 'لم يُرفض إعادة استخدام رمز TOTP');
+        }
+        assert(!replayed, 'تم قبول إعادة إرسال رمز TOTP بعد تصفير العداد الظاهري!');
+        return 'فُرض TOTP ومنع إعادة الإرسال اعتماداً على الحمولة المشفرة وحدها.';
+    }));
+    // 19. Member key swap detection (selfCert) & viewer -> member escalation detection (accountGrants)
+    results.push(await runOne('member-keys-and-viewer-role', 'كشف استبدال مفاتيح التشفير للعضو ومنع ترقية viewer إلى member', 'نزاهة الخزنة', async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const ownerPw = '0wner!Root#Manifest2026';
+        const memberPw = 'M3mber!SelfCert#2026';
+        const viewerPw = 'V1ewer!Locked#Role2026';
+        await c.register({ username: 'rootuser', password: ownerPw });
+        await c.register({ username: 'memuser', password: memberPw });
+        const frankReg = await c.register({ username: 'frank', password: viewerPw });
+        // Attack A: swap member's X25519 public key in storage
+        const snap = await mem.read();
+        assert(snap !== null, 'الخزنة فارغة');
+        const original = JSON.parse(JSON.stringify(snap));
+        const attacker = generateHybridIdentityKeys();
+        snap.accounts.memuser.publicKeys.x25519 = bytesToBase64Url(attacker.x25519Public);
+        await mem.write(snap);
+        let sealBlocked = false;
+        try {
+            await c.sealForAccount('memuser', 'رسالة سرية');
+        }
+        catch {
+            sealBlocked = true;
+        }
+        assert(sealBlocked, 'سمح بالختم لمفتاح عام مستبدل لعضو!');
+        const intA = await c.verifyVaultIntegrity();
+        assert(!intA.valid, 'لم يكشف verifyVaultIntegrity استبدال مفتاح العضو!');
+        // Restore and verify endorseAccount works
+        await mem.write(original);
+        const endorsed = await c.endorseAccount({ username: 'rootuser', password: ownerPw }, 'memuser');
+        assert(endorsed.manifestVersion >= 2, 'لم يرتفع إصدار المانيفست بعد التوثيق');
+        // Attack B: set frank to viewer, then tamper vault.json to escalate frank -> member
+        await c.setRole({ username: 'rootuser', password: ownerPw }, 'frank', 'viewer');
+        const viewerLogin = await c.login({ username: 'frank', password: viewerPw });
+        const viewerSnap = await mem.read();
+        assert(viewerSnap !== null, 'الخزنة فارغة');
+        viewerSnap.accounts.frank.role = 'member';
+        await mem.write(viewerSnap);
+        let tokBlocked = false;
+        try {
+            await c.verifyToken(viewerLogin.sessionToken);
+        }
+        catch {
+            tokBlocked = true;
+        }
+        assert(tokBlocked, 'قُبل رمز جلسة لحساب viewer تمت ترقيته إلى member داخل الملف!');
+        const intB = await c.verifyVaultIntegrity();
+        assert(!intB.valid, 'لم يكشف verifyVaultIntegrity تصعيد viewer إلى member!');
+        // Also ensure old member token issued before setRole is invalid
+        let oldTokBlocked = false;
+        try {
+            await c.verifyToken(frankReg.sessionToken);
+        }
+        catch {
+            oldTokBlocked = true;
+        }
+        assert(oldTokBlocked, 'قُبل رمز جلسة قديم بعد تغيير الدور!');
+        return 'كُشف استبدال مفاتيح العضو وتصعيد viewer->member فوراً.';
+    }));
+    // 20. Manifest monotonic version rollback protection
+    results.push(await runOne('manifest-rollback', 'منع إرجاع مانيفست قديم لاستعادة صلاحية أدمن مسحوبة', 'نزاهة الخزنة', async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const ownerPw = '0wner!Version#Pin2026';
+        const bobPw = 'B0b!Demoted#Admin2026';
+        await c.register({ username: 'owner1', password: ownerPw });
+        await c.register({ username: 'bob1', password: bobPw });
+        const granted = await c.setRole({ username: 'owner1', password: ownerPw }, 'bob1', 'admin');
+        const bobAdminLogin = await c.login({ username: 'bob1', password: bobPw });
+        const oldSnap = JSON.parse(JSON.stringify(await mem.read()));
+        const demoted = await c.setRole({ username: 'owner1', password: ownerPw }, 'bob1', 'member');
+        assert(demoted.manifestVersion > granted.manifestVersion, 'إصدار المانيفست لم يرتفع تصاعدياً');
+        // Attacker restores old vault snapshot where bob1 was still admin
+        await mem.write(oldSnap);
+        const pinned = new HisnCore({
+            storage: mem,
+            defaultKdfProfile: 'interactive',
+            minManifestVersion: demoted.manifestVersion,
+        });
+        const integrity = await pinned.verifyVaultIntegrity();
+        assert(!integrity.valid && !integrity.manifestValid, 'لم يُكشف إرجاع المانيفست القديم!');
+        let tokRejected = false;
+        try {
+            await pinned.verifyToken(bobAdminLogin.sessionToken);
+        }
+        catch {
+            tokRejected = true;
+        }
+        assert(tokRejected, 'تم قبول رمز الأدمن القديم بعد إرجاع المانيفست!');
+        return `رُفض إرجاع المانيفست v${granted.manifestVersion} عند تثبيت الحد الأدنى v${demoted.manifestVersion}.`;
+    }));
+    // 21. wipeVault authorization enforcement
+    results.push(await runOne('wipe-auth', 'منع استدعاء wipeVault لمسح الخزنة بدون مصادقة المالك الجذري', 'صلاحيات RBAC', async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const ownerPw = '0wner!Wipe#Guard2026';
+        const memberPw = 'M3mber!NoWipe#2026';
+        await c.register({ username: 'owner2', password: ownerPw });
+        await c.register({ username: 'mem2', password: memberPw });
+        let blockedNoAuth = false;
+        try {
+            await c.wipeVault();
+        }
+        catch (e) {
+            blockedNoAuth = e.code === 'FORBIDDEN';
+        }
+        assert(blockedNoAuth, 'سمح بمسح خزنة مأهولة بدون أي مصادقة!');
+        let blockedMember = false;
+        try {
+            await c.wipeVault({ username: 'mem2', password: memberPw });
+        }
+        catch (e) {
+            blockedMember = e.code === 'FORBIDDEN';
+        }
+        assert(blockedMember, 'سمح لعضو عادي بمسح الخزنة!');
+        // Root owner succeeds
+        await c.wipeVault({ username: 'owner2', password: ownerPw });
+        const after = await mem.read();
+        assert(after === null, 'لم تُمسح الخزنة بعد مصادقة المالك الجذري!');
+        return 'مُنع المسح دون مصادقة أو بحساب عضو، ونجح فقط للمالك الجذري.';
     }));
     return results;
 }

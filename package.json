@@ -1,6 +1,6 @@
 {
   "name": "hisn-auth",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local zero-knowledge user accounts & auth core for offline-first apps (Argon2id + HKDF-SHA512 + AES-256-GCM-SIV + XChaCha20-Poly1305 + Ed25519/ML-DSA-87 + X25519/ML-KEM-1024)",
   "license": "MIT",
   "type": "module",

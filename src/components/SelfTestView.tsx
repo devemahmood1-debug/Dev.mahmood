@@ -31,7 +31,7 @@ export function SelfTestView() {
         <div>
           <h2 className="text-base font-semibold text-slate-900">مختبر الاختبارات الأمنية ومقاومة الهجمات</h2>
           <p className="text-xs text-slate-500 mt-1">
-            يشغّل 16 اختباراً حقيقياً على خزنة معزولة بالذاكرة للتحقق من التشفير الهجين ومنع التلاعب وكشف الحسابات والقفل التصاعدي.
+            يشغّل 21 اختباراً حقيقياً على خزنة معزولة بالذاكرة للتحقق من التشفير الهجين ومنع التلاعب وكشف الحسابات والقفل التصاعدي ومنع إرجاع المانيفست.
           </p>
         </div>
         <button
@@ -41,7 +41,7 @@ export function SelfTestView() {
           className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
         >
           <Play className="h-4 w-4" />
-          <span>{running ? 'جارٍ تشغيل الاختبارات...' : 'تشغيل الاختبارات (16)'}</span>
+          <span>{running ? 'جارٍ تشغيل الاختبارات...' : 'تشغيل الاختبارات (21)'}</span>
         </button>
       </div>
 
@@ -53,7 +53,7 @@ export function SelfTestView() {
 
       {results.length === 0 ? (
         <div className="rounded-lg border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
-          اضغط على «تشغيل الاختبارات (16)» للتحقق الحي من جميع الطبقات التشفيرية والحمايات داخل المتصفح،
+          اضغط على «تشغيل الاختبارات (21)» للتحقق الحي من جميع الطبقات التشفيرية والحمايات داخل المتصفح،
           أو نفّذ <code className="font-mono text-slate-800">npm run hisn -- selftest</code> من الطرفية.
         </div>
       ) : (

@@ -12,6 +12,23 @@ const MAX_FAILED_BEFORE_LOCK = 5;
 const BASE_LOCK_SECONDS = 30;
 const MAX_LOCK_SECONDS = 3600;
 const DEFAULT_TOKEN_TTL_SECONDS = 3600;
+/**
+ * Audit event types that MUST ALWAYS carry a valid hybrid signature (Ed25519 + ML-DSA-87).
+ * Prevents attackers from setting `expectSig: false` and recomputing the SHA-512 hash chain.
+ */
+const ALWAYS_SIGNED_AUDIT_TYPES = new Set([
+    'ACCOUNT_REGISTER',
+    'LOGIN_SUCCESS',
+    'PASSWORD_CHANGED',
+    'ACCOUNT_RECOVERED',
+    'ROLE_CHANGED',
+    'SECRET_UPDATED',
+    'SECRET_DELETED',
+    'TOTP_ENABLED',
+    'TOTP_DISABLED',
+    'PQ_MESSAGE_UNSEALED',
+    'ACCOUNT_DELETED',
+]);
 function assertSafeKey(key, label) {
     if (typeof key !== 'string') {
         throw new HisnError('INVALID_INPUT', `${label} غير صالح.`);
@@ -50,12 +67,33 @@ function canonicalAuditContent(entry) {
     ]));
 }
 function canonicalManifestContent(m) {
-    const sortedKeys = Object.keys(m.privilegedGrants).sort();
+    const sortedKeys = Object.keys(m.accountGrants).sort();
     const orderedGrants = sortedKeys.map((k) => {
-        const g = m.privilegedGrants[k];
-        return [g.id, g.username, g.role, g.publicKeys.ed25519, g.publicKeys.mlDsa87, g.publicKeys.x25519, g.publicKeys.mlKem1024];
+        const g = m.accountGrants[k];
+        return [
+            g.id,
+            g.username,
+            g.role,
+            g.publicKeys.ed25519,
+            g.publicKeys.mlDsa87,
+            g.publicKeys.x25519,
+            g.publicKeys.mlKem1024,
+        ];
     });
-    return utf8ToBytes(JSON.stringify([m.v, m.vaultId, m.rootOwnerId, m.updatedAt, orderedGrants]));
+    return utf8ToBytes(JSON.stringify([m.v, m.version, m.vaultId, m.rootOwnerId, m.updatedAt, orderedGrants]));
+}
+function canonicalSelfCertContent(c) {
+    return utf8ToBytes(JSON.stringify([
+        c.v,
+        c.vaultId,
+        c.id,
+        c.username,
+        c.role,
+        c.publicKeys.ed25519,
+        c.publicKeys.mlDsa87,
+        c.publicKeys.x25519,
+        c.publicKeys.mlKem1024,
+    ]));
 }
 function canonicalCheckpointContent(cp) {
     return utf8ToBytes(JSON.stringify([cp.index, cp.length, cp.headHash, cp.signedCount, cp.signerId, cp.timestamp]));
@@ -101,12 +139,17 @@ export class HisnCore {
     defaultCipherSuite;
     minPasswordLength;
     expectedRootFingerprint;
+    minManifestVersion;
     constructor(options) {
         this.storage = options.storage;
         this.defaultKdfProfile = options.defaultKdfProfile ?? 'standard';
         this.defaultCipherSuite = options.defaultCipherSuite ?? 'cascade-aes256gcmsiv-xchacha20poly1305';
         this.minPasswordLength = options.minPasswordLength ?? 12;
         this.expectedRootFingerprint = options.expectedRootFingerprint ?? null;
+        this.minManifestVersion =
+            typeof options.minManifestVersion === 'number' && Number.isInteger(options.minManifestVersion)
+                ? options.minManifestVersion
+                : null;
     }
     async isInitialized() {
         return (await this.storage.read()) !== null;
@@ -114,7 +157,7 @@ export class HisnCore {
     createInitialState(options) {
         const now = new Date().toISOString();
         const state = {
-            schema: 'hisn-vault/v2',
+            schema: 'hisn-vault/v3',
             vaultId: uuidV4(),
             createdAt: now,
             updatedAt: now,
@@ -176,10 +219,9 @@ export class HisnCore {
     }
     verifyRootPin(state) {
         if (!state.rootOwnerPublicKeys) {
-            if (this.expectedRootFingerprint) {
-                return { rootFp: null, pinnedMatch: false };
-            }
-            return { rootFp: null, pinnedMatch: null };
+            return this.expectedRootFingerprint
+                ? { rootFp: null, pinnedMatch: false }
+                : { rootFp: null, pinnedMatch: null };
         }
         const rootFp = rootOwnerFingerprint(state.rootOwnerPublicKeys.ed25519, state.rootOwnerPublicKeys.mlDsa87);
         if (!this.expectedRootFingerprint) {
@@ -188,11 +230,58 @@ export class HisnCore {
         const match = constantTimeEqual(utf8ToBytes(rootFp), utf8ToBytes(this.expectedRootFingerprint));
         return { rootFp, pinnedMatch: match };
     }
-    signManifest(state, rootSigner) {
-        const privilegedGrants = {};
+    createSelfCertificate(vaultId, id, username, publicKeys, edSecret, pqSecret) {
+        const base = {
+            v: 1,
+            vaultId,
+            id,
+            username,
+            role: 'member',
+            publicKeys: { ...publicKeys },
+        };
+        const sigs = hybridSign(canonicalSelfCertContent(base), edSecret, pqSecret);
+        return {
+            ...base,
+            ed25519Sig: bytesToBase64Url(sigs.ed25519Sig),
+            mlDsa87Sig: bytesToBase64Url(sigs.mlDsa87Sig),
+        };
+    }
+    verifySelfCertificate(state, acc) {
+        const cert = acc.selfCert;
+        if (!cert || cert.v !== 1)
+            return false;
+        if (cert.vaultId !== state.vaultId ||
+            cert.id !== acc.id ||
+            cert.username !== acc.username ||
+            cert.role !== 'member' ||
+            acc.role !== 'member' ||
+            !publicKeysEqual(cert.publicKeys, acc.publicKeys)) {
+            return false;
+        }
+        const check = hybridVerify(canonicalSelfCertContent({
+            v: cert.v,
+            vaultId: cert.vaultId,
+            id: cert.id,
+            username: cert.username,
+            role: cert.role,
+            publicKeys: cert.publicKeys,
+        }), base64UrlToBytes(cert.ed25519Sig), base64UrlToBytes(cert.mlDsa87Sig), base64UrlToBytes(acc.publicKeys.ed25519), base64UrlToBytes(acc.publicKeys.mlDsa87));
+        return check.ed25519 && check.mlDsa87;
+    }
+    signManifest(state, rootSigner, upsertUsernames = []) {
+        const nextVersion = (state.manifest?.version ?? 0) + 1;
+        // Preserve existing root-signed grants for active accounts and refresh/add requested ones
+        const accountGrants = {};
+        if (state.manifest) {
+            for (const [uname, grant] of Object.entries(state.manifest.accountGrants)) {
+                if (Object.hasOwn(state.accounts, uname) && state.accounts[uname].id === grant.id) {
+                    accountGrants[uname] = { ...grant, publicKeys: { ...grant.publicKeys } };
+                }
+            }
+        }
         for (const acc of Object.values(state.accounts)) {
-            if (acc.role === 'owner' || acc.role === 'admin') {
-                privilegedGrants[acc.username] = {
+            if (acc.role === 'owner' || acc.role === 'admin' || acc.role === 'viewer' || upsertUsernames.includes(acc.username)) {
+                accountGrants[acc.username] = {
                     id: acc.id,
                     username: acc.username,
                     role: acc.role,
@@ -202,10 +291,11 @@ export class HisnCore {
         }
         const base = {
             v: 1,
+            version: nextVersion,
             vaultId: state.vaultId,
             rootOwnerId: rootSigner.id,
             updatedAt: new Date().toISOString(),
-            privilegedGrants,
+            accountGrants,
         };
         const sigs = hybridSign(canonicalManifestContent(base), rootSigner.edSecret, rootSigner.pqSecret);
         return {
@@ -227,40 +317,54 @@ export class HisnCore {
             return { valid: false, reason: 'مانيفست سلامة الخزنة أو مفتاح المالك الجذري مفقود.' };
         }
         const m = state.manifest;
-        if (m.v !== 1 || m.vaultId !== state.vaultId || m.rootOwnerId !== state.rootOwnerId) {
-            return { valid: false, reason: 'معرّف الخزنة أو المالك الجذري داخل المانيفست غير متطابق.' };
+        if (m.v !== 1 ||
+            !Number.isInteger(m.version) ||
+            m.version < 1 ||
+            m.vaultId !== state.vaultId ||
+            m.rootOwnerId !== state.rootOwnerId) {
+            return { valid: false, reason: 'إصدار المانيفست أو معرّف الخزنة غير صالح.' };
+        }
+        // CRITICAL FIX #4: reject rolled-back / replayed old manifest versions!
+        if (this.minManifestVersion !== null && m.version < this.minManifestVersion) {
+            return {
+                valid: false,
+                reason: `إصدار المانيفست (${m.version}) أقدم من الحد الأدنى المثبت (${this.minManifestVersion}) — تم كشف محاولة إعادة تشغيل مانيفست قديم.`,
+            };
         }
         const sigCheck = hybridVerify(canonicalManifestContent({
             v: m.v,
+            version: m.version,
             vaultId: m.vaultId,
             rootOwnerId: m.rootOwnerId,
             updatedAt: m.updatedAt,
-            privilegedGrants: m.privilegedGrants,
+            accountGrants: m.accountGrants,
         }), base64UrlToBytes(m.ed25519Sig), base64UrlToBytes(m.mlDsa87Sig), base64UrlToBytes(state.rootOwnerPublicKeys.ed25519), base64UrlToBytes(state.rootOwnerPublicKeys.mlDsa87));
         if (!sigCheck.ed25519 || !sigCheck.mlDsa87) {
             return { valid: false, reason: 'فشل التحقق من التوقيع الهجين لمانيفست صلاحيات الخزنة.' };
         }
-        // Check root owner record matches anchored public keys if still active
         const rootAcc = this.getAccountById(state, state.rootOwnerId);
         if (rootAcc) {
             if (rootAcc.role !== 'owner' || !publicKeysEqual(rootAcc.publicKeys, state.rootOwnerPublicKeys)) {
                 return { valid: false, reason: 'تم تعديل دور أو مفاتيح المالك الجذري داخل ملف الخزنة.' };
             }
         }
-        // Verify EVERY privileged account matches its signed manifest grant
+        // CRITICAL FIX #3: Verify EVERY account (owner, admin, viewer, AND member) public keys & role!
         for (const acc of Object.values(state.accounts)) {
-            if (acc.role === 'owner' || acc.role === 'admin') {
-                if (!Object.hasOwn(m.privilegedGrants, acc.username)) {
-                    return {
-                        valid: false,
-                        reason: `الحساب ذو الصلاحيات المرتفعة (@${acc.username}) غير مصرّح به في المانيفست الموقّع.`,
-                    };
-                }
-                const grant = m.privilegedGrants[acc.username];
+            if (Object.hasOwn(m.accountGrants, acc.username)) {
+                const grant = m.accountGrants[acc.username];
                 if (grant.id !== acc.id || grant.role !== acc.role || !publicKeysEqual(grant.publicKeys, acc.publicKeys)) {
                     return {
                         valid: false,
-                        reason: `عدم تطابق بين بيانات الحساب (@${acc.username}) والمانيفست الموقّع.`,
+                        reason: `عدم تطابق في دور أو مفاتيح الحساب (@${acc.username}) مع المانيفست الموقّع.`,
+                    };
+                }
+            }
+            else {
+                // Unendorsed account MUST be 'member' with a valid hybrid self-signed certificate
+                if (acc.role !== 'member' || !this.verifySelfCertificate(state, acc)) {
+                    return {
+                        valid: false,
+                        reason: `الحساب (@${acc.username}) يفتقر لتوقيع المانيفست أو الشهادة الذاتية الصالحة (تعديل محتمل في الدور أو المفاتيح العامة).`,
                     };
                 }
             }
@@ -273,9 +377,22 @@ export class HisnCore {
             throw new HisnError('CRYPTO_INTEGRITY', check.reason ?? 'فشل التحقق من سلامة مانيفست الخزنة.');
         }
     }
+    assertAccountIdentityValid(state, acc) {
+        this.assertManifestValid(state);
+        if (state.manifest && Object.hasOwn(state.manifest.accountGrants, acc.username)) {
+            const grant = state.manifest.accountGrants[acc.username];
+            if (grant.id !== acc.id || grant.role !== acc.role || !publicKeysEqual(grant.publicKeys, acc.publicKeys)) {
+                throw new HisnError('CRYPTO_INTEGRITY', `بيانات أو مفاتيح الحساب (@${acc.username}) لا تطابق المانيفست الموقّع.`);
+            }
+            return;
+        }
+        if (acc.role !== 'member' || !this.verifySelfCertificate(state, acc)) {
+            throw new HisnError('CRYPTO_INTEGRITY', `شهادة مفاتيح الحساب (@${acc.username}) غير صالحة.`);
+        }
+    }
     appendAudit(state, type, actorId, detail, signer) {
         const prev = state.auditLog.length > 0 ? state.auditLog[state.auditLog.length - 1] : null;
-        const expectSig = Boolean(signer);
+        const expectSig = Boolean(signer) || ALWAYS_SIGNED_AUDIT_TYPES.has(type);
         const base = {
             index: state.auditLog.length,
             timestamp: new Date().toISOString(),
@@ -291,7 +408,6 @@ export class HisnCore {
             const sigs = hybridSign(utf8ToBytes(hash), signer.ed25519Secret, signer.mlDsa87Secret);
             entry.ed25519Sig = bytesToBase64Url(sigs.ed25519Sig);
             entry.mlDsa87Sig = bytesToBase64Url(sigs.mlDsa87Sig);
-            // Update signed checkpoint whenever a trusted actor signs an entry
             if (actorId) {
                 const signedCount = state.auditLog.filter((e) => e.expectSig && e.ed25519Sig && e.mlDsa87Sig).length + 1;
                 const cpBase = {
@@ -369,7 +485,6 @@ export class HisnCore {
         try {
             raw = decryptEnvelope(record.encryptedPayload, subkeys, payloadAad(record.id));
             const payload = JSON.parse(bytesToUtf8(raw));
-            // Cross-check encrypted identity bindings against plaintext record (detects vault.json swaps!)
             if (payload.accountId !== record.id ||
                 payload.username !== record.username ||
                 payload.vaultId !== state.vaultId ||
@@ -422,14 +537,11 @@ export class HisnCore {
         zeroize(u.dek, u.edSecret, u.pqSecret);
     }
     /**
-     * SINGLE unified authentication gate enforced across ALL sensitive operations.
-     * Enforces:
-     * - Anti-enumeration dummy Argon2id + identical error message
-     * - Progressive exponential lockout (applies to BOTH password AND TOTP failures!)
-     * - Mandatory TOTP verification when enabled (with replay protection)
-     * - Encrypted identity cross-check + root manifest verification for privileged roles
+     * Unified authentication gate across ALL sensitive operations.
+     * CRITICAL FIX #2: TOTP enforcement depends SOLELY on encrypted `payload.totpSecret`
+     * and encrypted `payload.totpLastStepUsed` — NEVER on unprotected `record.totp.enabled`!
      */
-    async authenticateAndUnlock(state, rawUsername, password, totpCode, nowMs, options) {
+    async authenticateAndUnlock(state, rawUsername, password, totpCode, nowMs) {
         let username;
         try {
             username = normalizeUsername(rawUsername);
@@ -447,10 +559,7 @@ export class HisnCore {
             await this.storage.write(state);
             throw new HisnError('AUTH_FAILED', 'بيانات الدخول غير صحيحة.');
         }
-        // Verify manifest integrity for privileged accounts before trusting role/keys
-        if (record.role === 'owner' || record.role === 'admin') {
-            this.assertManifestValid(state);
-        }
+        this.assertAccountIdentityValid(state, record);
         if (record.lockedUntil) {
             const lockMs = Date.parse(record.lockedUntil);
             if (lockMs > nowMs) {
@@ -469,16 +578,14 @@ export class HisnCore {
         }
         try {
             const payload = this.decryptAndVerifyPayload(state, dek, record);
-            if (record.totp.enabled && payload.totpSecret) {
+            // CRITICAL FIX #2: check encrypted payload.totpSecret ALONE (ignore record.totp.enabled!)
+            if (payload.totpSecret) {
                 if (!totpCode || !totpCode.trim()) {
-                    if (options?.allowMissingTotpError !== false) {
-                        throw new HisnError('TOTP_REQUIRED', 'يرجى إدخال رمز التحقق الثنائي (TOTP) المكون من 6 أرقام.');
-                    }
-                    throw new HisnError('TOTP_REQUIRED', 'يرجى إدخال رمز التحقق الثنائي (TOTP).');
+                    throw new HisnError('TOTP_REQUIRED', 'يرجى إدخال رمز التحقق الثنائي (TOTP) المكون من 6 أرقام.');
                 }
-                const check = verifyTotpCode(payload.totpSecret, totpCode, record.totp.lastStepUsed, nowMs);
+                const effectiveLastStep = Math.max(payload.totpLastStepUsed ?? -1, record.totp.lastStepUsed ?? -1);
+                const check = verifyTotpCode(payload.totpSecret, totpCode, effectiveLastStep, nowMs);
                 if (!check.valid) {
-                    // CRITICAL FIX #1: wrong/replayed TOTP triggers progressive lockout!
                     const lockedNow = this.recordFailureAndMaybeLock(state, record, 'bad_or_replayed_totp', nowMs);
                     await this.storage.write(state);
                     if (lockedNow) {
@@ -486,7 +593,11 @@ export class HisnCore {
                     }
                     throw new HisnError('TOTP_INVALID', 'رمز التحقق الثنائي غير صحيح أو سبق استخدامه.');
                 }
+                // Persist replay-protection counter inside BOTH encrypted payload and hint
+                payload.totpLastStepUsed = check.matchedStep;
                 record.totp.lastStepUsed = check.matchedStep;
+                record.totp.enabled = true;
+                record.encryptedPayload = this.encryptPayload(dek, payload, record.id, record.encryptedPayload.suite);
             }
             record.failedAttempts = 0;
             record.lockedUntil = null;
@@ -545,23 +656,21 @@ export class HisnCore {
             let role;
             let rootSigner = null;
             if (isFirstAccount) {
-                // Only the very first bootstrap account becomes root owner
                 role = 'owner';
             }
             else {
                 const requested = input.role ?? 'member';
-                if (requested === 'member') {
+                if (requested === 'member' && !input.authority) {
                     role = 'member';
                 }
                 else {
-                    // CRITICAL FIX #3: elevated roles strictly require authenticated root owner!
                     if (!input.authority) {
                         throw new HisnError('FORBIDDEN', 'لا يمكن تعيين دور مرتفع عند التسجيل بدون مصادقة المالك الجذري (authority).');
                     }
                     rootSigner = await this.authenticateAndUnlock(state, input.authority.username, input.authority.password, input.authority.totpCode, Date.now());
                     if (rootSigner.record.id !== state.rootOwnerId || rootSigner.record.role !== 'owner') {
                         this.disposeUnlocked(rootSigner);
-                        throw new HisnError('FORBIDDEN', 'فقط المالك الجذري (owner) يمكنه منح أدوار مرتفعة.');
+                        throw new HisnError('FORBIDDEN', 'فقط المالك الجذري (owner) يمكنه منح أدوار مخصّصة أو توثيق الحسابات.');
                     }
                     role = requested;
                 }
@@ -592,12 +701,16 @@ export class HisnCore {
                     x25519SecretKey: bytesToBase64Url(identity.x25519Secret),
                     mlKem1024SecretKey: bytesToBase64Url(identity.mlKem1024Secret),
                     totpSecret: null,
+                    totpLastStepUsed: -1,
                     secrets: {},
                     notes: '',
                 };
                 const passwordWrap = await this.buildPasswordWrap(dek, input.password, accountId, kdfProfile, cipherSuite);
                 const recoveryWrap = this.buildRecoveryWrap(dek, recovery.rawBytes, accountId, cipherSuite);
                 const encryptedPayload = this.encryptPayload(dek, payload, accountId, cipherSuite);
+                const selfCert = role === 'member'
+                    ? this.createSelfCertificate(state.vaultId, accountId, username, publicKeys, identity.ed25519Secret, identity.mlDsa87Secret)
+                    : undefined;
                 const record = {
                     id: accountId,
                     username,
@@ -606,6 +719,7 @@ export class HisnCore {
                     createdAt: now,
                     updatedAt: now,
                     publicKeys,
+                    ...(selfCert ? { selfCert } : {}),
                     passwordWrap,
                     recoveryWrap,
                     encryptedPayload,
@@ -623,15 +737,15 @@ export class HisnCore {
                         id: accountId,
                         edSecret: identity.ed25519Secret,
                         pqSecret: identity.mlDsa87Secret,
-                    });
+                    }, [username]);
                     rootFp = rootOwnerFingerprint(publicKeys.ed25519, publicKeys.mlDsa87);
                 }
-                else if (rootSigner && (role === 'owner' || role === 'admin')) {
+                else if (rootSigner) {
                     state.manifest = this.signManifest(state, {
                         id: rootSigner.record.id,
                         edSecret: rootSigner.edSecret,
                         pqSecret: rootSigner.pqSecret,
-                    });
+                    }, [username]);
                     rootFp = state.rootOwnerPublicKeys
                         ? rootOwnerFingerprint(state.rootOwnerPublicKeys.ed25519, state.rootOwnerPublicKeys.mlDsa87)
                         : null;
@@ -644,11 +758,42 @@ export class HisnCore {
                     recoveryKey: recovery.formatted,
                     sessionToken: token,
                     rootFingerprint: rootFp,
+                    manifestVersion: state.manifest?.version ?? null,
                 };
             }
             finally {
                 this.disposeUnlocked(rootSigner);
                 zeroize(dek, recovery.rawBytes, identity.ed25519Secret, identity.mlDsa87Secret, identity.x25519Secret, identity.mlKem1024Secret);
+            }
+        });
+    }
+    /**
+     * Lets the root owner cryptographically endorse an unendorsed member's public keys & role
+     * into the monotonic root-signed manifest.
+     */
+    async endorseAccount(ownerAuth, targetUsername) {
+        return this.storage.withLock(async () => {
+            const state = await this.ensureStateUnlocked();
+            const owner = await this.authenticateAndUnlock(state, ownerAuth.username, ownerAuth.password, ownerAuth.totpCode, Date.now());
+            try {
+                if (owner.record.id !== state.rootOwnerId || owner.record.role !== 'owner') {
+                    throw new HisnError('FORBIDDEN', 'فقط المالك الجذري يمكنه توثيق الحسابات في المانيفست.');
+                }
+                const normTarget = normalizeUsername(targetUsername);
+                const record = this.getAccountByUsername(state, normTarget);
+                if (!record)
+                    throw new HisnError('NOT_FOUND', 'الحساب المطلوب غير موجود.');
+                this.assertAccountIdentityValid(state, record);
+                state.manifest = this.signManifest(state, { id: owner.record.id, edSecret: owner.edSecret, pqSecret: owner.pqSecret }, [normTarget]);
+                this.appendAudit(state, 'ROLE_CHANGED', owner.record.id, `endorsed=${normTarget} v=${state.manifest.version}`, {
+                    ed25519Secret: owner.edSecret,
+                    mlDsa87Secret: owner.pqSecret,
+                });
+                await this.storage.write(state);
+                return { manifestVersion: state.manifest.version };
+            }
+            finally {
+                this.disposeUnlocked(owner);
             }
         });
     }
@@ -713,11 +858,8 @@ export class HisnCore {
         if (claims.tokenVersion !== record.tokenVersion) {
             throw new HisnError('TOKEN_INVALID', 'تم إبطال الجلسة بعد تغيير كلمة المرور أو الصلاحيات.');
         }
-        // Verify root manifest integrity before trusting any privileged role or public key!
-        const manifestCheck = this.verifyManifestInternal(state);
-        if (!manifestCheck.valid) {
-            throw new HisnError('CRYPTO_INTEGRITY', manifestCheck.reason ?? 'فشل التحقق من سلامة مانيفست الخزنة.');
-        }
+        // Verifies manifest signature, minManifestVersion, root pin, AND account grant / selfCert!
+        this.assertAccountIdentityValid(state, record);
         const signingInput = utf8ToBytes(`hisn1.${bodyB64}`);
         const verified = hybridVerify(signingInput, base64UrlToBytes(edSigB64), base64UrlToBytes(pqSigB64), base64UrlToBytes(record.publicKeys.ed25519), base64UrlToBytes(record.publicKeys.mlDsa87));
         if (!verified.ed25519 || !verified.mlDsa87) {
@@ -733,6 +875,7 @@ export class HisnCore {
             account: toSummary(record),
             signaturesVerified: { ed25519: true, mlDsa87: true },
             manifestVerified: true,
+            manifestVersion: state.manifest?.version ?? null,
         };
     }
     async revokeToken(token) {
@@ -767,6 +910,7 @@ export class HisnCore {
             defaultKdfProfile: state.defaultKdfProfile,
             defaultCipherSuite: state.defaultCipherSuite,
             rootFingerprint: pin.rootFp,
+            manifestVersion: state.manifest?.version ?? null,
             accountCount: Object.keys(state.accounts).length,
             auditCount: state.auditLog.length,
             revokedTokenCount: Object.keys(state.revokedTokenIds).length,
@@ -789,6 +933,7 @@ export class HisnCore {
             return {
                 valid: false,
                 rootFingerprint: null,
+                manifestVersion: null,
                 pinnedMatch: null,
                 manifestValid: false,
                 auditValid: false,
@@ -806,6 +951,7 @@ export class HisnCore {
         return {
             valid: manifest.valid && audit.valid,
             rootFingerprint: pin.rootFp,
+            manifestVersion: state.manifest?.version ?? null,
             pinnedMatch: pin.pinnedMatch,
             manifestValid: manifest.valid,
             auditValid: audit.valid,
@@ -860,7 +1006,6 @@ export class HisnCore {
             const state = await this.ensureStateUnlocked();
             const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
             try {
-                // Persist reset failedAttempts / updated lastStepUsed
                 await this.storage.write(state);
                 return { ...unlocked.payload.secrets };
             }
@@ -877,9 +1022,8 @@ export class HisnCore {
             if (!recipient) {
                 throw new HisnError('NOT_FOUND', 'الحساب المستقبِل غير موجود.');
             }
-            if (recipient.role === 'owner' || recipient.role === 'admin') {
-                this.assertManifestValid(state);
-            }
+            // CRITICAL FIX #3: verify recipient's encryption public keys (manifest OR selfCert) BEFORE sealing!
+            this.assertAccountIdentityValid(state, recipient);
             const enc = hybridKemEncapsulate(base64UrlToBytes(recipient.publicKeys.x25519), base64UrlToBytes(recipient.publicKeys.mlKem1024));
             const msgBytes = utf8ToBytes(plaintextMessage);
             try {
@@ -942,6 +1086,7 @@ export class HisnCore {
             try {
                 const secret = generateTotpSecret();
                 unlocked.payload.totpSecret = secret;
+                unlocked.payload.totpLastStepUsed = -1;
                 unlocked.record.encryptedPayload = this.encryptPayload(unlocked.dek, unlocked.payload, unlocked.record.id, unlocked.record.encryptedPayload.suite);
                 unlocked.record.totp = { enabled: true, lastStepUsed: -1 };
                 this.appendAudit(state, 'TOTP_ENABLED', unlocked.record.id, `username=${unlocked.record.username}`, {
@@ -959,10 +1104,10 @@ export class HisnCore {
     async disableTotp(username, password, totpCode) {
         await this.storage.withLock(async () => {
             const state = await this.ensureStateUnlocked();
-            // CRITICAL FIX #2: disabling TOTP strictly enforces lockout + password + current TOTP!
             const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
             try {
                 unlocked.payload.totpSecret = null;
+                unlocked.payload.totpLastStepUsed = -1;
                 unlocked.record.encryptedPayload = this.encryptPayload(unlocked.dek, unlocked.payload, unlocked.record.id, unlocked.record.encryptedPayload.suite);
                 unlocked.record.totp = { enabled: false, lastStepUsed: -1 };
                 this.appendAudit(state, 'TOTP_DISABLED', unlocked.record.id, `username=${unlocked.record.username}`, {
@@ -985,7 +1130,6 @@ export class HisnCore {
         }
         await this.storage.withLock(async () => {
             const state = await this.ensureStateUnlocked();
-            // CRITICAL FIX #2: changePassword enforces lockout + password + TOTP if enabled!
             const unlocked = await this.authenticateAndUnlock(state, username, oldPassword, totpCode, Date.now());
             try {
                 unlocked.record.passwordWrap = await this.buildPasswordWrap(unlocked.dek, newPassword, unlocked.record.id, unlocked.record.passwordWrap.kdf.profile, unlocked.record.encryptedPayload.suite);
@@ -1056,10 +1200,6 @@ export class HisnCore {
             }
         });
     }
-    /**
-     * Role management requires verified root-owner credentials so the updated
-     * privileged-role manifest is cryptographically re-signed (Ed25519 + ML-DSA-87).
-     */
     async setRole(ownerAuth, targetUsername, newRole) {
         return this.storage.withLock(async () => {
             const state = await this.ensureStateUnlocked();
@@ -1079,17 +1219,11 @@ export class HisnCore {
                 record.role = newRole;
                 record.tokenVersion += 1;
                 record.updatedAt = new Date().toISOString();
-                state.manifest = this.signManifest(state, {
-                    id: owner.record.id,
-                    edSecret: owner.edSecret,
-                    pqSecret: owner.pqSecret,
-                });
-                this.appendAudit(state, 'ROLE_CHANGED', owner.record.id, `target=${normTarget} role=${newRole}`, {
-                    ed25519Secret: owner.edSecret,
-                    mlDsa87Secret: owner.pqSecret,
-                });
+                // Increment monotonic manifest version & record target in accountGrants (even for member/viewer!)
+                state.manifest = this.signManifest(state, { id: owner.record.id, edSecret: owner.edSecret, pqSecret: owner.pqSecret }, [normTarget]);
+                this.appendAudit(state, 'ROLE_CHANGED', owner.record.id, `target=${normTarget} role=${newRole} v=${state.manifest.version}`, { ed25519Secret: owner.edSecret, mlDsa87Secret: owner.pqSecret });
                 await this.storage.write(state);
-                return toSummary(record);
+                return { account: toSummary(record), manifestVersion: state.manifest.version };
             }
             finally {
                 this.disposeUnlocked(owner);
@@ -1105,7 +1239,6 @@ export class HisnCore {
                     throw new HisnError('FORBIDDEN', 'لا يمكن حذف حساب المالك الجذري للخزنة.');
                 }
                 const id = unlocked.record.id;
-                // Archive public signing keys so historical audit signatures remain verifiable forever
                 state.archivedPublicKeys[id] = {
                     ed25519: unlocked.record.publicKeys.ed25519,
                     mlDsa87: unlocked.record.publicKeys.mlDsa87,
@@ -1138,7 +1271,7 @@ export class HisnCore {
                 this.appendAudit(state, 'BACKUP_EXPORTED', null, `profile=${profile} accounts=${Object.keys(state.accounts).length}`);
                 await this.storage.write(state);
                 return {
-                    schema: 'hisn-backup/v2',
+                    schema: 'hisn-backup/v3',
                     vaultId: state.vaultId,
                     exportedAt: new Date().toISOString(),
                     kdf: {
@@ -1158,14 +1291,9 @@ export class HisnCore {
             }
         });
     }
-    /**
-     * CRITICAL FIX #4:
-     * - Restoring into an empty/uninitialized vault is permitted with the backup passphrase.
-     * - Overwriting an existing populated vault strictly requires verified `ownerAuth` credentials!
-     */
     async importBackup(bundle, passphrase, ownerAuth) {
-        if (!bundle || bundle.schema !== 'hisn-backup/v2' || !bundle.envelope) {
-            throw new HisnError('BACKUP_INVALID', 'ملف النسخة الاحتياطية غير صالح أو غير متوافق مع v2.');
+        if (!bundle || bundle.schema !== 'hisn-backup/v3' || !bundle.envelope) {
+            throw new HisnError('BACKUP_INVALID', 'ملف النسخة الاحتياطية غير صالح أو غير متوافق مع v3.');
         }
         return this.storage.withLock(async () => {
             const existing = await this.storage.read();
@@ -1191,10 +1319,9 @@ export class HisnCore {
             try {
                 plaintext = decryptEnvelope(bundle.envelope, derived, `backup:${bundle.vaultId}`);
                 const restored = JSON.parse(bytesToUtf8(plaintext));
-                if (!restored || restored.schema !== 'hisn-vault/v2') {
+                if (!restored || restored.schema !== 'hisn-vault/v3') {
                     throw new HisnError('BACKUP_INVALID', 'بنية الخزنة داخل النسخة الاحتياطية غير صالحة.');
                 }
-                // Verify restored vault's manifest & audit integrity before committing
                 const mCheck = this.verifyManifestInternal(restored);
                 if (!mCheck.valid) {
                     throw new HisnError('CRYPTO_INTEGRITY', `النسخة الاحتياطية تفشل فحص المانيفست: ${mCheck.reason}`);
@@ -1215,11 +1342,11 @@ export class HisnCore {
         });
     }
     /**
-     * CRITICAL FIX #6:
-     * - Verifies every SHA-512 link from GENESIS
-     * - Rejects missing signatures on any entry where `expectSig === true` (prevents stripping!)
-     * - Verifies BOTH Ed25519 + ML-DSA-87 signatures against active or archived keys
-     * - Verifies internal & optional external `SignedAuditCheckpoint` (prevents tail truncation & history rewrite!)
+     * CRITICAL FIX #1:
+     * - Missing `auditCheckpoint` in a populated vault MUST FAIL!
+     * - Any entry whose type is in `ALWAYS_SIGNED_AUDIT_TYPES` MUST have `expectSig === true`
+     *   AND valid Ed25519 + ML-DSA-87 signatures (prevents setting expectSig:false + recomputing chain!).
+     * - Verifies both internal and optional external `SignedAuditCheckpoint`.
      */
     async verifyAuditLog(externalCheckpoint) {
         const state = await this.storage.read();
@@ -1266,15 +1393,16 @@ export class HisnCore {
                     reason: `تم تعديل محتوى السجل رقم ${i} (عدم تطابق SHA-512).`,
                 };
             }
-            if (entry.expectSig) {
-                if (!entry.ed25519Sig || !entry.mlDsa87Sig || !entry.actorId) {
+            const mustBeSigned = Boolean(entry.expectSig) || ALWAYS_SIGNED_AUDIT_TYPES.has(entry.type);
+            if (mustBeSigned) {
+                if (!entry.expectSig || !entry.ed25519Sig || !entry.mlDsa87Sig || !entry.actorId) {
                     return {
                         valid: false,
                         totalEntries: state.auditLog.length,
                         signedEntries,
                         checkpointVerified: false,
                         brokenAtIndex: i,
-                        reason: `تم حذف التوقيع الهجين من السجل رقم ${i} رغم أنه إلزامي.`,
+                        reason: `السجل الحساس رقم ${i} (${entry.type}) يجب أن يحمل توقيعاً هجيناً صالحاً (expectSig + Ed25519 + ML-DSA-87).`,
                     };
                 }
                 const keys = this.getKnownSigningKeys(state, entry.actorId);
@@ -1303,7 +1431,18 @@ export class HisnCore {
             }
             expectedPrev = entry.hash;
         }
-        // Verify signed checkpoint(s) against tail truncation and history rewriting
+        // Missing auditCheckpoint in any populated vault (or one with signed events) MUST FAIL!
+        const requiresCheckpoint = Object.keys(state.accounts).length > 0 || state.rootOwnerId !== null || signedEntries > 0;
+        if (requiresCheckpoint && !state.auditCheckpoint) {
+            return {
+                valid: false,
+                totalEntries: state.auditLog.length,
+                signedEntries,
+                checkpointVerified: false,
+                brokenAtIndex: 0,
+                reason: 'نقطة التثبيت الموقّعة (auditCheckpoint) مفقودة — يُرفض السجل لمنع التزوير.',
+            };
+        }
         const checkpointsToVerify = [];
         if (state.auditCheckpoint)
             checkpointsToVerify.push(state.auditCheckpoint);
@@ -1384,8 +1523,28 @@ export class HisnCore {
             reason: null,
         };
     }
-    async wipeVault() {
+    /**
+     * CRITICAL FIX #5:
+     * Clearing a populated vault strictly requires verified root-owner credentials
+     * so callers cannot bypass importBackup authorization by calling wipeVault() first!
+     */
+    async wipeVault(ownerAuth) {
         await this.storage.withLock(async () => {
+            const existing = await this.storage.read();
+            if (existing && (Object.keys(existing.accounts).length > 0 || existing.rootOwnerId !== null)) {
+                if (!ownerAuth) {
+                    throw new HisnError('FORBIDDEN', 'لا يمكن مسح خزنة تحتوي على حسابات بدون مصادقة المالك الجذري.');
+                }
+                const owner = await this.authenticateAndUnlock(existing, ownerAuth.username, ownerAuth.password, ownerAuth.totpCode, Date.now());
+                try {
+                    if (owner.record.id !== existing.rootOwnerId || owner.record.role !== 'owner') {
+                        throw new HisnError('FORBIDDEN', 'فقط المالك الجذري للخزنة يمكنه مسحها.');
+                    }
+                }
+                finally {
+                    this.disposeUnlocked(owner);
+                }
+            }
             await this.storage.clear();
         });
     }

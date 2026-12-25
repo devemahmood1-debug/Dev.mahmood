@@ -19,18 +19,18 @@ const SNIPPETS: CliSnippet[] = [
     cmd: 'npm install github:USERNAME/REPO',
   },
   {
-    title: '02. تشغيل الاختبارات الأمنية (16 اختباراً)',
-    desc: 'يشمل التشفير المزدوج، قفل TOTP، منع تجاوز القفل، كشف تزوير المانيفست، وحماية التدقيق والتزامن.',
+    title: '02. تشغيل الاختبارات الأمنية (21 اختباراً)',
+    desc: 'يشمل التشفير المزدوج، قفل TOTP، منع تعديل الملف، كشف تزوير المانيفست وإرجاعه، حماية التدقيق، ومنع wipeVault غير المصرح به.',
     cmd: 'npm run -s hisn -- selftest',
   },
   {
-    title: '03. تهيئة خزنة محلية مشفّرة (v2)',
-    desc: 'تُكتب بملف قفل متزامن وصلاحيات 0700 للمجلد و0600 للملف.',
+    title: '03. تهيئة خزنة محلية مشفّرة (v3)',
+    desc: 'تُكتب بقفل ملف يراعي حياة العملية (PID) وصلاحيات 0700 للمجلد و0600 للملف.',
     cmd: 'npm run -s hisn -- init --kdf standard --suite cascade --json',
   },
   {
     title: '04. إنشاء حساب المالك الجذري الأول',
-    desc: 'يُنشئ المالك الجذري ويوقّع مانيفست الصلاحيات ويعيد rootFingerprint للتثبيت داخل تطبيقك.',
+    desc: 'يُنشئ المالك الجذري ويوقّع مانيفست الصلاحيات ويعيد rootFingerprint وmanifestVersion للتثبيت خارج الخزنة.',
     cmd: "HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- register --user admin --password-env HISN_PW --json",
   },
   {
@@ -39,12 +39,17 @@ const SNIPPETS: CliSnippet[] = [
     cmd: "HISN_PW='Str0ng!Vault#Passphrase2026' HISN_VAL='secret-123' npm run -s hisn -- data set --user admin --key api_key --password-env HISN_PW --val-env HISN_VAL --json",
   },
   {
-    title: '06. فحص نزاهة الخزنة والمانيفست مع تثبيت البصمة الجذرية',
-    desc: 'يتحقق من عدم تصعيد الأدوار أو استبدال المفاتيح العامة أو قصّ سجل التدقيق.',
-    cmd: 'npm run -s hisn -- verify-vault --pin-root "<ROOT_FINGERPRINT>" --json',
+    title: '06. فحص نزاهة الخزنة والمانيفست مع منع الإرجاع (rollback)',
+    desc: 'يتحقق من عدم تصعيد الأدوار أو استبدال مفاتيح أي حساب أو قصّ التدقيق أو إعادة مانيفست أقدم.',
+    cmd: 'npm run -s hisn -- verify-vault --pin-root "<ROOT_FINGERPRINT>" --min-manifest-version 2 --json',
   },
   {
-    title: '07. استدعاء النسخة الاحتياطية بأمان',
+    title: '07. توثيق مفاتيح عضو داخل المانيفست الموقّع',
+    desc: 'يدرج العضو ومفاتيحه العامة داخل accountGrants ويرفع رقم إصدار المانيفست.',
+    cmd: "HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- endorse --owner-user admin --user member1 --owner-password-env HISN_PW --json",
+  },
+  {
+    title: '08. استدعاء النسخة الاحتياطية بأمان',
     desc: 'استبدال خزنة قائمة يتطلب مصادقة المالك الجذري عبر --owner-user و --owner-password-env.',
     cmd: "HISN_BK='Backup#Passphrase!2026' HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- import --in backup.hisn.json --password-env HISN_BK --owner-user admin --owner-password-env HISN_PW --json",
   },
@@ -56,19 +61,20 @@ import { FileStorageAdapter } from 'hisn-auth/node';
 const auth = new HisnCore({
   storage: new FileStorageAdapter('.hisn-vault/vault.json'),
   defaultKdfProfile: 'standard',
-  // optional: pin the rootFingerprint returned by the first register() call
+  // persist both values outside vault.json to defeat disk-rollback attacks:
   // expectedRootFingerprint: process.env.HISN_ROOT_FP,
+  // minManifestVersion: Number(process.env.HISN_MIN_MANIFEST_VER),
 });
 
 await auth.init();
-const { account, recoveryKey, sessionToken, rootFingerprint } = await auth.register({
+const { sessionToken, rootFingerprint, manifestVersion } = await auth.register({
   username: 'admin',
   password: process.env.HISN_PW!,
 });
 
 const verified = await auth.verifyToken(sessionToken, 'accounts:admin');
 const integrity = await auth.verifyVaultIntegrity();
-console.log(verified.manifestVerified, integrity.auditValid);`;
+console.log(manifestVersion, verified.manifestVerified, integrity.auditValid);`;
 
 export function CliView() {
   const [copiedId, setCopiedId] = useState<string | null>(null);

@@ -10,9 +10,14 @@ export interface HisnCoreOptions {
     minPasswordLength?: number;
     /**
      * Optional SHA-512 fingerprint of the root owner's Ed25519 + ML-DSA-87 public keys.
-     * Pinning this value in your host app detects full vault replacement or root-key tampering.
+     * Pinning this outside the vault detects full vault replacement or root-key tampering.
      */
     expectedRootFingerprint?: string;
+    /**
+     * Optional minimum monotonic manifest version persisted outside the vault.
+     * Defeats manifest/role rollback attacks (e.g. a demoted admin restoring an old vault.json).
+     */
+    minManifestVersion?: number;
 }
 export interface AuthorityCredentials {
     username: string;
@@ -24,7 +29,7 @@ export interface RegisterInput {
     password: string;
     displayName?: string;
     /**
-     * Ignored/forced to 'owner' for the very first account.
+     * Forced to 'owner' for the very first account.
      * For subsequent accounts, defaults to 'member'; assigning any other role
      * strictly requires verified `authority` credentials of the root owner.
      */
@@ -47,6 +52,7 @@ export declare class HisnCore {
     private readonly defaultCipherSuite;
     private readonly minPasswordLength;
     private readonly expectedRootFingerprint;
+    private readonly minManifestVersion;
     constructor(options: HisnCoreOptions);
     isInitialized(): Promise<boolean>;
     private createInitialState;
@@ -59,9 +65,12 @@ export declare class HisnCore {
     private getAccountById;
     private getKnownSigningKeys;
     private verifyRootPin;
+    private createSelfCertificate;
+    private verifySelfCertificate;
     private signManifest;
     private verifyManifestInternal;
     private assertManifestValid;
+    private assertAccountIdentityValid;
     private appendAudit;
     private buildPasswordWrap;
     private buildRecoveryWrap;
@@ -71,28 +80,33 @@ export declare class HisnCore {
     private recordFailureAndMaybeLock;
     private disposeUnlocked;
     /**
-     * SINGLE unified authentication gate enforced across ALL sensitive operations.
-     * Enforces:
-     * - Anti-enumeration dummy Argon2id + identical error message
-     * - Progressive exponential lockout (applies to BOTH password AND TOTP failures!)
-     * - Mandatory TOTP verification when enabled (with replay protection)
-     * - Encrypted identity cross-check + root manifest verification for privileged roles
+     * Unified authentication gate across ALL sensitive operations.
+     * CRITICAL FIX #2: TOTP enforcement depends SOLELY on encrypted `payload.totpSecret`
+     * and encrypted `payload.totpLastStepUsed` — NEVER on unprotected `record.totp.enabled`!
      */
     private authenticateAndUnlock;
     private issueToken;
     register(input: RegisterInput): Promise<RegisterResult>;
+    /**
+     * Lets the root owner cryptographically endorse an unendorsed member's public keys & role
+     * into the monotonic root-signed manifest.
+     */
+    endorseAccount(ownerAuth: AuthorityCredentials, targetUsername: string): Promise<{
+        manifestVersion: number;
+    }>;
     login(input: LoginInput): Promise<LoginResult>;
     verifyToken(token: string, requiredPermission?: Permission): Promise<VerifiedSession>;
     revokeToken(token: string): Promise<void>;
     listAccounts(): Promise<AccountSummary[]>;
     getVaultSummary(): Promise<{
         vaultId: string;
-        schema: "hisn-vault/v2";
+        schema: "hisn-vault/v3";
         createdAt: string;
         updatedAt: string;
         defaultKdfProfile: KdfProfileId;
         defaultCipherSuite: CipherSuiteId;
         rootFingerprint: string | null;
+        manifestVersion: number | null;
         accountCount: number;
         auditCount: number;
         revokedTokenCount: number;
@@ -115,26 +129,25 @@ export declare class HisnCore {
     recoverAccount(username: string, recoveryKeyFormatted: string, newPassword: string, allowWeak?: boolean): Promise<{
         newRecoveryKey: string;
     }>;
-    /**
-     * Role management requires verified root-owner credentials so the updated
-     * privileged-role manifest is cryptographically re-signed (Ed25519 + ML-DSA-87).
-     */
-    setRole(ownerAuth: AuthorityCredentials, targetUsername: string, newRole: AccountRole): Promise<AccountSummary>;
+    setRole(ownerAuth: AuthorityCredentials, targetUsername: string, newRole: AccountRole): Promise<{
+        account: AccountSummary;
+        manifestVersion: number;
+    }>;
     deleteAccount(username: string, password: string, totpCode?: string): Promise<void>;
     exportBackup(passphrase: string, profile?: KdfProfileId): Promise<BackupBundle>;
-    /**
-     * CRITICAL FIX #4:
-     * - Restoring into an empty/uninitialized vault is permitted with the backup passphrase.
-     * - Overwriting an existing populated vault strictly requires verified `ownerAuth` credentials!
-     */
     importBackup(bundle: BackupBundle, passphrase: string, ownerAuth?: AuthorityCredentials): Promise<VaultState>;
     /**
-     * CRITICAL FIX #6:
-     * - Verifies every SHA-512 link from GENESIS
-     * - Rejects missing signatures on any entry where `expectSig === true` (prevents stripping!)
-     * - Verifies BOTH Ed25519 + ML-DSA-87 signatures against active or archived keys
-     * - Verifies internal & optional external `SignedAuditCheckpoint` (prevents tail truncation & history rewrite!)
+     * CRITICAL FIX #1:
+     * - Missing `auditCheckpoint` in a populated vault MUST FAIL!
+     * - Any entry whose type is in `ALWAYS_SIGNED_AUDIT_TYPES` MUST have `expectSig === true`
+     *   AND valid Ed25519 + ML-DSA-87 signatures (prevents setting expectSig:false + recomputing chain!).
+     * - Verifies both internal and optional external `SignedAuditCheckpoint`.
      */
     verifyAuditLog(externalCheckpoint?: SignedAuditCheckpoint): Promise<AuditVerificationResult>;
-    wipeVault(): Promise<void>;
+    /**
+     * CRITICAL FIX #5:
+     * Clearing a populated vault strictly requires verified root-owner credentials
+     * so callers cannot bypass importBackup authorization by calling wipeVault() first!
+     */
+    wipeVault(ownerAuth?: AuthorityCredentials): Promise<void>;
 }

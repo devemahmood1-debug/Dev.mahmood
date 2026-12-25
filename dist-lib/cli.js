@@ -152,11 +152,11 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   (أو محلياً: npm run -s hisn -- <الأمر> [الخيارات])
 
 الأوامر الرئيسية:
-  init                                        تهيئة خزنة محلية مشفّرة جديدة (v2)
+  init                                        تهيئة خزنة محلية مشفّرة جديدة (v3)
   register --user <u> [--role <r>]            إنشاء حساب (الأدوار المرتفعة تتطلب --owner-user)
   login --user <u> [--totp <6>]               تسجيل الدخول وإصدار رمز جلسة هجين
   verify --token <tok> [--perm <p>]           التحقق من الجلسة والمانيفست الموقّع
-  verify-vault [--pin-root <fp>]              فحص نزاهة المانيفست وسجل التدقيق بالكامل
+  verify-vault [--pin-root <fp>] [--min-manifest-version <n>]  فحص نزاهة المانيفست وسجل التدقيق
   list                                        عرض ملخص الحسابات (بدون أسرار)
   data set --user <u> --key <name>            حفظ سر معزول (القيمة عبر --val-env أو --val-stdin)
   data get --user <u> [--totp <6>]            قراءة أسرار الحساب المعزولة
@@ -165,13 +165,14 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   unseal --user <u> --in <file> [--totp <6>]  فك ختم رسالة مشفّرة
   totp enable --user <u>                      تفعيل المصادقة الثنائية TOTP (RFC 6238)
   totp disable --user <u> --totp <6>          تعطيل المصادقة الثنائية (يتطلب الرمز الحالي)
-  role set --owner-user <o> --user <u> --role <r>   تعديل الدور وإعادة توقيع المانيفست
+  role set --owner-user <o> --user <u> --role <r>   تعديل الدور وإعادة توقيع المانيفست (يرفع الإصدار)
+  endorse --owner-user <o> --user <u>         توثيق مفاتيح عضو في المانيفست الموقّع
   passwd --user <u> [--totp <6>]              تغيير كلمة المرور (إعادة تغليف DEK)
   recover --user <u>                          استرداد الحساب (--recovery-key-env أو --recovery-key-stdin)
   export --out <file>                         تصدير نسخة احتياطية مشفّرة
   import --in <file> [--owner-user <o>]       استيراد نسخة احتياطية (الخزنة القائمة تتطلب المالك الجذري)
   audit                                       فحص سلامة سلسلة التدقيق ونقطة التثبيت الموقّعة
-  selftest                                    تشغيل 16 اختباراً أمنياً ومقاومة هجمات
+  selftest                                    تشغيل 21 اختباراً أمنياً ومقاومة هجمات
 
 قواعد حماية الأسرار (تمنع تسريبها لسجل الطرفية):
   --password-env <VAR> / --password-stdin
@@ -185,6 +186,7 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   --kdf <interactive|standard|paranoid>       ملف قوة Argon2id (الافتراضي: standard)
   --suite <cascade|xchacha>                   منظومة التشفير (الافتراضي: cascade)
   --pin-root <fingerprint>                    تثبيت بصمة المالك الجذري للتحقق من عدم الاستبدال
+  --min-manifest-version <n>                  الحد الأدنى لإصدار المانيفست لمنع الإرجاع (rollback)
   --json                                      إخراج JSON نظيف للدمج مع أي لغة برمجة
 `;
     process.stdout.write(help.trimStart());
@@ -218,12 +220,22 @@ async function main() {
     const kdfProfile = ['interactive', 'standard', 'paranoid'].includes(kdfArg) ? kdfArg : 'standard';
     const suiteArg = strFlag(flags, 'suite') ?? 'cascade';
     const cipherSuite = suiteArg === 'xchacha' ? 'xchacha20-poly1305' : 'cascade-aes256gcmsiv-xchacha20poly1305';
+    const minManifestRaw = strFlag(flags, 'min-manifest-version');
+    let minManifestVersion;
+    if (minManifestRaw !== undefined) {
+        const parsed = Number(minManifestRaw);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+            throw new HisnError('INVALID_INPUT', 'قيمة --min-manifest-version يجب أن تكون عدداً صحيحاً >= 1.');
+        }
+        minManifestVersion = parsed;
+    }
     const storage = new FileStorageAdapter(vaultPath);
     const core = new HisnCore({
         storage,
         defaultKdfProfile: kdfProfile,
         defaultCipherSuite: cipherSuite,
         expectedRootFingerprint: strFlag(flags, 'pin-root'),
+        minManifestVersion,
     });
     switch (command) {
         case 'init': {
@@ -415,8 +427,21 @@ async function main() {
             if (!ownerAuth) {
                 throw new HisnError('FORBIDDEN', 'تعديل الأدوار يتطلب مصادقة المالك الجذري عبر --owner-user و --owner-password-env/--owner-password-stdin.');
             }
-            const account = await core.setRole(ownerAuth, username, role);
-            printOut({ ok: true, account }, asJson);
+            const updated = await core.setRole(ownerAuth, username, role);
+            printOut({ ok: true, ...updated }, asJson);
+            break;
+        }
+        case 'endorse': {
+            const username = strFlag(flags, 'user');
+            if (!username) {
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --owner-user و --user.');
+            }
+            const ownerAuth = await getOptionalAuthority(flags);
+            if (!ownerAuth) {
+                throw new HisnError('FORBIDDEN', 'توثيق الحساب في المانيفست يتطلب مصادقة المالك الجذري عبر --owner-user.');
+            }
+            const res = await core.endorseAccount(ownerAuth, username);
+            printOut({ ok: true, ...res }, asJson);
             break;
         }
         case 'passwd': {

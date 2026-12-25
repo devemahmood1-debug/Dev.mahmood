@@ -53,6 +53,16 @@ export interface AccountPublicKeys {
     x25519: string;
     mlKem1024: string;
 }
+export interface AccountSelfCertificate {
+    v: 1;
+    vaultId: string;
+    id: string;
+    username: string;
+    role: 'member';
+    publicKeys: AccountPublicKeys;
+    ed25519Sig: string;
+    mlDsa87Sig: string;
+}
 export interface AccountPrivatePayload {
     /** Authoritative encrypted bindings verified on every unlock against plaintext record */
     accountId: string;
@@ -65,6 +75,8 @@ export interface AccountPrivatePayload {
     x25519SecretKey: string;
     mlKem1024SecretKey: string;
     totpSecret: string | null;
+    /** Authoritative replay-protection counter encrypted inside payload */
+    totpLastStepUsed: number;
     secrets: Record<string, string>;
     notes: string;
 }
@@ -75,13 +87,16 @@ export interface AccountRecord {
     role: AccountRole;
     createdAt: string;
     updatedAt: string;
-    /** Hybrid public identity keys (verified against encrypted payload + root manifest for elevated roles) */
+    /** Hybrid public identity keys (verified against encrypted payload + manifest or selfCert) */
     publicKeys: AccountPublicKeys;
+    /** Self-signed certificate for unendorsed self-registered members (blocks key swapping & role flips) */
+    selfCert?: AccountSelfCertificate;
     passwordWrap: KeyWrapRecord;
     recoveryWrap: RecoveryWrapRecord;
     encryptedPayload: CipherEnvelope;
     failedAttempts: number;
     lockedUntil: string | null;
+    /** Display hint only — NEVER trusted as a security gate (payload.totpSecret is authoritative) */
     totp: TotpState;
     tokenVersion: number;
 }
@@ -117,17 +132,19 @@ export interface ManifestAccountGrant {
 }
 export interface SignedVaultManifest {
     v: 1;
+    /** Monotonic version incremented on every manifest change (defeats replay when pinned externally) */
+    version: number;
     vaultId: string;
     rootOwnerId: string;
     updatedAt: string;
-    /** Hybrid-signed authority grants for all privileged accounts (owner/admin) */
-    privilegedGrants: Record<string, ManifestAccountGrant>;
+    /** Hybrid-signed authority grants for privileged & root-managed accounts (owner/admin/viewer/endorsed members) */
+    accountGrants: Record<string, ManifestAccountGrant>;
     /** Hybrid signature by the vault's root owner private keys */
     ed25519Sig: string;
     mlDsa87Sig: string;
 }
 export interface VaultState {
-    schema: 'hisn-vault/v2';
+    schema: 'hisn-vault/v3';
     vaultId: string;
     createdAt: string;
     updatedAt: string;
@@ -138,7 +155,7 @@ export interface VaultState {
     /** Anchored root owner identity (SHA-512 fingerprint can be pinned externally by host apps) */
     rootOwnerId: string | null;
     rootOwnerPublicKeys: AccountPublicKeys | null;
-    /** Root-owner hybrid-signed manifest protecting privileged roles & public keys */
+    /** Root-owner hybrid-signed manifest protecting roles & public keys */
     manifest: SignedVaultManifest | null;
     /** Archived public keys of deleted accounts so historical audit signatures remain verifiable */
     archivedPublicKeys: Record<string, {
@@ -189,6 +206,7 @@ export interface RegisterResult {
     sessionToken: string;
     /** Pin this SHA-512 fingerprint in your host app if this is the first (root owner) account */
     rootFingerprint: string | null;
+    manifestVersion: number | null;
 }
 export interface LoginResult {
     account: AccountSummary;
@@ -204,10 +222,12 @@ export interface VerifiedSession {
         mlDsa87: true;
     };
     manifestVerified: boolean;
+    manifestVersion: number | null;
 }
 export interface VaultIntegrityResult {
     valid: boolean;
     rootFingerprint: string | null;
+    manifestVersion: number | null;
     pinnedMatch: boolean | null;
     manifestValid: boolean;
     auditValid: boolean;
@@ -223,7 +243,7 @@ export interface SealedMessageBundle {
     createdAt: string;
 }
 export interface BackupBundle {
-    schema: 'hisn-backup/v2';
+    schema: 'hisn-backup/v3';
     vaultId: string;
     exportedAt: string;
     kdf: {

@@ -17,19 +17,19 @@ node dist-lib/cli.js selftest
 
 - **اشتقاق المفاتيح:** `Argon2id` (RFC 9106) + `HKDF-SHA512` (RFC 5869) بمفاتيح معزولة النطاق.
 - **التشفير المتماثل المزدوج (Cascade AEAD):** `AES-256-GCM-SIV` (RFC 8452) داخل `XChaCha20-Poly1305` (256-بت / nonce 192-بت) مع ربط السياق عبر `AAD`.
-- **التوقيع الهجين:** `Ed25519` + `ML-DSA-87` (FIPS 204) على الجلسات ومانيفست الصلاحيات وسجل التدقيق ونقطة التثبيت.
+- **التوقيع الهجين:** `Ed25519` + `ML-DSA-87` (FIPS 204) على الجلسات ومانيفست الصلاحيات وشهادات الأعضاء الذاتية وسجل التدقيق ونقطة التثبيت.
 - **تبادل المفاتيح الهجين:** `X25519` + `ML-KEM-1024` (FIPS 203) لختم الأسرار بين الحسابات دون معرفة كلمة مرور المستقبِل.
 - **الصدق الهندسي بشأن حالة التدقيق:** الحزم الكلاسيكية (`@noble/hashes`، `@noble/ciphers`، `@noble/curves`) ناضجة ومدقَّقة مستقلّاً تاريخياً ضمن منظومة Noble، بينما حزمة `@noble/post-quantum` أحدث عمراً ويجب مراجعة إصدارها وملاحظاتها الأمنية قبل اعتمادها في أنظمة شديدة الحساسية.
 
-## الحمايات المطبّقة في الإصدار `0.2.0`
+## الحمايات المطبّقة في الإصدار `0.3.0` (`hisn-vault/v3`)
 
-- قفل تصاعدي موحّد يطبّق على أخطاء **كلمة المرور وTOTP ومفتاح الاسترداد** معاً.
-- بوابة تحقق واحدة (`authenticateAndUnlock`) في جميع العمليات الحساسة (`login`, `getSecrets`, `setSecret`, `deleteSecret`, `unsealMessage`, `changePassword`, `enableTotp`, `disableTotp`, `deleteAccount`, `setRole`, `importBackup`).
-- منع تسجيل أي حساب كـ `owner` أو `admin` بدون مصادقة المالك الجذري، وتوقيع مانيفست الصلاحيات والمفاتيح العامة هجيناً (`SignedVaultManifest`) مع دعم تثبيت البصمة الجذرية (`expectedRootFingerprint`).
-- منع استبدال خزنة قائمة عبر `importBackup` دون مصادقة المالك الجذري.
-- حماية سجل التدقيق بعلم `expectSig` مدمج في الهاش ونقطة تثبيت موقّعة (`SignedAuditCheckpoint`) تكشف حذف التواقيع وقصّ الذيل وإعادة كتابة التاريخ.
-- قفل ملف ذرّي عابر للعمليات (`O_CREAT | O_EXCL` via `'wx'`) مع تسلسل داخلي للمعاملات داخل `Node`، و`AsyncMutex` + Web Locks في المتصفح.
-- منع تمرير الأسرار (`--password`, `--val`, `--key` للاسترداد) مباشرة على سطر الأوامر لمنع حفظها في سجل الطرفية.
+- **سجل تدقيق لا يقبل حذف نقطة التثبيت أو قلب `expectSig`:** غياب `auditCheckpoint` في خزنة مأهولة يُعد فشلاً مباشراً، كما أن قائمة `ALWAYS_SIGNED_AUDIT_TYPES` تفرض `expectSig === true` وتوقيعين هجينين صالحين (`Ed25519 + ML-DSA-87`) حتى لو أُعيد حساب سلسلة `SHA-512` كاملة.
+- **فرض TOTP ومنع إعادة الإرسال من داخل الحمولة المشفرة فقط:** لا يعتمد التحقق على `record.totp.enabled` أو `record.totp.lastStepUsed` غير المحميين في `vault.json`، بل على `payload.totpSecret` و`payload.totpLastStepUsed` المشفّرين بمفتاح DEK.
+- **حماية مفاتيح وأدوار جميع الحسابات (`member` و`viewer`):** يحصل العضو المسجل ذاتياً على شهادة ذاتية موقعة هجيناً (`selfCert`)، وتُدرج أدوار `owner`/`admin`/`viewer` (وأي عضو موثّق عبر `endorseAccount`) داخل `accountGrants` في المانيفست الموقّع من المالك الجذري، ما يكشف استبدال مفاتيح `X25519`/`ML-KEM-1024` وترقية `viewer -> member`.
+- **منع إرجاع المانيفست القديم (Rollback):** يحمل `SignedVaultManifest` رقم إصدار تصاعدياً (`version`) يرتفع مع كل تعديل دور أو توثيق، ويمكن تثبيت الحد الأدنى خارج الخزنة عبر `minManifestVersion` أو `--min-manifest-version`.
+- **حماية `wipeVault()`:** مسح خزنة تحتوي على حسابات يتطلب مصادقة المالك الجذري (`ownerAuth`) لمنع الالتفاف على حماية `importBackup`.
+- **كسر قفل ملف خالٍ من السباق (Race-Free Lockfile):** لا يُحذف أي قفل ما دامت عمليته (PID) حيّة مهما طال عمره؛ وتتم إزالة أقفال العمليات الميتة أو التالفة عبر حارس حصري `.lock.breaking` مع إعادة قراءة والتحقق من تطابق الـ `token`.
+- **حمايات `0.2.0` المستمرة:** قفل تصاعدي موحّد يشمل أخطاء كلمة المرور وTOTP ومفتاح الاسترداد، وبوابة تحقق واحدة (`authenticateAndUnlock`)، ورفض الأسرار الخام (`--password`, `--val`, `--key` للاسترداد) على سطر الأوامر.
 
 ## أمثلة CLI بأمر واحد
 
@@ -38,7 +38,8 @@ npm run -s hisn -- selftest
 npm run -s hisn -- init --kdf standard --suite cascade --json
 HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- register --user admin --password-env HISN_PW --json
 HISN_PW='Str0ng!Vault#Passphrase2026' HISN_VAL='secret-123' npm run -s hisn -- data set --user admin --key api_key --password-env HISN_PW --val-env HISN_VAL --json
-npm run -s hisn -- verify-vault --pin-root "<ROOT_FINGERPRINT>" --json
+HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- endorse --owner-user admin --user member1 --owner-password-env HISN_PW --json
+npm run -s hisn -- verify-vault --pin-root "<ROOT_FINGERPRINT>" --min-manifest-version 2 --json
 npm run -s hisn -- audit --json
 ```
 
@@ -52,10 +53,11 @@ const auth = new HisnCore({
   storage: new FileStorageAdapter('.hisn-vault/vault.json'),
   defaultKdfProfile: 'standard',
   expectedRootFingerprint: process.env.HISN_ROOT_FP,
+  minManifestVersion: Number(process.env.HISN_MIN_MANIFEST_VER || '1'),
 });
 
 await auth.init();
-const { account, recoveryKey, sessionToken, rootFingerprint } = await auth.register({
+const { sessionToken, rootFingerprint, manifestVersion } = await auth.register({
   username: 'admin',
   password: process.env.HISN_PW!,
 });

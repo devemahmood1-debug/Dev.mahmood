@@ -140,7 +140,7 @@ export function BackupView({ core, onVaultUpdated, notify }: BackupViewProps) {
           rows={3}
           value={importJson}
           onChange={(e) => setImportJson(e.target.value)}
-          placeholder='{"schema":"hisn-backup/v2", ...}'
+          placeholder='{"schema":"hisn-backup/v3", ...}'
           className="w-full rounded-lg border border-slate-300 p-2.5 font-mono text-xs focus:border-slate-900 focus:outline-none"
         />
         <label className="block space-y-1.5">

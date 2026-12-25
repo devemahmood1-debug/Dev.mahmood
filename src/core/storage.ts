@@ -98,7 +98,7 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
         const req = store.get(this.key);
         req.onsuccess = () => {
           const val = req.result as VaultState | undefined;
-          resolve(val && val.schema === 'hisn-vault/v2' ? val : null);
+          resolve(val && val.schema === 'hisn-vault/v3' ? val : null);
         };
         req.onerror = () => reject(req.error ?? new Error('Failed to read vault'));
       });
