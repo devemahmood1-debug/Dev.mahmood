@@ -72,7 +72,7 @@ import {
   buildAuditExportReport,
   verifyAuditLogState,
 } from './audit/audit-engine.ts';
-import { DeviceProof, SessionEngine } from './authentication/session-engine.ts';
+import { DeviceChallenge, DeviceProof, SessionEngine } from './authentication/session-engine.ts';
 import { TotpEngine } from './authentication/totp-engine.ts';
 import { PermissionEngine } from './authorization/permission-engine.ts';
 import { AbacPolicy, AccessDecision, PolicyEngine } from './authorization/policy-engine.ts';
@@ -1143,8 +1143,27 @@ export class HisnCore {
   }
 
   /**
+   * Issues a short-lived one-time challenge before device proof-of-possession login.
+   * A challenge is bound to the current vault, account, and requested device identifier.
+   */
+  async createDeviceChallenge(username: string, deviceId: string): Promise<DeviceChallenge> {
+    const safeUsername = normalizeUsername(username);
+    const safeDeviceId = normalizeDeviceId(deviceId);
+    const state = await this.storage.read();
+    if (!state) {
+      throw new HisnError('AUTH_FAILED', 'تعذر إصدار تحدي الجهاز.');
+    }
+    const record = this.getAccountByUsername(state, safeUsername);
+    if (!record) {
+      throw new HisnError('AUTH_FAILED', 'تعذر إصدار تحدي الجهاز.');
+    }
+    this.assertAccountIdentityValid(state, record);
+    return this.sessionEngine.createDeviceChallenge(state, record, safeDeviceId);
+  }
+
+  /**
    * Enrolls a trusted device Ed25519 public key inside the account's encrypted payload.
-   * Subsequent logins may present an Ed25519 `deviceProof` to bind `claims.deviceId` cryptographically.
+   * Subsequent logins must answer a fresh server-issued challenge to bind `claims.deviceId`.
    */
   async registerDevice(
     username: string,
@@ -1163,14 +1182,18 @@ export class HisnCore {
       const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
       try {
         if (!unlocked.payload.trustedDevices) unlocked.payload.trustedDevices = {};
-        unlocked.payload.trustedDevices[safeDeviceId] = deviceEd25519PublicBase64Url;
+        const previousPublicKey = unlocked.payload.trustedDevices[safeDeviceId];
+        if (previousPublicKey !== deviceEd25519PublicBase64Url) {
+          unlocked.payload.trustedDevices[safeDeviceId] = deviceEd25519PublicBase64Url;
+          unlocked.record.tokenVersion += 1;
+        }
         unlocked.record.encryptedPayload = this.encryptPayload(
           unlocked.dek,
           unlocked.payload,
           unlocked.record.id,
           unlocked.record.encryptedPayload.suite,
         );
-        this.appendAudit(state, 'DEVICE_REGISTERED', unlocked.record.id, `device=${safeDeviceId}`, {
+        this.appendAudit(state, 'DEVICE_REGISTERED', unlocked.record.id, `device=${safeDeviceId} tokenVersion=${unlocked.record.tokenVersion}`, {
           ed25519Secret: unlocked.edSecret,
           mlDsa87Secret: unlocked.pqSecret,
         });
@@ -1195,6 +1218,7 @@ export class HisnCore {
       try {
         if (unlocked.payload.trustedDevices && Object.hasOwn(unlocked.payload.trustedDevices, safeDeviceId)) {
           delete unlocked.payload.trustedDevices[safeDeviceId];
+          unlocked.record.tokenVersion += 1;
         }
         unlocked.record.encryptedPayload = this.encryptPayload(
           unlocked.dek,
@@ -1202,7 +1226,7 @@ export class HisnCore {
           unlocked.record.id,
           unlocked.record.encryptedPayload.suite,
         );
-        this.appendAudit(state, 'DEVICE_REVOKED', unlocked.record.id, `device=${safeDeviceId}`, {
+        this.appendAudit(state, 'DEVICE_REVOKED', unlocked.record.id, `device=${safeDeviceId} tokenVersion=${unlocked.record.tokenVersion}`, {
           ed25519Secret: unlocked.edSecret,
           mlDsa87Secret: unlocked.pqSecret,
         });
@@ -1280,6 +1304,17 @@ export class HisnCore {
     if (!state) {
       throw new HisnError('TOKEN_INVALID', 'الخزنة غير مهيّأة.');
     }
+    const integrity = this.integrityEngine.verify(
+      state,
+      this.verifyManifestInternal(state),
+      this.verifyRootPin(state),
+    );
+    if (!integrity.valid) {
+      throw new HisnError(
+        'CRYPTO_INTEGRITY',
+        `تعذر قبول الجلسة لأن سلامة الخزنة لم تجتز التحقق: ${integrity.issues.join(' | ')}`,
+      );
+    }
     const nowSec = Math.floor(Date.now() / 1000);
     const { bodyB64, edSigB64, pqSigB64, claims } = this.sessionEngine.parseAndValidate(token, state.vaultId, nowSec);
 
@@ -1290,6 +1325,17 @@ export class HisnCore {
     const record = this.getAccountById(state, claims.sub);
     if (!record || record.username !== claims.username) {
       throw new HisnError('TOKEN_INVALID', 'الحساب المرتبط برمز الجلسة غير موجود أو غير متطابق.');
+    }
+    const versionEvent = [...state.auditLog].reverse().find(
+      (entry) =>
+        (entry.actorId === record.id || entry.detail.includes(`targetId=${record.id}`)) &&
+        /(?:^|\\s)tokenVersion=/.test(entry.detail),
+    );
+    if (versionEvent) {
+      const versionMatch = /(?:^|\\s)tokenVersion=(\\d+)(?:\\s|$)/.exec(versionEvent.detail);
+      if (!versionMatch || Number(versionMatch[1]) !== record.tokenVersion) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'إصدار الجلسات المخزّن لا يطابق آخر إصدار موثّق في سجل التدقيق.');
+      }
     }
     if (claims.tokenVersion !== record.tokenVersion) {
       throw new HisnError('TOKEN_INVALID', 'تم إبطال الجلسة بعد تغيير كلمة المرور أو الصلاحيات.');
@@ -1316,24 +1362,12 @@ export class HisnCore {
         mfaAuthenticated: claims.mfa === true,
       });
       if (decision.status === 'PENDING_OWNER_APPROVAL') {
-        if (!context?.ownerApproval) {
-          throw new HisnError('APPROVAL_REQUIRED', decision.reason);
-        }
-        await this.storage.withLock(async () => {
-          const lockedState = await this.ensureStateUnlocked();
-          this.permissionEngine.verifyAndConsumeOwnerApproval(
-            lockedState,
-            context.ownerApproval,
-            {
-              requesterId: record.id,
-              permission: requiredPermission,
-              resource: context.resource,
-              action: context.action,
-            },
-          );
-          await this.storage.write(lockedState);
-        });
-      } else if (decision.status !== 'ALLOW') {
+        throw new HisnError(
+          'APPROVAL_REQUIRED',
+          `${decision.reason} لا يمكن استهلاك الموافقة عبر verifyToken لأنه لا يملك مفاتيح الحساب الخاصة لتوقيع حدث الاستهلاك؛ مرّر الموافقة إلى عملية الخزنة نفسها.`,
+        );
+      }
+      if (decision.status !== 'ALLOW') {
         throw new HisnError('FORBIDDEN', decision.reason);
       }
     }
@@ -1579,8 +1613,8 @@ export class HisnCore {
       );
       try {
         this.authorizeUnlockedOrThrow(state, unlocked, 'vault:write', {
-          resource: options?.resource ?? `secret:${safeKey}`,
-          action: options?.action ?? 'write',
+          resource: `secret:${safeKey}`,
+          action: 'write',
           ownerApproval: options?.ownerApproval,
         });
         unlocked.payload.secrets[safeKey] = value;
@@ -1621,8 +1655,8 @@ export class HisnCore {
       );
       try {
         this.authorizeUnlockedOrThrow(state, unlocked, 'vault:write', {
-          resource: options?.resource ?? `secret:${safeKey}`,
-          action: options?.action ?? 'delete',
+          resource: `secret:${safeKey}`,
+          action: 'delete',
           ownerApproval: options?.ownerApproval,
         });
         if (Object.hasOwn(unlocked.payload.secrets, safeKey)) {
@@ -1663,8 +1697,8 @@ export class HisnCore {
       );
       try {
         this.authorizeUnlockedOrThrow(state, unlocked, 'vault:read', {
-          resource: options?.resource ?? 'vault:secrets',
-          action: options?.action ?? 'read',
+          resource: 'vault:secrets',
+          action: 'read',
           ownerApproval: options?.ownerApproval,
         });
         await this.storage.write(state);
@@ -1715,8 +1749,8 @@ export class HisnCore {
       );
       try {
         this.authorizeUnlockedOrThrow(state, unlocked, 'vault:read', {
-          resource: options?.resource ?? 'vault:sealed',
-          action: options?.action ?? 'unseal',
+          resource: `sealed-message:${bundle.recipientId}`,
+          action: 'unseal',
           ownerApproval: options?.ownerApproval,
         });
         const text = this.vaultEngine.unsealForAccount(unlocked.record, unlocked.payload, bundle);
@@ -1813,7 +1847,7 @@ export class HisnCore {
           unlocked.record.encryptedPayload.suite,
         );
         unlocked.record.tokenVersion += 1;
-        this.appendAudit(state, 'PASSWORD_CHANGED', unlocked.record.id, `username=${unlocked.record.username}`, {
+        this.appendAudit(state, 'PASSWORD_CHANGED', unlocked.record.id, `username=${unlocked.record.username} tokenVersion=${unlocked.record.tokenVersion}`, {
           ed25519Secret: unlocked.edSecret,
           mlDsa87Secret: unlocked.pqSecret,
         });
@@ -1887,7 +1921,7 @@ export class HisnCore {
         record.failedAttempts = 0;
         record.lockedUntil = null;
         record.updatedAt = new Date(nowMs).toISOString();
-        this.appendAudit(state, 'ACCOUNT_RECOVERED', record.id, `username=${record.username}`, {
+        this.appendAudit(state, 'ACCOUNT_RECOVERED', record.id, `username=${record.username} tokenVersion=${record.tokenVersion}`, {
           ed25519Secret: edSecret,
           mlDsa87Secret: pqSecret,
         });
@@ -1950,7 +1984,7 @@ export class HisnCore {
           state,
           'ROLE_CHANGED',
           owner.record.id,
-          `target=${normTarget} role=${newRole} v=${state.manifest.version}`,
+          `target=${normTarget} targetId=${record.id} role=${newRole} v=${state.manifest.version} tokenVersion=${record.tokenVersion}`,
           { ed25519Secret: owner.edSecret, mlDsa87Secret: owner.pqSecret },
         );
         await this.storage.write(state);
@@ -2133,6 +2167,17 @@ export class HisnCore {
         const mCheck = this.verifyManifestInternal(restored);
         if (!mCheck.valid) {
           throw new HisnError('CRYPTO_INTEGRITY', `النسخة الاحتياطية تفشل فحص المانيفست: ${mCheck.reason}`);
+        }
+        const backupIntegrity = this.integrityEngine.verify(
+          restored,
+          mCheck,
+          this.verifyRootPin(restored),
+        );
+        if (!backupIntegrity.valid) {
+          throw new HisnError(
+            'CRYPTO_INTEGRITY',
+            `النسخة الاحتياطية تفشل فحص سجل التدقيق أو الإبطالات: ${backupIntegrity.issues.join(' | ')}`,
+          );
         }
         this.appendAudit(restored, 'BACKUP_IMPORTED', actingOwner?.record.id ?? null, `sourceVault=${bundle.vaultId}`);
         await this.storage.write(restored);

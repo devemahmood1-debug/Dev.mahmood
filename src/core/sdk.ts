@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: MIT
  *
  * HISN 2.0 Modular SDK Facade (`Hisn.create()`).
- * Exposes independent domain engines over the verified `HisnCore` engine
- * without breaking backwards compatibility or forcing any UI framework dependency.
+ * Exposes a capability-oriented facade over the internal `HisnCore` engine
+ * without returning the mutable core instance to application code.
  */
 
 import { HisnCore, AuthorityCredentials, AuthorizationContext, LoginInput, RegisterInput } from './engine.ts';
@@ -37,7 +37,6 @@ export interface HisnCreateOptions {
 export type VaultOperationOptions = AuthorizationContext & { deviceProof?: DeviceProof };
 
 export interface HisnPlatform {
-  readonly core: HisnCore;
   /** Identity Engine */
   readonly accounts: {
     register: (input: RegisterInput) => ReturnType<HisnCore['register']>;
@@ -69,6 +68,7 @@ export interface HisnPlatform {
   };
   /** Trusted Device Engine (Ed25519 proof-of-possession) */
   readonly devices: {
+    challenge: (username: string, deviceId: string) => ReturnType<HisnCore['createDeviceChallenge']>;
     register: (
       username: string,
       password: string,
@@ -203,7 +203,6 @@ export const Hisn = {
     await core.init();
 
     return {
-      core,
       accounts: {
         register: (input) => core.register(input),
         list: () => core.listAccounts(),
@@ -219,6 +218,7 @@ export const Hisn = {
           core.changePassword(username, oldPassword, newPassword, totpCode, allowWeak),
       },
       devices: {
+        challenge: (username, deviceId) => core.createDeviceChallenge(username, deviceId),
         register: (username, password, deviceId, deviceEd25519PublicBase64Url, totpCode) =>
           core.registerDevice(username, password, deviceId, deviceEd25519PublicBase64Url, totpCode),
         revoke: (username, password, deviceId, totpCode) =>

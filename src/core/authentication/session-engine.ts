@@ -16,6 +16,7 @@ import {
   hybridVerify,
   utf8ToBytes,
   uuidV4,
+  randomBytes,
   zeroize,
 } from '../crypto.ts';
 import {
@@ -30,18 +31,74 @@ import { CRYPTO_KEY_LENGTHS, validateSessionClaims, validateTokenFormat } from '
 
 export const DEFAULT_TOKEN_TTL_SECONDS = 3600;
 
+export interface DeviceChallenge {
+  challengeId: string;
+  deviceId: string;
+  /** Random 256-bit server-issued nonce, base64url encoded. */
+  nonce: string;
+  /** Exact UTF-8 message the device must sign with its enrolled Ed25519 private key. */
+  message: string;
+  /** Unix epoch seconds after which the challenge is no longer accepted. */
+  expiresAt: number;
+}
+
 export interface DeviceProof {
   deviceId: string;
-  /** Unix epoch seconds used in the signed device challenge */
-  timestamp: number;
-  /** Base64URL Ed25519 signature over `hisn-device-auth:${vaultId}:${accountId}:${deviceId}:${timestamp}` */
+  challengeId: string;
+  /** Base64URL Ed25519 signature over the exact message returned by createDeviceChallenge(). */
   signature: string;
 }
 
+interface PendingDeviceChallenge {
+  vaultId: string;
+  accountId: string;
+  deviceId: string;
+  nonce: string;
+  message: string;
+  expiresAt: number;
+}
+
 export class SessionEngine {
+  private readonly pendingDeviceChallenges = new Map<string, PendingDeviceChallenge>();
+  private static readonly MAX_PENDING_DEVICE_CHALLENGES = 1024;
+  private static readonly DEVICE_CHALLENGE_TTL_SECONDS = 120;
+
   /**
-   * Verifies that a caller genuinely holds the Ed25519 private key of a previously enrolled trusted device.
-   * Never trusts an unsigned deviceId string from the client!
+   * Issues a cryptographically random, short-lived, one-time challenge.
+   * Challenges are process-local: after a restart all outstanding proofs expire
+   * and the device must request a fresh challenge.
+   */
+  createDeviceChallenge(
+    state: VaultState,
+    record: AccountRecord,
+    deviceId: string,
+    nowSec: number = Math.floor(Date.now() / 1000),
+  ): DeviceChallenge {
+    for (const [id, pending] of this.pendingDeviceChallenges) {
+      if (pending.expiresAt <= nowSec) this.pendingDeviceChallenges.delete(id);
+    }
+    if (this.pendingDeviceChallenges.size >= SessionEngine.MAX_PENDING_DEVICE_CHALLENGES) {
+      throw new HisnError('CAPACITY_EXCEEDED', 'بلغت تحديات الأجهزة المعلّقة الحد الأقصى؛ أعد المحاولة بعد انتهاء بعضها.');
+    }
+
+    const challengeId = uuidV4();
+    const nonce = bytesToBase64Url(randomBytes(32));
+    const message = `hisn-device-auth:v2:${state.vaultId}:${record.id}:${deviceId}:${challengeId}:${nonce}`;
+    const expiresAt = nowSec + SessionEngine.DEVICE_CHALLENGE_TTL_SECONDS;
+    this.pendingDeviceChallenges.set(challengeId, {
+      vaultId: state.vaultId,
+      accountId: record.id,
+      deviceId,
+      nonce,
+      message,
+      expiresAt,
+    });
+    return { challengeId, deviceId, nonce, message, expiresAt };
+  }
+
+  /**
+   * Verifies an enrolled device against a server-issued challenge.
+   * The challenge is consumed before verification, so even a failed signature cannot be replayed.
    */
   verifyDeviceProof(
     state: VaultState,
@@ -50,15 +107,29 @@ export class SessionEngine {
     proof: DeviceProof,
     nowSec: number = Math.floor(Date.now() / 1000),
   ): string {
-    if (!proof || typeof proof.deviceId !== 'string' || typeof proof.timestamp !== 'number' || typeof proof.signature !== 'string') {
-      throw new HisnError('AUTH_FAILED', 'إثبات ملكية الجهاز غير مكتمل.');
+    if (
+      !proof ||
+      typeof proof.deviceId !== 'string' ||
+      typeof proof.challengeId !== 'string' ||
+      typeof proof.signature !== 'string'
+    ) {
+      throw new HisnError('AUTH_FAILED', 'إثبات ملكية الجهاز غير مكتمل؛ اطلب تحدياً جديداً.');
     }
+    const pending = this.pendingDeviceChallenges.get(proof.challengeId);
+    if (pending) this.pendingDeviceChallenges.delete(proof.challengeId);
+    if (
+      !pending ||
+      pending.expiresAt <= nowSec ||
+      pending.vaultId !== state.vaultId ||
+      pending.accountId !== record.id ||
+      pending.deviceId !== proof.deviceId
+    ) {
+      throw new HisnError('AUTH_FAILED', 'تحدي الجهاز غير موجود أو منتهي أو سبق استخدامه؛ اطلب تحدياً جديداً.');
+    }
+
     const enrolled = payload.trustedDevices;
     if (!enrolled || !Object.hasOwn(enrolled, proof.deviceId)) {
       throw new HisnError('FORBIDDEN', 'هذا الجهاز غير مسجّل كجهاز موثوق لهذا الحساب.');
-    }
-    if (!Number.isInteger(proof.timestamp) || Math.abs(nowSec - proof.timestamp) > 300) {
-      throw new HisnError('AUTH_FAILED', 'انتهت صلاحية طابع الزمن لإثبات ملكية الجهاز.');
     }
     const pubKey = base64UrlToBytes(enrolled[proof.deviceId]);
     const sig = base64UrlToBytes(proof.signature);
@@ -68,15 +139,14 @@ export class SessionEngine {
     ) {
       throw new HisnError('AUTH_FAILED', 'مفتاح أو توقيع إثبات الجهاز غير صالح.');
     }
-    const challenge = utf8ToBytes(`hisn-device-auth:${state.vaultId}:${record.id}:${proof.deviceId}:${proof.timestamp}`);
     let valid = false;
     try {
-      valid = ed25519.verify(sig, challenge, pubKey);
+      valid = ed25519.verify(sig, utf8ToBytes(pending.message), pubKey);
     } catch {
       valid = false;
     }
     if (!valid) {
-      throw new HisnError('AUTH_FAILED', 'فشل التحقق من توقيع إثبات ملكية الجهاز.');
+      throw new HisnError('AUTH_FAILED', 'فشل التحقق من توقيع تحدي الجهاز.');
     }
     return proof.deviceId;
   }

@@ -186,7 +186,7 @@ function matchesPattern(value: string | undefined, patterns: readonly string[] |
   });
 }
 
-function matchesPolicyTarget(policy: AbacPolicy, request: AccessRequest): boolean {
+function matchesPolicySubjectPermission(policy: AbacPolicy, request: AccessRequest): boolean {
   if (policy.roles && policy.roles.length > 0 && !policy.roles.includes(request.role)) {
     return false;
   }
@@ -196,16 +196,15 @@ function matchesPolicyTarget(policy: AbacPolicy, request: AccessRequest): boolea
   if (policy.usernames && policy.usernames.length > 0 && !policy.usernames.includes(request.username)) {
     return false;
   }
-  if (!matchesPattern(request.permission, policy.permissions)) {
-    return false;
-  }
-  if (!matchesPattern(request.resource, policy.resources)) {
-    return false;
-  }
-  if (!matchesPattern(request.action, policy.actions)) {
-    return false;
-  }
-  return true;
+  return matchesPattern(request.permission, policy.permissions);
+}
+
+function matchesPolicyTarget(policy: AbacPolicy, request: AccessRequest): boolean {
+  return (
+    matchesPolicySubjectPermission(policy, request) &&
+    matchesPattern(request.resource, policy.resources) &&
+    matchesPattern(request.action, policy.actions)
+  );
 }
 
 export class PolicyEngine {
@@ -311,7 +310,22 @@ export class PolicyEngine {
       };
     }
 
-    // Step 3: Built-in RBAC Fallback (only when NO scoped ABAC allow policy targeted this request)
+    // A scoped allow for this subject + permission defines the ABAC boundary.
+    // Requests outside its resource/action scope must not fall through to broad RBAC.
+    const scopedAllowExists = activePolicies.some(
+      (p) => p.effect === 'allow' && matchesPolicySubjectPermission(p, request),
+    );
+    if (scopedAllowExists) {
+      return {
+        status: 'DENY',
+        allowed: false,
+        reason: 'مرفوض: توجد سياسة سماح مقيّدة لهذا الحساب والصلاحية، لكن المورد أو الإجراء خارج نطاقها.',
+        matchedPolicyId: null,
+        requiresOwnerApproval: false,
+      };
+    }
+
+    // Step 3: Built-in RBAC Fallback (only when no applicable scoped ABAC allow policy exists)
     const rolePerms = ROLE_PERMISSIONS[request.role] as readonly string[];
     if (rolePerms.includes(request.permission as Permission)) {
       return {

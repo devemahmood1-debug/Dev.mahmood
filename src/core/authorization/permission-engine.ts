@@ -17,6 +17,7 @@ import {
 } from '../crypto.ts';
 import { HisnError, OwnerApprovalToken, VaultState } from '../types.ts';
 import { CRYPTO_KEY_LENGTHS, pruneUsedApprovals } from '../validation.ts';
+import { verifyAuditLogState } from '../audit/audit-engine.ts';
 import { AccessDecision, AccessRequest, PolicyEngine } from './policy-engine.ts';
 
 export const MAX_OWNER_APPROVAL_TTL_SECONDS = 900; // 15 minutes max
@@ -183,6 +184,18 @@ export class PermissionEngine {
       throw new HisnError('FORBIDDEN', 'فشل التحقق من التوقيع الهجين لموافقة المالك.');
     }
 
+    const auditCheck = verifyAuditLogState(state);
+    if (!auditCheck.valid) {
+      throw new HisnError('CRYPTO_INTEGRITY', `تعذر استهلاك موافقة المالك لأن سجل التدقيق غير سليم: ${auditCheck.reason ?? 'unknown'}`);
+    }
+    const alreadyUsedInSignedAudit = state.auditLog.some(
+      (entry) =>
+        entry.type === 'OWNER_APPROVAL_USED' &&
+        entry.detail.includes(`approvalId=${rec.approvalId}`),
+    );
+    if (alreadyUsedInSignedAudit) {
+      throw new HisnError('FORBIDDEN', 'تم استهلاك موافقة المالك وفق سجل التدقيق الموقّع ولا يمكن إعادة استخدامها.');
+    }
     if (!state.usedApprovalIds) {
       state.usedApprovalIds = {};
     }
