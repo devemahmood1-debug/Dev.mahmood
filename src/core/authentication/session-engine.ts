@@ -146,6 +146,13 @@ export class SessionEngine {
     if (!enrolled || !Object.hasOwn(enrolled, proof.deviceId)) {
       throw new HisnError('FORBIDDEN', 'هذا الجهاز غير مسجّل كجهاز موثوق لهذا الحساب.');
     }
+    if (
+      typeof proof.signature !== 'string' ||
+      proof.signature.length !== Math.ceil(CRYPTO_KEY_LENGTHS.ed25519Signature * 4 / 3) ||
+      !/^[A-Za-z0-9_-]+$/.test(proof.signature)
+    ) {
+      throw new HisnError('AUTH_FAILED', 'ترميز توقيع إثبات الجهاز غير صالح.');
+    }
     const pubKey = base64UrlToBytes(enrolled[proof.deviceId]);
     const sig = base64UrlToBytes(proof.signature);
     if (

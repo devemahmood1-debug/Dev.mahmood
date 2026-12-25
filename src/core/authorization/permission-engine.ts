@@ -153,6 +153,14 @@ export class PermissionEngine {
       throw new HisnError('CRYPTO_INTEGRITY', 'المفاتيح العامة للمالك الجذري مفقودة للتحقق من الموافقة.');
     }
 
+    if (
+      rec.ed25519Sig.length !== Math.ceil(CRYPTO_KEY_LENGTHS.ed25519Signature * 4 / 3) ||
+      rec.mlDsa87Sig.length !== Math.ceil(CRYPTO_KEY_LENGTHS.mlDsa87Signature * 4 / 3) ||
+      !/^[A-Za-z0-9_-]+$/.test(rec.ed25519Sig) ||
+      !/^[A-Za-z0-9_-]+$/.test(rec.mlDsa87Sig)
+    ) {
+      throw new HisnError('FORBIDDEN', 'أطوال أو ترميز تواقيع موافقة المالك غير صالح.');
+    }
     const edSig = base64UrlToBytes(rec.ed25519Sig);
     const pqSig = base64UrlToBytes(rec.mlDsa87Sig);
     if (

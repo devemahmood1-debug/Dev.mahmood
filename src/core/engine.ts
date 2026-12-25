@@ -83,7 +83,9 @@ import { KeyManager } from './keys/key-manager.ts';
 import { VaultEngine } from './vault/vault-engine.ts';
 import {
   CRYPTO_KEY_LENGTHS,
+  MAX_VAULT_FILE_BYTES,
   pruneRevokedTokens,
+  validateCipherEnvelopeShape,
   validateVaultStateSchema,
 } from './validation.ts';
 
@@ -91,6 +93,11 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
 const MAX_SECRET_KEY_LEN = 128;
 const MAX_SECRET_VAL_LEN = 64 * 1024;
+const MAX_SEALED_MESSAGE_BYTES = 1024 * 1024;
+const MAX_BACKUP_CIPHERTEXT_BASE64_CHARS = Math.ceil((MAX_VAULT_FILE_BYTES + 64) * 4 / 3);
+const MAX_SEALED_CIPHERTEXT_BASE64_CHARS = Math.ceil((MAX_SEALED_MESSAGE_BYTES + 32) * 4 / 3);
+const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 const MAX_FAILED_BEFORE_LOCK = 5;
 const BASE_LOCK_SECONDS = 30;
 const MAX_LOCK_SECONDS = 3600;
@@ -1815,6 +1822,15 @@ export class HisnCore {
   }
 
   async sealForAccount(recipientUsername: string, plaintextMessage: string): Promise<SealedMessageBundle> {
+    if (typeof plaintextMessage !== 'string' || plaintextMessage.length > MAX_SEALED_MESSAGE_BYTES) {
+      throw new HisnError('CAPACITY_EXCEEDED', 'حجم الرسالة المختومة يتجاوز الحد الأقصى 1 MiB.');
+    }
+    const sizeProbe = utf8ToBytes(plaintextMessage);
+    const messageBytes = sizeProbe.length;
+    zeroize(sizeProbe);
+    if (messageBytes > MAX_SEALED_MESSAGE_BYTES) {
+      throw new HisnError('CAPACITY_EXCEEDED', 'حجم الرسالة بعد ترميز UTF-8 يتجاوز الحد الأقصى 1 MiB.');
+    }
     return this.storage.withLock(async () => {
       const state = await this.ensureStateUnlocked();
       const normRecipient = normalizeUsername(recipientUsername);
@@ -1839,9 +1855,24 @@ export class HisnCore {
     totpCode?: string,
     options?: AuthorizationContext & { deviceProof?: DeviceProof },
   ): Promise<string> {
-    if (!bundle || bundle.schema !== 'hisn-pq-sealed/v1') {
-      throw new HisnError('CRYPTO_INTEGRITY', 'صيغة الرسالة المختومة غير صالحة.');
+    if (
+      !bundle ||
+      bundle.schema !== 'hisn-pq-sealed/v1' ||
+      typeof bundle.recipientId !== 'string' ||
+      !UUID_V4_PATTERN.test(bundle.recipientId) ||
+      typeof bundle.ephemeralX25519Public !== 'string' ||
+      bundle.ephemeralX25519Public.length !== 43 ||
+      !BASE64URL_PATTERN.test(bundle.ephemeralX25519Public) ||
+      typeof bundle.mlKem1024Ciphertext !== 'string' ||
+      bundle.mlKem1024Ciphertext.length !== Math.ceil(CRYPTO_KEY_LENGTHS.mlKem1024Ciphertext * 4 / 3) ||
+      !BASE64URL_PATTERN.test(bundle.mlKem1024Ciphertext) ||
+      !bundle.envelope ||
+      typeof bundle.envelope.ct !== 'string' ||
+      bundle.envelope.ct.length > MAX_SEALED_CIPHERTEXT_BASE64_CHARS
+    ) {
+      throw new HisnError('CRYPTO_INTEGRITY', 'صيغة الرسالة المختومة أو أحجام مكوناتها غير صالحة.');
     }
+    validateCipherEnvelopeShape(bundle.envelope, 'غلاف الرسالة المختومة');
     return this.storage.withLock(async () => {
       const state = await this.ensureStateUnlocked();
       const unlocked = await this.authenticateAndUnlock(
@@ -2224,52 +2255,63 @@ export class HisnCore {
     passphrase: string,
     ownerAuth?: AuthorityCredentials,
   ): Promise<VaultState> {
-    if (!bundle || bundle.schema !== 'hisn-backup/v3' || !bundle.envelope) {
-      throw new HisnError('BACKUP_INVALID', 'ملف النسخة الاحتياطية غير صالح أو غير متوافق مع v3.');
+    if (
+      !bundle ||
+      bundle.schema !== 'hisn-backup/v3' ||
+      typeof bundle.vaultId !== 'string' ||
+      !UUID_V4_PATTERN.test(bundle.vaultId) ||
+      typeof bundle.integritySha512 !== 'string' ||
+      bundle.integritySha512.length !== 86 ||
+      !BASE64URL_PATTERN.test(bundle.integritySha512) ||
+      !bundle.envelope ||
+      typeof bundle.envelope.ct !== 'string' ||
+      bundle.envelope.ct.length > MAX_BACKUP_CIPHERTEXT_BASE64_CHARS ||
+      !bundle.kdf ||
+      typeof bundle.kdf.salt !== 'string' ||
+      bundle.kdf.salt.length !== 43 ||
+      !BASE64URL_PATTERN.test(bundle.kdf.salt)
+    ) {
+      throw new HisnError('BACKUP_INVALID', 'ملف النسخة الاحتياطية غير صالح أو يتجاوز حدود الحجم والبنية المسموحة.');
     }
+    validateCipherEnvelopeShape(bundle.envelope, 'غلاف النسخة الاحتياطية');
 
     return this.storage.withLock(async () => {
       const existing = await this.storage.read();
       let actingOwner: UnlockedAccount | null = null;
-      if (existing && (Object.keys(existing.accounts).length > 0 || existing.rootOwnerId !== null)) {
-        if (!ownerAuth) {
-          throw new HisnError(
-            'FORBIDDEN',
-            'لا يمكن استبدال خزنة قائمة بدون مصادقة المالك الجذري (ownerAuth).',
-          );
-        }
-        actingOwner = await this.authenticateAndUnlock(
-          existing,
-          ownerAuth.username,
-          ownerAuth.password,
-          ownerAuth.totpCode,
-          Date.now(),
-          undefined,
-          { allowAuditRecovery: true },
-        );
-        if (actingOwner.record.id !== existing.rootOwnerId || actingOwner.record.role !== 'owner') {
-          this.disposeUnlocked(actingOwner);
-          throw new HisnError('FORBIDDEN', 'فقط المالك الجذري للخزنة الحالية يمكنه استبدالها بنسخة احتياطية.');
-        }
-      }
-
-      const actualIntegrity = sha512Base64Url(utf8ToBytes(bundle.envelope.ct));
-      if (!constantTimeEqual(utf8ToBytes(actualIntegrity), utf8ToBytes(bundle.integritySha512))) {
-        this.disposeUnlocked(actingOwner);
-        throw new HisnError('CRYPTO_INTEGRITY', 'فشل فحص سلامة SHA-512 للنسخة الاحتياطية (قد تكون معدّلة).');
-      }
-
-      try {
-        assertValidKdfParams(bundle.kdf);
-      } catch (err) {
-        this.disposeUnlocked(actingOwner);
-        throw err;
-      }
-
-      const salt = base64UrlToBytes(bundle.kdf.salt);
-      const derived = await derivePasswordKeys(passphrase, salt, bundle.kdf, `backup:${bundle.vaultId}`);
+      let salt: Uint8Array | null = null;
+      let derived: Awaited<ReturnType<typeof derivePasswordKeys>> | null = null;
       let plaintext: Uint8Array | null = null;
+
       try {
+        if (existing && (Object.keys(existing.accounts).length > 0 || existing.rootOwnerId !== null)) {
+          if (!ownerAuth) {
+            throw new HisnError(
+              'FORBIDDEN',
+              'لا يمكن استبدال خزنة قائمة بدون مصادقة المالك الجذري (ownerAuth).',
+            );
+          }
+          actingOwner = await this.authenticateAndUnlock(
+            existing,
+            ownerAuth.username,
+            ownerAuth.password,
+            ownerAuth.totpCode,
+            Date.now(),
+            undefined,
+            { allowAuditRecovery: true },
+          );
+          if (actingOwner.record.id !== existing.rootOwnerId || actingOwner.record.role !== 'owner') {
+            throw new HisnError('FORBIDDEN', 'فقط المالك الجذري للخزنة الحالية يمكنه استبدالها بنسخة احتياطية.');
+          }
+        }
+
+        assertValidKdfParams(bundle.kdf);
+        const actualIntegrity = sha512Base64Url(utf8ToBytes(bundle.envelope.ct));
+        if (!constantTimeEqual(utf8ToBytes(actualIntegrity), utf8ToBytes(bundle.integritySha512))) {
+          throw new HisnError('CRYPTO_INTEGRITY', 'فشل فحص سلامة SHA-512 للنسخة الاحتياطية (قد تكون معدّلة).');
+        }
+
+        salt = base64UrlToBytes(bundle.kdf.salt);
+        derived = await derivePasswordKeys(passphrase, salt, bundle.kdf, `backup:${bundle.vaultId}`);
         plaintext = decryptEnvelope(bundle.envelope, derived, `backup:${bundle.vaultId}`);
         const restored: unknown = JSON.parse(bytesToUtf8(plaintext));
         validateVaultStateSchema(restored);
@@ -2331,7 +2373,7 @@ export class HisnCore {
         throw new HisnError('BACKUP_INVALID', 'عبارة المرور غير صحيحة أو النسخة الاحتياطية تالفة.');
       } finally {
         this.disposeUnlocked(actingOwner);
-        zeroize(salt, plaintext, derived.aesSivKey, derived.xchachaKey, derived.authVerifier);
+        zeroize(salt, plaintext, derived?.aesSivKey, derived?.xchachaKey, derived?.authVerifier);
       }
     });
   }
