@@ -8,6 +8,8 @@
 # بعد رفع المستودع على GitHub:
 npm install github:USERNAME/REPO
 
+# يجري بناء dist-lib تلقائياً عبر prepare عند تثبيت مستودع Git
+
 # أو للبناء والتشغيل المحلي من هذا المجلد:
 npm run build:lib
 node dist-lib/cli.js selftest
@@ -33,12 +35,12 @@ node dist-lib/cli.js selftest
 - **`src/core/keys/key-manager.ts` & `src/core/vault/vault-engine.ts`:** تغليف `DEK` والختم/فك الختم الهجين (`X25519 + ML-KEM-1024`).
 - **`src/core/audit/audit-engine.ts` & `src/core/integrity/integrity-engine.ts`:** سلسلة التدقيق الهجينة، تنقيح `JSON/Bearer/PEM` المتكرر وإعادة التنقيح عند التصدير، ومطابقة `TOKEN_REVOKED` مع `revokedTokenIds`.
 - **`src/core/storage/{storage-interface,indexeddb-adapter,file-adapter}.ts`:** محوّلات التخزين مع حد أقصى `16 MiB` (`MAX_VAULT_FILE_BYTES`) قبل القراءة، مع بقاء re-exports متوافقة في `policy.ts` و`audit.ts` و`storage.ts` و`node-storage.ts`.
-- **`src/core/sdk.ts` (`Hisn.create()`):** واجهة SDK موحّدة لا تعيد كائن `HisnCore` الداخلي؛ تعرض `accounts`، `sessions`، `devices.challenge/register/revoke`، `approvals`، `permissions`، `totp`، `vault`، `recovery`، `backup`، `audit`، و`integrity`.
+- **`src/core/sdk.ts` (`Hisn.create()`):** واجهة SDK موحّدة لا تعيد كائن `HisnCore` الداخلي؛ تعرض `accounts`، `sessions`، `devices.challenge/register/revoke`، `approvals`، `permissions`، `totp`، `vault.getSecret/getSecrets/setSecret/deleteSecret`، `recovery`، `backup`، `audit`، و`integrity`.
 
 ## تغييرات التحصين في `0.4.0` (`hisn-vault/v3`)
 
 - **منع تزوير `MFA` و`deviceId`:** تُوقَّع `claims.mfa` و`claims.deviceId` داخل رمز الجلسة الهجين؛ ويصدر النظام تحدياً عشوائياً أحادي الاستخدام لمدة 120 ثانية، مرتبطاً بالخزنة والحساب والجهاز، ولا تُقبل إعادة استخدامه. التحديات محفوظة بذاكرة مثيل النواة، لذا يلزم طلب تحدٍ جديد بعد إعادة تشغيل التطبيق.
-- **فرض الصلاحيات داخل النواة:** تُشتق موارد وأفعال عمليات الأسرار وفك الختم من العملية الفعلية داخل النواة؛ ولا تُقبل قيم `resource/action` التي يرسلها المستدعي كبديل عن المورد المستهدف. كما يمنع محرك السياسات تجاوز نطاق `ABAC` عبر الرجوع إلى `RBAC` على مورد خارج النطاق.
+- **فرض الصلاحيات داخل النواة:** تُشتق موارد وأفعال عمليات الأسرار وفك الختم من العملية الفعلية داخل النواة؛ ولا تُقبل قيم `resource/action` التي يرسلها المستدعي كبديل عن المورد المستهدف. كما يمنع محرك السياسات تجاوز نطاق `ABAC` عبر الرجوع إلى `RBAC` على مورد خارج النطاق. توفر `vault.getSecret(key)` قراءة مفتاح واحد بسياسة مستقلة، بينما تبقى `vault.getSecrets()` عملية قراءة شاملة ذات صلاحية ونطاق منفصلين.
 - **ترتيب تقييم السياسات (4 خطوات):** (1) المنع الصريح `deny` يغلب كل شيء ← (2) قواعد `allow` المستهدِفة (ABAC) إن وُجدت تمنع التراجع إلى `RBAC` إذا فشلت شروط `deviceIds` أو `requireMfa` ← (3) تراجع `RBAC` فقط عند عدم وجود قاعدة مستهدِفة ← (4) المنع الافتراضي (**Default Deny**).
 - **موافقة المالك أحادية الاستخدام (`PENDING_OWNER_APPROVAL`):** تُستهلك فقط داخل عملية خزنة تمتلك مفاتيح الحساب الخاصة لتوقيع حدث `OWNER_APPROVAL_USED`؛ ويُتحقق من سلسلة سجل التدقيق الموقّعة لمنع إعادة الموافقة عند حذف سجل `usedApprovalIds`. لا يستهلك `verifyToken` الموافقة لأنه ليس مسار تنفيذ.
 - **إبطال رموز الجلسة الموقّع وسياسة عدم الطرد (`CAPACITY_EXCEEDED`):** تتطلب `revokeToken(token, signerAuth)` مصادقة صاحب الجلسة أو المالك الجذري لتوقيع `TOKEN_REVOKED` وتحديث `auditCheckpoint`؛ ولا تُحذف الرموز غير المنتهية إطلاقاً عند الامتلاء بل تفشل العملية بـ `CAPACITY_EXCEEDED`. يتحقق `IntegrityEngine` من تطابق أحداث `TOKEN_REVOKED` مع `state.revokedTokenIds`.
@@ -46,7 +48,7 @@ node dist-lib/cli.js selftest
 - **تنقيح سجل التدقيق المتقدم:** تنقيح متكرر لكائنات JSON وحقول الأسرار و`Bearer` ومفاتيح `PEM` و`hisn1.*` و`eyJ*` و`HISN-*`، مع إعادة التنقيح عند تصدير تقرير التدقيق (`buildAuditExportReport()`).
 - **تخزين IndexedDB وFileStorageAdapter:** ينتظر `IndexedDbStorageAdapter` اكتمال المعاملة (`tx.oncomplete`) ويدعم Web Locks API عند توفرها؛ ويفرض `FileStorageAdapter` احتواء `realpath`، وحدّ `16 MiB`، وقفل PID حي مع `fsync()` للمجلد الأب.
 
-## أمثلة CLI والاختبارات الأمنية واختبارات تكامل Node
+## أمثلة CLI والاختبارات (42 اختباراً أمنياً) واختبارات تكامل Node
 
 ```bash
 npm test
@@ -93,6 +95,9 @@ const { sessionToken } = await hisn.accounts.register({
 
 // يفحص التوقيع الهجين، المانيفست، وسياسات ABAC/MFA/device:
 const verified = await hisn.sessions.verify(sessionToken, 'accounts:admin');
+// قراءة سر واحد مع تفويض ABAC على المفتاح نفسه:
+const apiKey = await hisn.vault.getSecret('admin', process.env.HISN_PW!, 'api_key');
+
 // إبطال موقّع يحدّث auditCheckpoint:
 await hisn.sessions.revoke(sessionToken, {
   username: 'admin',

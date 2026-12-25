@@ -1,6 +1,8 @@
 /**
  * @license
  * SPDX-License-Identifier: MIT
+ *
+ * Executes 42 cryptographic and adversarial security self-tests.
  */
 
 import { ed25519 } from '@noble/curves/ed25519.js';
@@ -1700,6 +1702,51 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
     assert(rejected, 'قُبل tokenVersion قديم رغم وجود مرساة موقّعة أحدث!');
     return 'رُفض إرجاع إصدار الجلسات لأن سجل التدقيق يثبت القيمة الأحدث.';
   }));
+
+  // 42. Key-scoped ABAC reads prevent one-key access from escalating to bulk vault export.
+  results.push(await runOne(
+    'abac-key-scoped-secret-read',
+    'تقييد قراءة الأسرار على مستوى المفتاح ومنع القراءة الشاملة',
+    'أمان P0',
+    async () => {
+      const mem = new MemoryStorageAdapter();
+      const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+      const pw = 'Key!Scoped#Read2026';
+      await c.register({ username: 'read_scope', password: pw });
+      await c.setSecret('read_scope', pw, 'allowed', 'allowed-value');
+      await c.setSecret('read_scope', pw, 'restricted', 'restricted-value');
+
+      c.addPolicy({
+        id: 'one-secret-only',
+        effect: 'allow',
+        roles: ['owner'],
+        permissions: ['vault:read'],
+        resources: ['secret:allowed'],
+        actions: ['read'],
+      });
+
+      const permitted = await c.getSecret('read_scope', pw, 'allowed');
+      assert(permitted === 'allowed-value', 'لم تسمح السياسة بقراءة المفتاح المحدد المسموح.');
+
+      let restrictedDenied = false;
+      try {
+        await c.getSecret('read_scope', pw, 'restricted');
+      } catch (e) {
+        restrictedDenied = (e as HisnError).code === 'FORBIDDEN';
+      }
+      assert(restrictedDenied, 'تمكن الحساب من قراءة سر خارج نطاق ABAC المحدد.');
+
+      let bulkDenied = false;
+      try {
+        await c.getSecrets('read_scope', pw);
+      } catch (e) {
+        bulkDenied = (e as HisnError).code === 'FORBIDDEN';
+      }
+      assert(bulkDenied, 'تمكن الحساب من تصدير جميع الأسرار رغم سياسة المفتاح الواحد.');
+
+      return 'سمحت النواة بمفتاح واحد فقط ورفضت المفتاح المحظور وقراءة الخزنة الشاملة.';
+    },
+  ));
 
   return results;
 }

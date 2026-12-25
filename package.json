@@ -29,6 +29,7 @@
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "build:lib": "tsc -p tsconfig.lib.json && chmod +x dist-lib/cli.js",
+    "prepare": "npm run build:lib",
     "test": "npm run build:lib && node dist-lib/cli.js selftest && node tests/integration.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-lib server.js",
