@@ -28,7 +28,13 @@ export declare class FileStorageAdapter implements StorageAdapter {
     private inProcessChain;
     constructor(targetPath: string, optionsOrBaseDir?: FileStorageOptions | string);
     getAllowedBaseDir(): string;
+    /**
+     * Verifies that the real filesystem path (resolving any intermediate symlinks)
+     * stays strictly confined inside the real path of `this.baseDir`.
+     */
+    private assertRealPathConfined;
     private ensureParentDir;
+    private syncParentDir;
     private readLockMeta;
     private tryBreakDeadLock;
     private acquireLock;

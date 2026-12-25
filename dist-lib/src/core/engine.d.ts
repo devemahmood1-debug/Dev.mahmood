@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: MIT
  */
 import { AccountRole, AccountSummary, AuditEntry, AuditVerificationResult, BackupBundle, CipherSuiteId, KdfProfileId, LoginResult, Permission, RegisterResult, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter, VaultIntegrityResult, VaultState, VerifiedSession } from './types.ts';
+import { AuditExportReport } from './audit.ts';
+import { SecurityHealthReport } from './health.ts';
+import { AbacPolicy, AccessDecision, PolicyEngine } from './policy.ts';
 export interface HisnCoreOptions {
     storage: StorageAdapter;
     defaultKdfProfile?: KdfProfileId;
@@ -53,6 +56,7 @@ export declare class HisnCore {
     private readonly minPasswordLength;
     private readonly expectedRootFingerprint;
     private readonly minManifestVersion;
+    readonly policy: PolicyEngine;
     constructor(options: HisnCoreOptions);
     isInitialized(): Promise<boolean>;
     private createInitialState;
@@ -63,7 +67,6 @@ export declare class HisnCore {
     private ensureStateUnlocked;
     private getAccountByUsername;
     private getAccountById;
-    private getKnownSigningKeys;
     private verifyRootPin;
     private createSelfCertificate;
     private verifySelfCertificate;
@@ -96,6 +99,21 @@ export declare class HisnCore {
     }>;
     login(input: LoginInput): Promise<LoginResult>;
     verifyToken(token: string, requiredPermission?: Permission): Promise<VerifiedSession>;
+    /**
+     * Evaluates RBAC + ABAC authorization policy (strict Default Deny) against a verified session token.
+     */
+    checkPermission(token: string, permission: string, context?: {
+        resource?: string;
+        action?: string;
+        deviceId?: string;
+        mfaAuthenticated?: boolean;
+    }): Promise<AccessDecision>;
+    addPolicy(policy: AbacPolicy): void;
+    removePolicy(policyId: string): boolean;
+    /**
+     * P0 FIX: Verifies token format, strict claims schema, account identity, and BOTH hybrid signatures
+     * BEFORE adding `jti` to `revokedTokenIds`. Also prunes expired entries and caps list size.
+     */
     revokeToken(token: string): Promise<void>;
     listAccounts(): Promise<AccountSummary[]>;
     getVaultSummary(): Promise<{
@@ -111,6 +129,37 @@ export declare class HisnCore {
         auditCount: number;
         revokedTokenCount: number;
     }>;
+    /**
+     * Secret-free diagnostics summary (replaces unsafe direct state inspection in UI/host apps).
+     */
+    getDiagnostics(): Promise<{
+        vaultId: string;
+        schema: "hisn-vault/v3";
+        createdAt: string;
+        updatedAt: string;
+        defaultKdfProfile: KdfProfileId;
+        defaultCipherSuite: CipherSuiteId;
+        rootFingerprint: string | null;
+        manifestVersion: number | null;
+        accountCount: number;
+        auditCount: number;
+        revokedTokenCount: number;
+        integrity: VaultIntegrityResult;
+        policyCount: number;
+    }>;
+    /**
+     * Produces a secret-free Security Health Report suitable for UI dashboards or export.
+     */
+    getSecurityHealthReport(externalCheckpoint?: SignedAuditCheckpoint): Promise<SecurityHealthReport>;
+    /**
+     * Runs a non-destructive tamper-detection simulation on an isolated in-memory copy of the audit log.
+     */
+    simulateAuditTamper(): Promise<AuditVerificationResult>;
+    exportAuditReport(externalCheckpoint?: SignedAuditCheckpoint): Promise<AuditExportReport | null>;
+    /**
+     * @deprecated Prefer `getDiagnostics()`, `getSecurityHealthReport()`, or `simulateAuditTamper()`
+     * so sensitive key-wrap metadata is never exposed to UI components.
+     */
     getStateSnapshot(): Promise<VaultState>;
     getAuditLog(): Promise<AuditEntry[]>;
     getAuditCheckpoint(): Promise<SignedAuditCheckpoint | null>;

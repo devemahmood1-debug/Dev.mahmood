@@ -65,6 +65,20 @@ import {
   VaultState,
   VerifiedSession,
 } from './types.ts';
+import {
+  AuditExportReport,
+  appendAuditEntry,
+  buildAuditExportReport,
+  verifyAuditLogState,
+} from './audit.ts';
+import { SecurityHealthReport, buildSecurityHealthReport } from './health.ts';
+import { AbacPolicy, AccessDecision, PolicyEngine } from './policy.ts';
+import {
+  pruneRevokedTokens,
+  validateSessionClaims,
+  validateTokenFormat,
+  validateVaultStateSchema,
+} from './validation.ts';
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
@@ -74,24 +88,6 @@ const MAX_FAILED_BEFORE_LOCK = 5;
 const BASE_LOCK_SECONDS = 30;
 const MAX_LOCK_SECONDS = 3600;
 const DEFAULT_TOKEN_TTL_SECONDS = 3600;
-
-/**
- * Audit event types that MUST ALWAYS carry a valid hybrid signature (Ed25519 + ML-DSA-87).
- * Prevents attackers from setting `expectSig: false` and recomputing the SHA-512 hash chain.
- */
-const ALWAYS_SIGNED_AUDIT_TYPES = new Set<AuditEventType>([
-  'ACCOUNT_REGISTER',
-  'LOGIN_SUCCESS',
-  'PASSWORD_CHANGED',
-  'ACCOUNT_RECOVERED',
-  'ROLE_CHANGED',
-  'SECRET_UPDATED',
-  'SECRET_DELETED',
-  'TOTP_ENABLED',
-  'TOTP_DISABLED',
-  'PQ_MESSAGE_UNSEALED',
-  'ACCOUNT_DELETED',
-]);
 
 export interface HisnCoreOptions {
   storage: StorageAdapter;
@@ -182,19 +178,6 @@ function publicKeysEqual(a: AccountPublicKeys, b: AccountPublicKeys): boolean {
   );
 }
 
-function canonicalAuditContent(entry: Omit<AuditEntry, 'hash' | 'ed25519Sig' | 'mlDsa87Sig'>): Uint8Array {
-  return utf8ToBytes(
-    JSON.stringify([
-      entry.index,
-      entry.timestamp,
-      entry.type,
-      entry.actorId ?? '',
-      entry.detail,
-      entry.prevHash,
-      entry.expectSig ? 1 : 0,
-    ]),
-  );
-}
 
 function canonicalManifestContent(m: Omit<SignedVaultManifest, 'ed25519Sig' | 'mlDsa87Sig'>): Uint8Array {
   const sortedKeys = Object.keys(m.accountGrants).sort();
@@ -229,9 +212,6 @@ function canonicalSelfCertContent(c: Omit<AccountSelfCertificate, 'ed25519Sig' |
   );
 }
 
-function canonicalCheckpointContent(cp: Omit<SignedAuditCheckpoint, 'ed25519Sig' | 'mlDsa87Sig'>): Uint8Array {
-  return utf8ToBytes(JSON.stringify([cp.index, cp.length, cp.headHash, cp.signedCount, cp.signerId, cp.timestamp]));
-}
 
 function dekWrapAad(accountId: string, purpose: 'password' | 'recovery'): string {
   return `dek-wrap:${accountId}:${purpose}`;
@@ -264,13 +244,6 @@ function toSummary(record: AccountRecord): AccountSummary {
   };
 }
 
-function pruneRevokedTokens(state: VaultState, nowSec: number): void {
-  for (const [jti, exp] of Object.entries(state.revokedTokenIds)) {
-    if (exp <= nowSec) {
-      delete state.revokedTokenIds[jti];
-    }
-  }
-}
 
 export class HisnCore {
   private readonly storage: StorageAdapter;
@@ -279,6 +252,7 @@ export class HisnCore {
   private readonly minPasswordLength: number;
   private readonly expectedRootFingerprint: string | null;
   private readonly minManifestVersion: number | null;
+  public readonly policy: PolicyEngine = new PolicyEngine();
 
   constructor(options: HisnCoreOptions) {
     this.storage = options.storage;
@@ -351,19 +325,6 @@ export class HisnCore {
     return null;
   }
 
-  private getKnownSigningKeys(
-    state: VaultState,
-    accountId: string,
-  ): { ed25519: string; mlDsa87: string } | null {
-    const active = this.getAccountById(state, accountId);
-    if (active) {
-      return { ed25519: active.publicKeys.ed25519, mlDsa87: active.publicKeys.mlDsa87 };
-    }
-    if (Object.hasOwn(state.archivedPublicKeys, accountId)) {
-      return state.archivedPublicKeys[accountId];
-    }
-    return null;
-  }
 
   private verifyRootPin(state: VaultState): { rootFp: string | null; pinnedMatch: boolean | null } {
     if (!state.rootOwnerPublicKeys) {
@@ -585,47 +546,7 @@ export class HisnCore {
     detail: string,
     signer?: { ed25519Secret: Uint8Array; mlDsa87Secret: Uint8Array },
   ): AuditEntry {
-    const prev = state.auditLog.length > 0 ? state.auditLog[state.auditLog.length - 1] : null;
-    const expectSig = Boolean(signer) || ALWAYS_SIGNED_AUDIT_TYPES.has(type);
-    const base = {
-      index: state.auditLog.length,
-      timestamp: new Date().toISOString(),
-      type,
-      actorId,
-      detail: detail.slice(0, 256),
-      prevHash: prev ? prev.hash : 'GENESIS',
-      expectSig,
-    };
-    const hash = sha512Base64Url(canonicalAuditContent(base));
-    const entry: AuditEntry = { ...base, hash };
-
-    if (signer) {
-      const sigs = hybridSign(utf8ToBytes(hash), signer.ed25519Secret, signer.mlDsa87Secret);
-      entry.ed25519Sig = bytesToBase64Url(sigs.ed25519Sig);
-      entry.mlDsa87Sig = bytesToBase64Url(sigs.mlDsa87Sig);
-
-      if (actorId) {
-        const signedCount = state.auditLog.filter((e) => e.expectSig && e.ed25519Sig && e.mlDsa87Sig).length + 1;
-        const cpBase: Omit<SignedAuditCheckpoint, 'ed25519Sig' | 'mlDsa87Sig'> = {
-          index: entry.index,
-          length: state.auditLog.length + 1,
-          headHash: entry.hash,
-          signedCount,
-          signerId: actorId,
-          timestamp: entry.timestamp,
-        };
-        const cpSigs = hybridSign(canonicalCheckpointContent(cpBase), signer.ed25519Secret, signer.mlDsa87Secret);
-        state.auditCheckpoint = {
-          ...cpBase,
-          ed25519Sig: bytesToBase64Url(cpSigs.ed25519Sig),
-          mlDsa87Sig: bytesToBase64Url(cpSigs.mlDsa87Sig),
-        };
-      }
-    }
-
-    state.auditLog.push(entry);
-    state.updatedAt = base.timestamp;
-    return entry;
+    return appendAuditEntry(state, type, actorId, detail, signer);
   }
 
   private async buildPasswordWrap(
@@ -1116,7 +1037,7 @@ export class HisnCore {
     return this.storage.withLock(async () => {
       const state = await this.ensureStateUnlocked();
       const nowMs = Date.now();
-      pruneRevokedTokens(state, Math.floor(nowMs / 1000));
+      pruneRevokedTokens(state.revokedTokenIds, Math.floor(nowMs / 1000));
 
       const unlocked = await this.authenticateAndUnlock(
         state,
@@ -1150,38 +1071,25 @@ export class HisnCore {
     if (!state) {
       throw new HisnError('TOKEN_INVALID', 'الخزنة غير مهيّأة.');
     }
-    if (typeof token !== 'string') {
-      throw new HisnError('TOKEN_INVALID', 'رمز الجلسة غير صالح.');
-    }
-    const parts = token.trim().split('.');
-    if (parts.length !== 4 || parts[0] !== 'hisn1') {
-      throw new HisnError('TOKEN_INVALID', 'صيغة رمز الجلسة غير صالحة.');
-    }
-    const [, bodyB64, edSigB64, pqSigB64] = parts;
+    const [, bodyB64, edSigB64, pqSigB64] = validateTokenFormat(token);
 
-    let claims: SessionClaims;
+    let rawClaims: unknown;
     try {
-      claims = JSON.parse(bytesToUtf8(base64UrlToBytes(bodyB64))) as SessionClaims;
+      rawClaims = JSON.parse(bytesToUtf8(base64UrlToBytes(bodyB64)));
     } catch {
       throw new HisnError('TOKEN_INVALID', 'محتوى رمز الجلسة تالف.');
     }
 
-    if (!claims || claims.v !== 1 || claims.iss !== state.vaultId) {
-      throw new HisnError('TOKEN_INVALID', 'رمز الجلسة لا يخص هذه الخزنة.');
-    }
-
     const nowSec = Math.floor(Date.now() / 1000);
-    if (claims.exp <= nowSec || claims.iat > nowSec + 60) {
-      throw new HisnError('TOKEN_INVALID', 'انتهت صلاحية رمز الجلسة.');
-    }
+    const claims = validateSessionClaims(rawClaims, state.vaultId, nowSec);
 
     if (Object.hasOwn(state.revokedTokenIds, claims.jti)) {
       throw new HisnError('TOKEN_INVALID', 'تم إلغاء رمز الجلسة هذا.');
     }
 
     const record = this.getAccountById(state, claims.sub);
-    if (!record) {
-      throw new HisnError('TOKEN_INVALID', 'الحساب المرتبط برمز الجلسة غير موجود.');
+    if (!record || record.username !== claims.username) {
+      throw new HisnError('TOKEN_INVALID', 'الحساب المرتبط برمز الجلسة غير موجود أو غير متطابق.');
     }
     if (claims.tokenVersion !== record.tokenVersion) {
       throw new HisnError('TOKEN_INVALID', 'تم إبطال الجلسة بعد تغيير كلمة المرور أو الصلاحيات.');
@@ -1218,14 +1126,76 @@ export class HisnCore {
     };
   }
 
+  /**
+   * Evaluates RBAC + ABAC authorization policy (strict Default Deny) against a verified session token.
+   */
+  async checkPermission(
+    token: string,
+    permission: string,
+    context?: { resource?: string; action?: string; deviceId?: string; mfaAuthenticated?: boolean },
+  ): Promise<AccessDecision> {
+    const verified = await this.verifyToken(token);
+    return this.policy.evaluate({
+      accountId: verified.account.id,
+      username: verified.account.username,
+      role: verified.account.role,
+      permission,
+      resource: context?.resource,
+      action: context?.action,
+      deviceId: context?.deviceId,
+      mfaAuthenticated: context?.mfaAuthenticated,
+    });
+  }
+
+  addPolicy(policy: AbacPolicy): void {
+    this.policy.addPolicy(policy);
+  }
+
+  removePolicy(policyId: string): boolean {
+    return this.policy.removePolicy(policyId);
+  }
+
+  /**
+   * P0 FIX: Verifies token format, strict claims schema, account identity, and BOTH hybrid signatures
+   * BEFORE adding `jti` to `revokedTokenIds`. Also prunes expired entries and caps list size.
+   */
   async revokeToken(token: string): Promise<void> {
     await this.storage.withLock(async () => {
-      const state = await this.ensureStateUnlocked();
-      const parts = token.trim().split('.');
-      if (parts.length !== 4 || parts[0] !== 'hisn1') {
-        throw new HisnError('TOKEN_INVALID', 'رمز الجلسة غير صالح.');
+      const state = await this.storage.read();
+      if (!state) {
+        throw new HisnError('TOKEN_INVALID', 'الخزنة غير مهيّأة.');
       }
-      const claims = JSON.parse(bytesToUtf8(base64UrlToBytes(parts[1]))) as SessionClaims;
+      const [, bodyB64, edSigB64, pqSigB64] = validateTokenFormat(token);
+
+      let rawClaims: unknown;
+      try {
+        rawClaims = JSON.parse(bytesToUtf8(base64UrlToBytes(bodyB64)));
+      } catch {
+        throw new HisnError('TOKEN_INVALID', 'محتوى رمز الجلسة تالف.');
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const claims = validateSessionClaims(rawClaims, state.vaultId, nowSec, { allowExpired: false });
+
+      const record = this.getAccountById(state, claims.sub);
+      if (!record || record.username !== claims.username) {
+        throw new HisnError('TOKEN_INVALID', 'الحساب المرتبط برمز الجلسة غير موجود أو غير متطابق.');
+      }
+      this.assertAccountIdentityValid(state, record);
+
+      const signingInput = utf8ToBytes(`hisn1.${bodyB64}`);
+      const verified = hybridVerify(
+        signingInput,
+        base64UrlToBytes(edSigB64),
+        base64UrlToBytes(pqSigB64),
+        base64UrlToBytes(record.publicKeys.ed25519),
+        base64UrlToBytes(record.publicKeys.mlDsa87),
+      );
+      if (!verified.ed25519 || !verified.mlDsa87) {
+        throw new HisnError('TOKEN_INVALID', 'لا يمكن إلغاء رمز جلسة بتوقيع هجين غير صالح.');
+      }
+
+      pruneRevokedTokens(state.revokedTokenIds, nowSec);
       state.revokedTokenIds[claims.jti] = claims.exp;
       this.appendAudit(state, 'TOKEN_REVOKED', claims.sub, `jti=${claims.jti.slice(0, 8)}`);
       await this.storage.write(state);
@@ -1241,25 +1211,72 @@ export class HisnCore {
   }
 
   async getVaultSummary() {
-    const state = await this.ensureStateUnlocked();
-    const pin = this.verifyRootPin(state);
+    return this.storage.withLock(async () => {
+      const state = await this.ensureStateUnlocked();
+      const pin = this.verifyRootPin(state);
+      return {
+        vaultId: state.vaultId,
+        schema: state.schema,
+        createdAt: state.createdAt,
+        updatedAt: state.updatedAt,
+        defaultKdfProfile: state.defaultKdfProfile,
+        defaultCipherSuite: state.defaultCipherSuite,
+        rootFingerprint: pin.rootFp,
+        manifestVersion: state.manifest?.version ?? null,
+        accountCount: Object.keys(state.accounts).length,
+        auditCount: state.auditLog.length,
+        revokedTokenCount: Object.keys(state.revokedTokenIds).length,
+      };
+    });
+  }
+
+  /**
+   * Secret-free diagnostics summary (replaces unsafe direct state inspection in UI/host apps).
+   */
+  async getDiagnostics() {
+    const summary = await this.getVaultSummary();
+    const integrity = await this.verifyVaultIntegrity();
     return {
-      vaultId: state.vaultId,
-      schema: state.schema,
-      createdAt: state.createdAt,
-      updatedAt: state.updatedAt,
-      defaultKdfProfile: state.defaultKdfProfile,
-      defaultCipherSuite: state.defaultCipherSuite,
-      rootFingerprint: pin.rootFp,
-      manifestVersion: state.manifest?.version ?? null,
-      accountCount: Object.keys(state.accounts).length,
-      auditCount: state.auditLog.length,
-      revokedTokenCount: Object.keys(state.revokedTokenIds).length,
+      ...summary,
+      integrity,
+      policyCount: this.policy.listPolicies().length,
     };
   }
 
+  /**
+   * Produces a secret-free Security Health Report suitable for UI dashboards or export.
+   */
+  async getSecurityHealthReport(externalCheckpoint?: SignedAuditCheckpoint): Promise<SecurityHealthReport> {
+    const state = await this.storage.read();
+    const integrity = await this.verifyVaultIntegrity(externalCheckpoint);
+    return buildSecurityHealthReport(state, integrity);
+  }
+
+  /**
+   * Runs a non-destructive tamper-detection simulation on an isolated in-memory copy of the audit log.
+   */
+  async simulateAuditTamper(): Promise<AuditVerificationResult> {
+    const state = await this.storage.read();
+    if (!state || state.auditLog.length === 0) {
+      return verifyAuditLogState(state);
+    }
+    const clone = JSON.parse(JSON.stringify(state)) as VaultState;
+    clone.auditLog[0].detail = 'SIMULATED_ATTACKER_EDIT';
+    return verifyAuditLogState(clone);
+  }
+
+  async exportAuditReport(externalCheckpoint?: SignedAuditCheckpoint): Promise<AuditExportReport | null> {
+    const state = await this.storage.read();
+    if (!state) return null;
+    return buildAuditExportReport(state, externalCheckpoint);
+  }
+
+  /**
+   * @deprecated Prefer `getDiagnostics()`, `getSecurityHealthReport()`, or `simulateAuditTamper()`
+   * so sensitive key-wrap metadata is never exposed to UI components.
+   */
   async getStateSnapshot(): Promise<VaultState> {
-    return this.ensureStateUnlocked();
+    return this.storage.withLock(async () => this.ensureStateUnlocked());
   }
 
   async getAuditLog(): Promise<AuditEntry[]> {
@@ -1850,10 +1867,8 @@ export class HisnCore {
       let plaintext: Uint8Array | null = null;
       try {
         plaintext = decryptEnvelope(bundle.envelope, derived, `backup:${bundle.vaultId}`);
-        const restored = JSON.parse(bytesToUtf8(plaintext)) as VaultState;
-        if (!restored || restored.schema !== 'hisn-vault/v3') {
-          throw new HisnError('BACKUP_INVALID', 'بنية الخزنة داخل النسخة الاحتياطية غير صالحة.');
-        }
+        const restored: unknown = JSON.parse(bytesToUtf8(plaintext));
+        validateVaultStateSchema(restored);
         const mCheck = this.verifyManifestInternal(restored);
         if (!mCheck.valid) {
           throw new HisnError('CRYPTO_INTEGRITY', `النسخة الاحتياطية تفشل فحص المانيفست: ${mCheck.reason}`);
@@ -1880,199 +1895,7 @@ export class HisnCore {
    */
   async verifyAuditLog(externalCheckpoint?: SignedAuditCheckpoint): Promise<AuditVerificationResult> {
     const state = await this.storage.read();
-    if (!state) {
-      return {
-        valid: false,
-        totalEntries: 0,
-        signedEntries: 0,
-        checkpointVerified: false,
-        brokenAtIndex: null,
-        reason: 'الخزنة غير مهيّأة.',
-      };
-    }
-
-    let expectedPrev = 'GENESIS';
-    let signedEntries = 0;
-
-    for (let i = 0; i < state.auditLog.length; i++) {
-      const entry = state.auditLog[i];
-      if (entry.index !== i || entry.prevHash !== expectedPrev) {
-        return {
-          valid: false,
-          totalEntries: state.auditLog.length,
-          signedEntries,
-          checkpointVerified: false,
-          brokenAtIndex: i,
-          reason: `انقطاع سلسلة الهاش عند السجل رقم ${i}.`,
-        };
-      }
-      const recomputed = sha512Base64Url(
-        canonicalAuditContent({
-          index: entry.index,
-          timestamp: entry.timestamp,
-          type: entry.type,
-          actorId: entry.actorId,
-          detail: entry.detail,
-          prevHash: entry.prevHash,
-          expectSig: Boolean(entry.expectSig),
-        }),
-      );
-      if (!constantTimeEqual(utf8ToBytes(recomputed), utf8ToBytes(entry.hash))) {
-        return {
-          valid: false,
-          totalEntries: state.auditLog.length,
-          signedEntries,
-          checkpointVerified: false,
-          brokenAtIndex: i,
-          reason: `تم تعديل محتوى السجل رقم ${i} (عدم تطابق SHA-512).`,
-        };
-      }
-
-      const mustBeSigned = Boolean(entry.expectSig) || ALWAYS_SIGNED_AUDIT_TYPES.has(entry.type);
-      if (mustBeSigned) {
-        if (!entry.expectSig || !entry.ed25519Sig || !entry.mlDsa87Sig || !entry.actorId) {
-          return {
-            valid: false,
-            totalEntries: state.auditLog.length,
-            signedEntries,
-            checkpointVerified: false,
-            brokenAtIndex: i,
-            reason: `السجل الحساس رقم ${i} (${entry.type}) يجب أن يحمل توقيعاً هجيناً صالحاً (expectSig + Ed25519 + ML-DSA-87).`,
-          };
-        }
-        const keys = this.getKnownSigningKeys(state, entry.actorId);
-        if (!keys) {
-          return {
-            valid: false,
-            totalEntries: state.auditLog.length,
-            signedEntries,
-            checkpointVerified: false,
-            brokenAtIndex: i,
-            reason: `المفاتيح العامة لموقّع السجل رقم ${i} غير موجودة.`,
-          };
-        }
-        const check = hybridVerify(
-          utf8ToBytes(entry.hash),
-          base64UrlToBytes(entry.ed25519Sig),
-          base64UrlToBytes(entry.mlDsa87Sig),
-          base64UrlToBytes(keys.ed25519),
-          base64UrlToBytes(keys.mlDsa87),
-        );
-        if (!check.ed25519 || !check.mlDsa87) {
-          return {
-            valid: false,
-            totalEntries: state.auditLog.length,
-            signedEntries,
-            checkpointVerified: false,
-            brokenAtIndex: i,
-            reason: `توقيع هجين غير صالح (Ed25519 + ML-DSA-87) عند السجل رقم ${i}.`,
-          };
-        }
-        signedEntries += 1;
-      }
-
-      expectedPrev = entry.hash;
-    }
-
-    // Missing auditCheckpoint in any populated vault (or one with signed events) MUST FAIL!
-    const requiresCheckpoint =
-      Object.keys(state.accounts).length > 0 || state.rootOwnerId !== null || signedEntries > 0;
-    if (requiresCheckpoint && !state.auditCheckpoint) {
-      return {
-        valid: false,
-        totalEntries: state.auditLog.length,
-        signedEntries,
-        checkpointVerified: false,
-        brokenAtIndex: 0,
-        reason: 'نقطة التثبيت الموقّعة (auditCheckpoint) مفقودة — يُرفض السجل لمنع التزوير.',
-      };
-    }
-
-    const checkpointsToVerify: SignedAuditCheckpoint[] = [];
-    if (state.auditCheckpoint) checkpointsToVerify.push(state.auditCheckpoint);
-    if (externalCheckpoint) checkpointsToVerify.push(externalCheckpoint);
-
-    let checkpointVerified = false;
-    for (const cp of checkpointsToVerify) {
-      const signerKeys = this.getKnownSigningKeys(state, cp.signerId);
-      if (!signerKeys) {
-        return {
-          valid: false,
-          totalEntries: state.auditLog.length,
-          signedEntries,
-          checkpointVerified: false,
-          brokenAtIndex: cp.index,
-          reason: 'مفاتيح موقّع نقطة التثبيت (Audit Checkpoint) غير موجودة.',
-        };
-      }
-      const cpOk = hybridVerify(
-        canonicalCheckpointContent({
-          index: cp.index,
-          length: cp.length,
-          headHash: cp.headHash,
-          signedCount: cp.signedCount,
-          signerId: cp.signerId,
-          timestamp: cp.timestamp,
-        }),
-        base64UrlToBytes(cp.ed25519Sig),
-        base64UrlToBytes(cp.mlDsa87Sig),
-        base64UrlToBytes(signerKeys.ed25519),
-        base64UrlToBytes(signerKeys.mlDsa87),
-      );
-      if (!cpOk.ed25519 || !cpOk.mlDsa87) {
-        return {
-          valid: false,
-          totalEntries: state.auditLog.length,
-          signedEntries,
-          checkpointVerified: false,
-          brokenAtIndex: cp.index,
-          reason: 'فشل التحقق من التوقيع الهجين لنقطة تثبيت سجل التدقيق.',
-        };
-      }
-      if (state.auditLog.length < cp.length || cp.index >= state.auditLog.length) {
-        return {
-          valid: false,
-          totalEntries: state.auditLog.length,
-          signedEntries,
-          checkpointVerified: false,
-          brokenAtIndex: cp.index,
-          reason: 'تم قصّ أو حذف آخر سجلات التدقيق بعد نقطة التثبيت الموقّعة.',
-        };
-      }
-      if (!constantTimeEqual(utf8ToBytes(state.auditLog[cp.index].hash), utf8ToBytes(cp.headHash))) {
-        return {
-          valid: false,
-          totalEntries: state.auditLog.length,
-          signedEntries,
-          checkpointVerified: false,
-          brokenAtIndex: cp.index,
-          reason: `تمت إعادة كتابة تاريخ السجل قبل السجل رقم ${cp.index}.`,
-        };
-      }
-      const signedUpToCp = state.auditLog
-        .slice(0, cp.index + 1)
-        .filter((e) => e.expectSig && e.ed25519Sig && e.mlDsa87Sig).length;
-      if (signedUpToCp < cp.signedCount) {
-        return {
-          valid: false,
-          totalEntries: state.auditLog.length,
-          signedEntries,
-          checkpointVerified: false,
-          brokenAtIndex: cp.index,
-          reason: 'تم تجريد بعض سجلات التدقيق من تواقيعها مقارنةً بنقطة التثبيت.',
-        };
-      }
-      checkpointVerified = true;
-    }
-
-    return {
-      valid: true,
-      totalEntries: state.auditLog.length,
-      signedEntries,
-      checkpointVerified,
-      brokenAtIndex: null,
-      reason: null,
-    };
+    return verifyAuditLogState(state, externalCheckpoint);
   }
 
   /**

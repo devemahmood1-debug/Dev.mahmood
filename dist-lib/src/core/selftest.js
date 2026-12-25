@@ -2,9 +2,13 @@
  * @license
  * SPDX-License-Identifier: MIT
  */
-import { base64UrlToBytes, bytesToBase64Url, bytesToUtf8, computeTotpCode, decryptEnvelope, encryptEnvelope, generateHybridIdentityKeys, hybridSign, hybridVerify, randomBytes, sha512Base64Url, utf8ToBytes, } from './crypto.js';
+import { redactAuditDetail } from './audit.js';
+import { assertValidKdfParams, base64UrlToBytes, bytesToBase64Url, bytesToUtf8, computeTotpCode, decryptEnvelope, encryptEnvelope, generateHybridIdentityKeys, hybridSign, hybridVerify, randomBytes, sha512Base64Url, utf8ToBytes, } from './crypto.js';
 import { HisnCore } from './engine.js';
+import { PolicyEngine } from './policy.js';
+import { Hisn } from './sdk.js';
 import { MemoryStorageAdapter } from './storage.js';
+import { MAX_REVOKED_TOKENS, pruneRevokedTokens, validateVaultStateSchema } from './validation.js';
 async function runOne(id, nameAr, category, fn) {
     const start = performance.now();
     try {
@@ -635,6 +639,290 @@ export async function runSecuritySelfTests() {
         const integrity = await c.verifyVaultIntegrity();
         assert(integrity.valid && integrity.manifestValid && integrity.auditValid, `فشل فحص النزاهة بعد إعادة التسجيل: ${integrity.issues.join(' | ')}`);
         return `أُزيلت المنحة القديمة (v${delRes.manifestVersion}) وأُعيد تسجيل الاسم مع بقاء المانيفست والتدقيق سليمين.`;
+    }));
+    // 25. revokeToken verifies hybrid signatures & prunes expired/overflowing revocation entries
+    results.push(await runOne('revoke-token-sig-and-prune', 'التحقق من توقيعات الرمز قبل إبطاله وتقليم قائمة الإبطال تلقائياً', 'إدارة الجلسات', async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'R3voke!Verify#Guard2026';
+        const reg = await c.register({ username: 'rania', password: pw });
+        // Forged token with tampered claims MUST be rejected before touching revokedTokenIds
+        const parts = reg.sessionToken.split('.');
+        const forgedClaims = JSON.parse(bytesToUtf8(base64UrlToBytes(parts[1])));
+        forgedClaims.jti = '00000000-0000-4000-8000-000000000001';
+        const forgedToken = `${parts[0]}.${bytesToBase64Url(utf8ToBytes(JSON.stringify(forgedClaims)))}.${parts[2]}.${parts[3]}`;
+        let forgedRejected = false;
+        try {
+            await c.revokeToken(forgedToken);
+        }
+        catch (e) {
+            forgedRejected = e.code === 'TOKEN_INVALID';
+        }
+        assert(forgedRejected, 'قبل revokeToken رمزاً مزوّراً بتوقيع غير صالح!');
+        const snapAfterForge = await mem.read();
+        assert(snapAfterForge !== null && Object.keys(snapAfterForge.revokedTokenIds).length === 0, 'أُضيف jti مزوّر لقائمة الإبطال!');
+        // Cross-vault token MUST be rejected
+        const other = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+        const otherReg = await other.register({ username: 'rania', password: pw });
+        let crossVaultRejected = false;
+        try {
+            await c.revokeToken(otherReg.sessionToken);
+        }
+        catch (e) {
+            crossVaultRejected = e.code === 'TOKEN_INVALID';
+        }
+        assert(crossVaultRejected, 'قبل revokeToken رمزاً من خزنة أخرى!');
+        // Valid token revocation succeeds
+        await c.revokeToken(reg.sessionToken);
+        const snapAfterRevoke = await mem.read();
+        assert(snapAfterRevoke !== null && Object.keys(snapAfterRevoke.revokedTokenIds).length === 1, 'لم يُسجل الإبطال الصحيح!');
+        // Pruning drops expired entries and caps size at MAX_REVOKED_TOKENS
+        const map = { expired: 100 };
+        for (let i = 0; i < MAX_REVOKED_TOKENS + 5; i++) {
+            map[`jti-${i}`] = 10_000 + i;
+        }
+        pruneRevokedTokens(map, 5_000);
+        assert(!('expired' in map), 'لم تُحذف الرموز المنتهية!');
+        assert(Object.keys(map).length <= MAX_REVOKED_TOKENS, 'تجاوزت قائمة الإبطال الحد الأقصى!');
+        return 'رُفض الرمز المزوّر والذي يخص خزنة أخرى، وقُلِّمت القائمة للحد الأقصى.';
+    }));
+    // 26. Strict SessionClaims validation in verifyToken
+    results.push(await runOne('verify-token-strict-claims', 'التحقق الصارم من حجم وبنية وحقول رمز الجلسة في verifyToken', 'إدارة الجلسات', async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const reg = await c.register({ username: 'kareem', password: 'Str1ct!Claims#Guard2026' });
+        const parts = reg.sessionToken.split('.');
+        // Oversized token
+        let oversizedRejected = false;
+        try {
+            await c.verifyToken(`${reg.sessionToken}${'A'.repeat(20_000)}`);
+        }
+        catch (e) {
+            oversizedRejected = e.code === 'TOKEN_INVALID';
+        }
+        assert(oversizedRejected, 'لم يُرفض رمز الجلسة ذو الحجم المفرط!');
+        // Unexpected extra key or username mismatch
+        for (const mutate of [
+            (cl) => {
+                cl.extraEvilField = true;
+            },
+            (cl) => {
+                cl.username = 'otheruser';
+            },
+            (cl) => {
+                cl.jti = 'not-a-uuid';
+            },
+            (cl) => {
+                cl.exp = Number(cl.iat) - 10;
+            },
+        ]) {
+            const cl = JSON.parse(bytesToUtf8(base64UrlToBytes(parts[1])));
+            mutate(cl);
+            const badTok = `${parts[0]}.${bytesToBase64Url(utf8ToBytes(JSON.stringify(cl)))}.${parts[2]}.${parts[3]}`;
+            let rejected = false;
+            try {
+                await c.verifyToken(badTok);
+            }
+            catch (e) {
+                rejected = e.code === 'TOKEN_INVALID';
+            }
+            assert(rejected, 'قبل verifyToken حقلاً غير صالح داخل Claims!');
+        }
+        // Valid token still passes
+        const ok = await c.verifyToken(reg.sessionToken);
+        assert(ok.account.username === 'kareem', 'فشل التحقق من الرمز السليم!');
+        return 'رُفضت الرموز المتضخمة والحقول الإضافية وتطابق الاسم الخاطئ وjti/exp غير الصالحة.';
+    }));
+    // 27. Explicit KDF alg requirement & full VaultState schema validation
+    results.push(await runOne('kdf-alg-and-schema-validation', 'إلزامية alg="argon2id" والتحقق البنيوي الكامل من مخطط الخزنة', 'نزاهة الخزنة', async () => {
+        let missingAlgRejected = false;
+        try {
+            assertValidKdfParams({ m: 65536, t: 3, p: 1 });
+        }
+        catch (e) {
+            missingAlgRejected = e.code === 'CRYPTO_INTEGRITY';
+        }
+        assert(missingAlgRejected, 'قُبلت معاملات KDF بدون alg="argon2id"!');
+        // Reject incomplete schema object
+        let badSchemaRejected = false;
+        try {
+            validateVaultStateSchema({ schema: 'hisn-vault/v3' });
+        }
+        catch (e) {
+            badSchemaRejected = e.code === 'CRYPTO_INTEGRITY';
+        }
+        assert(badSchemaRejected, 'قُبل ملف خزنة ناقص البنية!');
+        // Reject prototype-pollution key and bad public key length
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        await c.register({ username: 'dina', password: 'Sch3ma!Guard#Pass2026' });
+        const validState = JSON.parse(JSON.stringify(await mem.read()));
+        validateVaultStateSchema(validState);
+        const badKeyLen = JSON.parse(JSON.stringify(validState));
+        badKeyLen.accounts.dina.publicKeys.ed25519 = bytesToBase64Url(randomBytes(10));
+        let keyLenRejected = false;
+        try {
+            validateVaultStateSchema(badKeyLen);
+        }
+        catch (e) {
+            keyLenRejected = e.code === 'CRYPTO_INTEGRITY';
+        }
+        assert(keyLenRejected, 'قُبل مفتاح Ed25519 بطول غير صحيح!');
+        const protoPoison = JSON.parse('{"__proto__":{"polluted":true}}');
+        const poisonedState = { ...JSON.parse(JSON.stringify(validState)), accounts: { ...validState.accounts, ...protoPoison } };
+        Object.defineProperty(poisonedState.accounts, '__proto__', { value: {}, enumerable: true, configurable: true });
+        let protoRejected = false;
+        try {
+            validateVaultStateSchema(poisonedState);
+        }
+        catch (e) {
+            protoRejected = e.code === 'CRYPTO_INTEGRITY';
+        }
+        assert(protoRejected, 'لم يُرفض مفتاح __proto__ في مخطط الخزنة!');
+        return 'رُفض غياب alg والمخطط الناقص وطول المفتاح الخاطئ وتلوث __proto__.';
+    }));
+    // 28. PolicyEngine RBAC + ABAC (Default Deny, MFA, deviceId, expiry, deny overrides allow)
+    results.push(await runOne('policy-engine-rbac-abac', 'محرك الصلاحيات الهجين RBAC + ABAC بمبدأ المنع الافتراضي (Default Deny)', 'صلاحيات RBAC', async () => {
+        const pe = new PolicyEngine();
+        // Default Deny for unknown custom permission
+        const deniedDefault = pe.evaluate({
+            accountId: 'acc-1',
+            username: 'user1',
+            role: 'member',
+            permission: 'finance:transfer',
+        });
+        assert(!deniedDefault.allowed, 'فشل المنع الافتراضي لصلاحية غير معرّفة!');
+        // Allow rule requiring MFA + trusted device + owner approval
+        pe.addPolicy({
+            id: 'finance-mfa-device',
+            effect: 'allow',
+            roles: ['member'],
+            permissions: ['finance:*'],
+            resources: ['ledger:*'],
+            deviceIds: ['dev-trusted-1'],
+            requireMfa: true,
+            requireOwnerApproval: true,
+        });
+        // Denied without MFA
+        const noMfa = pe.evaluate({
+            accountId: 'acc-1',
+            username: 'user1',
+            role: 'member',
+            permission: 'finance:transfer',
+            resource: 'ledger:q4',
+            deviceId: 'dev-trusted-1',
+            mfaAuthenticated: false,
+        });
+        assert(!noMfa.allowed, 'سمح بالعملية دون MFA رغم اشتراط السياسة!');
+        // Denied from untrusted device
+        const badDev = pe.evaluate({
+            accountId: 'acc-1',
+            username: 'user1',
+            role: 'member',
+            permission: 'finance:transfer',
+            resource: 'ledger:q4',
+            deviceId: 'dev-unknown',
+            mfaAuthenticated: true,
+        });
+        assert(!badDev.allowed, 'سمح لجهاز غير موثوق!');
+        // Allowed when MFA + device match, flagging requireOwnerApproval
+        const okDecision = pe.evaluate({
+            accountId: 'acc-1',
+            username: 'user1',
+            role: 'member',
+            permission: 'finance:transfer',
+            resource: 'ledger:q4',
+            deviceId: 'dev-trusted-1',
+            mfaAuthenticated: true,
+        });
+        assert(okDecision.allowed && okDecision.requiresOwnerApproval, 'فشل السماح المشروط أو إشارة موافقة المالك!');
+        // Explicit deny overrides allow
+        pe.addPolicy({
+            id: 'block-user1',
+            effect: 'deny',
+            usernames: ['user1'],
+            permissions: ['finance:*'],
+        });
+        const overridden = pe.evaluate({
+            accountId: 'acc-1',
+            username: 'user1',
+            role: 'member',
+            permission: 'finance:transfer',
+            resource: 'ledger:q4',
+            deviceId: 'dev-trusted-1',
+            mfaAuthenticated: true,
+        });
+        assert(!overridden.allowed && overridden.matchedPolicyId === 'block-user1', 'لم يتفوق المنع الصريح على السماح!');
+        // Expired policy ignored
+        pe.removePolicy('block-user1');
+        pe.addPolicy({
+            id: 'expired-allow',
+            effect: 'allow',
+            permissions: ['reports:export'],
+            expiresAt: '2020-01-01T00:00:00.000Z',
+        });
+        const expired = pe.evaluate({
+            accountId: 'acc-1',
+            username: 'user1',
+            role: 'member',
+            permission: 'reports:export',
+            nowMs: Date.parse('2026-06-01T00:00:00.000Z'),
+        });
+        assert(!expired.allowed, 'طُبقت سياسة منتهية الصلاحية!');
+        return 'تحقق المنع الافتراضي وMFA وتقييد الجهاز وانتهاء الصلاحية وأولوية المنع.';
+    }));
+    // 29. AuditEngine privacy redaction strips sensitive values
+    results.push(await runOne('audit-privacy-redaction', 'تنقيح تفاصيل سجل التدقيق لمنع تسريب كلمات المرور والرموز والمفاتيح', 'سجل التدقيق', async () => {
+        const raw = 'user=alice password=SuperSecretPassword!1 secret=myApiKey dek=abcd1234 privateKey=xyz totpSecret=JBSWY3DPEHPK3PXP HISN-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH token=eyJ12345.abc.def.ghi';
+        const redacted = redactAuditDetail(raw);
+        for (const leak of [
+            'SuperSecretPassword!1',
+            'myApiKey',
+            'abcd1234',
+            'JBSWY3DPEHPK3PXP',
+            'HISN-AAAA-BBBB-CCCC',
+            'eyJ12345.abc.def.ghi',
+        ]) {
+            assert(!redacted.includes(leak), `تسربت قيمة حساسة في سجل التدقيق بعد التنقيح: ${leak}`);
+        }
+        assert(redacted.includes('[REDACTED]'), 'لم تُستبدل القيم الحساسة بوسم التنقيح!');
+        return 'أُزيلت كلمات المرور والأسرار ومفاتيح الاسترداد والرموز من نصوص التدقيق.';
+    }));
+    // 30. HISN 2.0 Modular SDK + secret-free SecurityHealthReport + concurrent getVaultSummary
+    results.push(await runOne('hisn2-sdk-health-concurrent', 'واجهة Hisn.create() وتقرير الصحة الخالي من الأسرار وتزامن القراءة', 'منصة HISN 2.0', async () => {
+        const mem = new MemoryStorageAdapter();
+        const [summaryA, summaryB] = await Promise.all([
+            new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' }).getVaultSummary(),
+            new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' }).getVaultSummary(),
+        ]);
+        assert(summaryA.vaultId === summaryB.vaultId, 'نتج معرّفا خزنة مختلفان عند التهيئة المتزامنة!');
+        const hisn = await Hisn.create({
+            storage: mem,
+            security: { kdf: 'interactive' },
+        });
+        const pw = 'H1sn2!Modular#Sdk2026';
+        const reg = await hisn.accounts.register({ username: 'architect', password: pw });
+        await hisn.vault.setSecret('architect', pw, 'db_pass', 'ULTRA_SECRET_DB_VAL_999');
+        const health = await hisn.integrity.healthReport();
+        assert(health.schema === 'hisn-health-report/v1', 'مخطط تقرير الصحة غير صحيح!');
+        assert(health.integrity.auditValid, 'تقرير الصحة أبلغ عن خطأ في سجل تدقيق سليم!');
+        const serializedHealth = JSON.stringify(health);
+        for (const forbidden of [
+            'ULTRA_SECRET_DB_VAL_999',
+            'authVerifier',
+            'passwordWrap',
+            'encryptedPayload',
+            'recoveryWrap',
+            reg.recoveryKey,
+            reg.sessionToken,
+        ]) {
+            assert(!serializedHealth.includes(forbidden), `تسرّب حقل سري في تقرير الصحة: ${forbidden}`);
+        }
+        const sim = await hisn.audit.simulateTamper();
+        assert(!sim.valid, 'فشلت محاكاة كشف التلاعب المعزولة!');
+        const exported = await hisn.audit.exportReport();
+        assert(exported !== null && exported.verification.valid, 'فشل تصدير تقرير التدقيق!');
+        return 'تطابقت التهيئة المتزامنة ونجحت واجهة Hisn.create() دون أي تسريب أسرار.';
     }));
     return results;
 }

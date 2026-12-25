@@ -7,6 +7,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { bytesToHex, randomBytes } from './crypto.ts';
 import { HisnError, StorageAdapter, VaultState } from './types.ts';
+import { validateVaultStateSchema } from './validation.ts';
 
 export interface FileStorageOptions {
   allowedBaseDir?: string;
@@ -78,13 +79,64 @@ export class FileStorageAdapter implements StorageAdapter {
     return this.baseDir;
   }
 
+  /**
+   * Verifies that the real filesystem path (resolving any intermediate symlinks)
+   * stays strictly confined inside the real path of `this.baseDir`.
+   */
+  private async assertRealPathConfined(targetPath: string): Promise<void> {
+    let realBase: string;
+    try {
+      realBase = await fs.realpath(this.baseDir);
+    } catch {
+      realBase = this.baseDir;
+    }
+
+    // Walk up until we find an existing ancestor so we can resolve symlinks even for new files
+    let current = path.resolve(targetPath);
+    const tail: string[] = [];
+    while (true) {
+      try {
+        const realCurrent = await fs.realpath(current);
+        const reconstructed = tail.length > 0 ? path.join(realCurrent, ...tail.reverse()) : realCurrent;
+        if (reconstructed !== realBase && !reconstructed.startsWith(realBase + path.sep)) {
+          throw new HisnError('INVALID_INPUT', 'تم رفض المسار لأنه يخرج خارج المجلد المسموح عبر رابط رمزي (symlink).');
+        }
+        return;
+      } catch (err) {
+        if (err instanceof HisnError) throw err;
+        const parent = path.dirname(current);
+        if (parent === current) {
+          throw new HisnError('INVALID_INPUT', 'تعذر التحقق من أمان مسار ملف الخزنة.');
+        }
+        tail.push(path.basename(current));
+        current = parent;
+      }
+    }
+  }
+
   private async ensureParentDir(): Promise<void> {
+    await this.assertRealPathConfined(this.filePath);
     const dir = path.dirname(this.filePath);
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    await this.assertRealPathConfined(this.filePath);
     try {
       await fs.chmod(dir, 0o700);
     } catch {
       // Non-POSIX filesystems (e.g. Windows)
+    }
+  }
+
+  private async syncParentDir(dir: string): Promise<void> {
+    let dirHandle: fs.FileHandle | null = null;
+    try {
+      dirHandle = await fs.open(dir, 'r');
+      await dirHandle.sync();
+    } catch {
+      // Some filesystems (e.g. Windows or virtual FS) do not support fsync on directories
+    } finally {
+      if (dirHandle) {
+        await dirHandle.close().catch(() => undefined);
+      }
     }
   }
 
@@ -247,12 +299,11 @@ export class FileStorageAdapter implements StorageAdapter {
   }
 
   async read(): Promise<VaultState | null> {
+    await this.assertRealPathConfined(this.filePath);
     try {
       const raw = await fs.readFile(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as VaultState;
-      if (!parsed || parsed.schema !== 'hisn-vault/v3') {
-        throw new HisnError('CRYPTO_INTEGRITY', 'ملف الخزنة تالف أو غير متوافق مع الإصدار v3.');
-      }
+      const parsed: unknown = JSON.parse(raw);
+      validateVaultStateSchema(parsed);
       return parsed;
     } catch (err) {
       const nodeErr = err as NodeJS.ErrnoException;
@@ -271,25 +322,34 @@ export class FileStorageAdapter implements StorageAdapter {
     const tmpPath = path.join(dir, tmpName);
     const payload = JSON.stringify(state, null, 2);
 
-    const handle = await fs.open(tmpPath, 'w', 0o600);
     try {
-      await handle.writeFile(payload, 'utf8');
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+      const handle = await fs.open(tmpPath, 'w', 0o600);
+      try {
+        await handle.writeFile(payload, 'utf8');
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
 
-    await fs.rename(tmpPath, this.filePath);
-    try {
-      await fs.chmod(this.filePath, 0o600);
-    } catch {
-      // Non-POSIX filesystems
+      await this.assertRealPathConfined(this.filePath);
+      await fs.rename(tmpPath, this.filePath);
+      try {
+        await fs.chmod(this.filePath, 0o600);
+      } catch {
+        // Non-POSIX filesystems
+      }
+      await this.syncParentDir(dir);
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => undefined);
+      throw err;
     }
   }
 
   async clear(): Promise<void> {
+    await this.assertRealPathConfined(this.filePath);
     try {
       await fs.unlink(this.filePath);
+      await this.syncParentDir(path.dirname(this.filePath));
     } catch (err) {
       const nodeErr = err as NodeJS.ErrnoException;
       if (!nodeErr || nodeErr.code !== 'ENOENT') throw err;

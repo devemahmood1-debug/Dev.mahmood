@@ -4,9 +4,8 @@
  */
 
 import { useState } from 'react';
-import { ShieldCheck, AlertTriangle } from 'lucide-react';
+import { ShieldCheck, AlertTriangle, Download } from 'lucide-react';
 import { HisnCore } from '../core/engine.ts';
-import { MemoryStorageAdapter } from '../core/storage.ts';
 import { AuditEntry, AuditVerificationResult } from '../core/types.ts';
 
 interface AuditViewProps {
@@ -34,21 +33,41 @@ export function AuditView({ core, entries, auditCheck, onVerified, notify }: Aud
   };
 
   /**
-   * Simulates tampering inside an isolated in-memory clone without altering the real vault.
+   * Simulates tampering inside the engine's isolated in-memory clone without exposing raw vault state.
    */
   const handleSimulateTamper = async () => {
     if (entries.length === 0) return;
     setBusy(true);
     try {
-      const snap = await core.getStateSnapshot();
-      const clone = JSON.parse(JSON.stringify(snap));
-      clone.auditLog[0].detail = 'SIMULATED_ATTACKER_EDIT';
-      const mem = new MemoryStorageAdapter();
-      await mem.write(clone);
-      const tempCore = new HisnCore({ storage: mem });
-      const res = await tempCore.verifyAuditLog();
+      const res = await core.simulateAuditTamper();
       setSimResult(res);
-      notify('ok', 'نجح الفحص في كشف التلاعب المحاكى عند السجل رقم 0 (دون المساس بخزنتك الفعلية).');
+      notify(
+        res.valid ? 'err' : 'ok',
+        res.valid
+          ? 'تحذير: لم يُكشف التلاعب المحاكى!'
+          : 'نجح الفحص في كشف التلاعب المحاكى عند السجل رقم 0 (دون المساس بخزنتك أو كشف بياناتها).',
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportReport = async () => {
+    setBusy(true);
+    try {
+      const report = await core.exportAuditReport();
+      if (!report) {
+        notify('err', 'لا توجد خزنة مهيأة لتصدير تقرير التدقيق.');
+        return;
+      }
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `hisn-audit-report-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify('ok', 'تم تصدير تقرير التدقيق المنقّح من الأسرار بصيغة JSON.');
     } finally {
       setBusy(false);
     }
@@ -81,6 +100,15 @@ export function AuditView({ core, entries, auditCheck, onVerified, notify }: Aud
           >
             <AlertTriangle className="h-4 w-4" />
             <span>محاكاة كشف تلاعب</span>
+          </button>
+          <button
+            type="button"
+            disabled={busy || entries.length === 0}
+            onClick={handleExportReport}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <Download className="h-4 w-4" />
+            <span>تصدير التقرير (JSON)</span>
           </button>
         </div>
       </div>

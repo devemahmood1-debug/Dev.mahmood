@@ -19,8 +19,8 @@ const SNIPPETS: CliSnippet[] = [
     cmd: 'npm install github:USERNAME/REPO',
   },
   {
-    title: '02. تشغيل الاختبارات الأمنية (24 اختباراً)',
-    desc: 'يشمل التشفير المزدوج، حدود Argon2id، حماية TOTP (دون الاعتماد على الحقل الظاهري)، تزوير وإرجاع المانيفست، وحذف/إعادة تسجيل الحسابات.',
+    title: '02. تشغيل الاختبارات الأمنية (30 اختباراً)',
+    desc: 'يشمل التشفير المزدوج، حدود Argon2id الصارمة، فحص المخطط، إبطال الرموز الموقّعة، محرك السياسات ABAC، وتنقيح التدقيق.',
     cmd: 'npm run -s hisn -- selftest',
   },
   {
@@ -53,28 +53,42 @@ const SNIPPETS: CliSnippet[] = [
     desc: 'استبدال خزنة قائمة يتطلب مصادقة المالك الجذري عبر --owner-user و --owner-password-env.',
     cmd: "HISN_BK='Backup#Passphrase!2026' HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- import --in backup.hisn.json --password-env HISN_BK --owner-user admin --owner-password-env HISN_PW --json",
   },
+  {
+    title: '09. استخراج تقرير الصحة الأمنية (خالي من الأسرار)',
+    desc: 'يعيد حالة التدقيق، توزيع KDF، الحسابات المقفلة، استهلاك الإبطال، والتوصيات الأمنية.',
+    cmd: 'npm run -s hisn -- health --json',
+  },
 ];
 
-const SDK_SNIPPET = `import { HisnCore } from 'hisn-auth';
+const SDK_SNIPPET = `import { Hisn } from 'hisn-auth';
 import { FileStorageAdapter } from 'hisn-auth/node';
 
-const auth = new HisnCore({
+const hisn = await Hisn.create({
   storage: new FileStorageAdapter('.hisn-vault/vault.json'),
-  defaultKdfProfile: 'standard',
-  // persist both values outside vault.json to defeat disk-rollback attacks:
-  // expectedRootFingerprint: process.env.HISN_ROOT_FP,
-  // minManifestVersion: Number(process.env.HISN_MIN_MANIFEST_VER),
+  security: {
+    kdf: 'standard',
+    // persist both values outside vault.json to defeat disk-rollback attacks:
+    // expectedRootFingerprint: process.env.HISN_ROOT_FP,
+    // minManifestVersion: Number(process.env.HISN_MIN_MANIFEST_VER),
+  },
+  policies: [
+    {
+      id: 'secrets-mfa',
+      effect: 'allow',
+      permissions: ['vault:read', 'vault:write'],
+      requireMfa: true,
+    },
+  ],
 });
 
-await auth.init();
-const { sessionToken, rootFingerprint, manifestVersion } = await auth.register({
+const { sessionToken, manifestVersion } = await hisn.accounts.register({
   username: 'admin',
   password: process.env.HISN_PW!,
 });
 
-const verified = await auth.verifyToken(sessionToken, 'accounts:admin');
-const integrity = await auth.verifyVaultIntegrity();
-console.log(manifestVersion, verified.manifestVerified, integrity.auditValid);`;
+const verified = await hisn.sessions.verify(sessionToken, 'accounts:admin');
+const health = await hisn.integrity.healthReport();
+console.log(manifestVersion, verified.manifestVerified, health.integrity.auditValid);`;
 
 export function CliView() {
   const [copiedId, setCopiedId] = useState<string | null>(null);

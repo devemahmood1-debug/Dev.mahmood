@@ -4,6 +4,7 @@
  */
 
 import { HisnError, StorageAdapter, VaultState } from './types.ts';
+import { validateVaultStateSchema } from './validation.ts';
 
 function cloneState<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -120,17 +121,19 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
             resolve(null);
             return;
           }
-          const parsed = value as Partial<VaultState> | null;
-          if (!parsed || typeof parsed !== 'object' || parsed.schema !== 'hisn-vault/v3') {
+          try {
+            validateVaultStateSchema(value);
+            resolve(value);
+          } catch (err) {
             reject(
-              new HisnError(
-                'CRYPTO_INTEGRITY',
-                'بيانات الخزنة في IndexedDB تالفة أو بإصدار غير متوافق مع v3. تم إيقاف القراءة لمنع استبدال البيانات القديمة.',
-              ),
+              err instanceof HisnError
+                ? err
+                : new HisnError(
+                    'CRYPTO_INTEGRITY',
+                    'بيانات الخزنة في IndexedDB تالفة أو بإصدار غير متوافق مع v3. تم إيقاف القراءة لمنع استبدال البيانات القديمة.',
+                  ),
             );
-            return;
           }
-          resolve(parsed as VaultState);
         };
       });
     } finally {
@@ -192,6 +195,10 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
     }
   }
 
+  /**
+   * Serializes access within the current page via AsyncMutex and across tabs via Web Locks API
+   * when supported by the browser. Note: browsers without Web Locks fall back to single-tab locking only.
+   */
   async withLock<T>(fn: () => Promise<T>): Promise<T> {
     const localRun = () => getDbMutex(this.dbName).run(fn);
     const navLocks = typeof globalThis !== 'undefined' && 'navigator' in globalThis

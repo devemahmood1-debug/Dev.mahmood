@@ -199,7 +199,8 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   export --out <file>                         تصدير نسخة احتياطية مشفّرة
   import --in <file> [--owner-user <o>]       استيراد نسخة احتياطية (الخزنة القائمة تتطلب المالك الجذري)
   audit                                       فحص سلامة سلسلة التدقيق ونقطة التثبيت الموقّعة
-  selftest                                    تشغيل 24 اختباراً أمنياً ومقاومة هجمات
+  health                                      تقرير الصحة الأمنية للخزنة (خالي من الأسرار)
+  selftest                                    تشغيل 30 اختباراً أمنياً ومقاومة هجمات
 
 قواعد حماية الأسرار (تمنع تسريبها لسجل الطرفية):
   --password-env <VAR> / --password-stdin
@@ -563,6 +564,13 @@ async function main(): Promise<void> {
       const check = await core.verifyAuditLog();
       printOut({ ok: check.valid, ...check }, asJson);
       if (!check.valid) process.exitCode = 1;
+      break;
+    }
+
+    case 'health': {
+      const report = await core.getSecurityHealthReport();
+      printOut({ ok: report.integrity.valid, ...report }, asJson);
+      if (!report.integrity.valid) process.exitCode = 1;
       break;
     }
 

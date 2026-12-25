@@ -29,5 +29,9 @@ export declare class IndexedDbStorageAdapter implements StorageAdapter {
     read(): Promise<VaultState | null>;
     write(state: VaultState): Promise<void>;
     clear(): Promise<void>;
+    /**
+     * Serializes access within the current page via AsyncMutex and across tabs via Web Locks API
+     * when supported by the browser. Note: browsers without Web Locks fall back to single-tab locking only.
+     */
     withLock<T>(fn: () => Promise<T>): Promise<T>;
 }

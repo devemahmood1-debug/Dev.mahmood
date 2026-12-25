@@ -21,7 +21,7 @@ export declare function assertValidKdfParams(kdf: {
     t: unknown;
     p: unknown;
 } | null | undefined): asserts kdf is {
-    alg?: 'argon2id';
+    alg: 'argon2id';
     m: number;
     t: number;
     p: number;

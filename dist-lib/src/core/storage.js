@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 import { HisnError } from './types.js';
+import { validateVaultStateSchema } from './validation.js';
 function cloneState(value) {
     return JSON.parse(JSON.stringify(value));
 }
@@ -106,12 +107,15 @@ export class IndexedDbStorageAdapter {
                         resolve(null);
                         return;
                     }
-                    const parsed = value;
-                    if (!parsed || typeof parsed !== 'object' || parsed.schema !== 'hisn-vault/v3') {
-                        reject(new HisnError('CRYPTO_INTEGRITY', 'بيانات الخزنة في IndexedDB تالفة أو بإصدار غير متوافق مع v3. تم إيقاف القراءة لمنع استبدال البيانات القديمة.'));
-                        return;
+                    try {
+                        validateVaultStateSchema(value);
+                        resolve(value);
                     }
-                    resolve(parsed);
+                    catch (err) {
+                        reject(err instanceof HisnError
+                            ? err
+                            : new HisnError('CRYPTO_INTEGRITY', 'بيانات الخزنة في IndexedDB تالفة أو بإصدار غير متوافق مع v3. تم إيقاف القراءة لمنع استبدال البيانات القديمة.'));
+                    }
                 };
             });
         }
@@ -173,6 +177,10 @@ export class IndexedDbStorageAdapter {
             db.close();
         }
     }
+    /**
+     * Serializes access within the current page via AsyncMutex and across tabs via Web Locks API
+     * when supported by the browser. Note: browsers without Web Locks fall back to single-tab locking only.
+     */
     async withLock(fn) {
         const localRun = () => getDbMutex(this.dbName).run(fn);
         const navLocks = typeof globalThis !== 'undefined' && 'navigator' in globalThis

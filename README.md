@@ -21,20 +21,28 @@ node dist-lib/cli.js selftest
 - **تبادل المفاتيح الهجين:** `X25519` + `ML-KEM-1024` (FIPS 203) لختم الأسرار بين الحسابات دون معرفة كلمة مرور المستقبِل.
 - **الصدق الهندسي بشأن حالة التدقيق:** الحزم الكلاسيكية (`@noble/hashes`، `@noble/ciphers`، `@noble/curves`) ناضجة ومدقَّقة مستقلّاً تاريخياً ضمن منظومة Noble، بينما حزمة `@noble/post-quantum` أحدث عمراً ويجب مراجعة إصدارها وملاحظاتها الأمنية قبل اعتمادها في أنظمة شديدة الحساسية.
 
-## الحمايات المطبّقة في الإصدار `0.3.0` (`hisn-vault/v3`)
+## المعمارية المعيارية لمنصة `HISN 2.0` (مع توافق كامل مع `HisnCore` و`hisn-vault/v3`)
 
+أُعيد تنظيم النواة إلى وحدات مستقلة ومسؤوليات مفصولة دون كسر التوافق مع `HisnCore` أو تنسيق `hisn-vault/v3`:
+
+- **`src/core/validation.ts`:** التحقق الصارم من حجم وبنية رموز الجلسة (`SessionClaims`)، وأطوال المفاتيح والتواقيع الهجينة (`Ed25519`، `ML-DSA-87`، `X25519`، `ML-KEM-1024`)، والفحص البنيوي الكامل لمخطط الخزنة (`validateVaultStateSchema`) لمنع الحالات التالفة أو تلوث `__proto__`، وتقليم قائمة الإبطال (`pruneRevokedTokens`).
+- **`src/core/policy.ts` (`PolicyEngine`):** محرك صلاحيات هجين `RBAC + ABAC` يطبق مبدأ المنع الافتراضي (**Default Deny**)، ويدعم الصلاحيات المخصصة، واشتراط `MFA/TOTP`، وتقييد `deviceId`، وانتهاء صلاحية القاعدة، وإشارة `requireOwnerApproval`، وأولوية المنع الصريح (`deny`).
+- **`src/core/audit.ts`:** محرك تدقيق مستقل يضم `ALWAYS_SIGNED_AUDIT_TYPES` وتنقيح الأسرار التلقائي (`redactAuditDetail`) لإخفاء كلمات المرور والمفاتيح والرموز، وتصدير تقارير تدقيق JSON خالية من الأسرار (`buildAuditExportReport`).
+- **`src/core/health.ts`:** تقرير صحة أمنية خالي من الأسرار (`hisn-health-report/v1`) يلخّص توزيع KDF، الحسابات المقفلة، استهلاك قائمة الإبطال، سلامة التدقيق، والتوصيات التشغيلية.
+- **`src/core/sdk.ts` (`Hisn.create()`):** واجهة SDK موحّدة تقسّم المنصة إلى محركات واضحة: `accounts`، `sessions`، `permissions`، `totp`، `vault`، `recovery`، `backup`، `audit`، و`integrity`، مع بقاء `HisnCore` متاحاً مباشرة للتوافق العكسي.
+
+## الحمايات المطبّقة في الإصدار `0.3.0` (`hisn-vault/v3` + `HISN 2.0`)
+
+- **إبطال رموز الجلسة بأمان (`revokeToken`):** يتحقق من البنية والمطالبات وهوية الحساب والتوقيعين الهجينين (`Ed25519 + ML-DSA-87`) **قبل** إدراج `jti` في `revokedTokenIds`، مع تقليم الرموز المنتهية وفرض حد أقصى للحجم (`10,000`).
+- **التحقق الصارم من `SessionClaims` ومخطط الخزنة:** يرفض `verifyToken` الرموز المتضخمة أو الحقول غير المعروفة أو عدم تطابق `username`؛ ويرفض `assertValidKdfParams()` غياب `alg === 'argon2id'` صراحةً؛ وتتحقق محوّلات التخزين والاستيراد عبر `validateVaultStateSchema()`.
 - **سجل تدقيق لا يقبل حذف نقطة التثبيت أو قلب `expectSig`:** غياب `auditCheckpoint` في خزنة مأهولة يُعد فشلاً مباشراً، كما أن قائمة `ALWAYS_SIGNED_AUDIT_TYPES` تفرض `expectSig === true` وتوقيعين هجينين صالحين (`Ed25519 + ML-DSA-87`) حتى لو أُعيد حساب سلسلة `SHA-512` كاملة.
-- **فرض TOTP ومنع إعادة الإرسال من داخل الحمولة المشفرة فقط:** لا يعتمد التحقق إطلاقاً على `record.totp.enabled` أو `record.totp.lastStepUsed` غير المحميين في `vault.json` (لا يُمزجان ولا يُسرّب آخر وقت دخول)، بل على `payload.totpSecret` و`payload.totpLastStepUsed` المشفّرين بمفتاح DEK حصرياً.
-- **التحقق من حدود Argon2id (`KDF_LIMITS`):** فحص `alg` و`m` و`t` و`p` و`m*t` وطول `salt` قبل الاشتقاق في تسجيل الدخول والنسخ الاحتياطي وتغليف المفاتيح لمنع استنزاف الذاكرة/المعالج أو خفض الأمان.
-- **تخزين IndexedDB آمن:** انتظار اكتمال المعاملة (`tx.oncomplete` / `tx.onerror` / `tx.onabort`) في القراءة والكتابة والمسح، ورفض أي خزنة تالفة أو بإصدار `schema` غير معروف بدلاً من استبدالها بصمت.
-- **حماية مفاتيح وأدوار جميع الحسابات وحذفها بأمان:** يحصل العضو المسجل ذاتياً على شهادة ذاتية هجينة (`selfCert`)، وتُدرج أدوار `owner`/`admin`/`viewer` (وأي عضو موثّق عبر `endorseAccount`) داخل `accountGrants` في المانيفست. وعند حذف حساب موثّق عبر `deleteAccount` يلزم تمرير `ownerAuth` لإزالة منحته وإعادة توقيع المانيفست حتى يمكن إعادة تسجيل الاسم نفسه لاحقاً دون كسر النزاهة.
-- **منع إرجاع المانيفست القديم (Rollback):** يحمل `SignedVaultManifest` رقم إصدار تصاعدياً (`version`) يرتفع مع كل تعديل دور أو توثيق أو حذف حساب موثّق، ويمكن تثبيت الحد الأدنى خارج الخزنة عبر `minManifestVersion` أو `--min-manifest-version`.
-- **حماية `wipeVault()`:** مسح خزنة تحتوي على حسابات يتطلب مصادقة المالك الجذري (`ownerAuth`) لمنع الالتفاف على حماية `importBackup`.
-- **كسر قفل ملف خالٍ من السباق (Race-Free Lockfile):** لا يُحذف أي قفل ما دامت عمليته (PID) حيّة مهما طال عمره؛ وتتم إزالة أقفال العمليات الميتة أو التالفة عبر حارس حصري `.lock.breaking` مع إعادة قراءة والتحقق من تطابق الـ `token`.
-- **واجهة بإعداد `standard` (64 MiB) افتراضياً:** مع إتاحة `interactive` (16 MiB) و`paranoid` (128 MiB) وتوضيح فرق الأداء والمقاومة.
-- **حمايات `0.2.0` المستمرة:** قفل تصاعدي موحّد يشمل أخطاء كلمة المرور وTOTP ومفتاح الاسترداد، وبوابة تحقق واحدة (`authenticateAndUnlock`)، ورفض الأسرار الخام (`--password`, `--val`, `--key` للاسترداد) على سطر الأوامر.
+- **فرض TOTP ومنع إعادة الإرسال من داخل الحمولة المشفرة فقط:** لا يعتمد التحقق إطلاقاً على `record.totp.enabled` أو `record.totp.lastStepUsed` غير المحميين في `vault.json`، بل على `payload.totpSecret` و`payload.totpLastStepUsed` المشفّرين بمفتاح DEK حصرياً.
+- **حماية المسارات والروابط الرمزية في `FileStorageAdapter`:** يتحقق `assertRealPathConfined()` من المسار الحقيقي بعد فك الروابط الرمزية (`realpath`)، ويستدعي `fsync()` للمجلد الأب بعد الاستبدال الذري مع تنظيف الملف المؤقت عند الفشل.
+- **تخزين IndexedDB آمن مع توضيح قيود التزامن:** ينتظر اكتمال المعاملة (`tx.oncomplete` / `tx.onerror` / `tx.onabort`) ويرفض أي مخطط غير معروف أو تالف. تعتمد مزامنة التبويبات المتعددة على Web Locks API عند توفرها؛ وفي البيئات التي لا تدعمها يُكتفى بتسلسل داخل التبويب الواحد.
+- **واجهات تشخيص آمنة بدلاً من `getStateSnapshot()`:** توفر النواة `getDiagnostics()` و`getSecurityHealthReport()` و`simulateAuditTamper()` و`exportAuditReport()`، وتستخدم الواجهة زر «قفل الخزنة ومسح الذاكرة» مع وسم CSP أساسي في `index.html`.
+- **حماية مفاتيح وأدوار جميع الحسابات وحذفها بأمان:** شهادة ذاتية هجينة (`selfCert`)، و`accountGrants` في المانيفست، ورقم إصدار تصاعدي (`version`) مع `minManifestVersion`، وحماية `wipeVault()` بمصادقة المالك الجذري، وقفل ملف يراعي حياة العملية (`PID`).
 
-## أمثلة CLI بأمر واحد
+## أمثلة CLI بأمر واحد (30 اختباراً أمنياً)
 
 ```bash
 npm run -s hisn -- selftest
@@ -44,26 +52,39 @@ HISN_PW='Str0ng!Vault#Passphrase2026' HISN_VAL='secret-123' npm run -s hisn -- d
 HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- endorse --owner-user admin --user member1 --owner-password-env HISN_PW --json
 npm run -s hisn -- verify-vault --pin-root "<ROOT_FINGERPRINT>" --min-manifest-version 2 --json
 npm run -s hisn -- audit --json
+npm run -s hisn -- health --json
 ```
 
-## الدمج كمكتبة (SDK)
+## الدمج كمكتبة (`Hisn.create()` SDK)
 
 ```ts
-import { HisnCore } from 'hisn-auth';
+import { Hisn } from 'hisn-auth';
 import { FileStorageAdapter } from 'hisn-auth/node';
 
-const auth = new HisnCore({
+const hisn = await Hisn.create({
   storage: new FileStorageAdapter('.hisn-vault/vault.json'),
-  defaultKdfProfile: 'standard',
-  expectedRootFingerprint: process.env.HISN_ROOT_FP,
-  minManifestVersion: Number(process.env.HISN_MIN_MANIFEST_VER || '1'),
+  security: {
+    kdf: 'standard',
+    expectedRootFingerprint: process.env.HISN_ROOT_FP,
+    minManifestVersion: Number(process.env.HISN_MIN_MANIFEST_VER || '1'),
+  },
+  policies: [
+    {
+      id: 'secrets-mfa',
+      effect: 'allow',
+      permissions: ['vault:read', 'vault:write'],
+      requireMfa: true,
+    },
+  ],
 });
 
-await auth.init();
-const { sessionToken, rootFingerprint, manifestVersion } = await auth.register({
+const { sessionToken, manifestVersion } = await hisn.accounts.register({
   username: 'admin',
   password: process.env.HISN_PW!,
 });
 
-const verified = await auth.verifyToken(sessionToken, 'accounts:admin');
+const verified = await hisn.sessions.verify(sessionToken, 'accounts:admin');
+const health = await hisn.integrity.healthReport();
 ```
+
+> كما يبقى `new HisnCore({ storage, ... })` مدعوماً بالكامل للتوافق العكسي.

@@ -235,6 +235,7 @@ export default function App() {
             <>
               {tab === 'overview' && (
                 <OverviewView
+                  core={core}
                   vaultId={vaultId}
                   accountCount={accounts.length}
                   auditCount={auditEntries.length}

@@ -7,6 +7,7 @@ export type KdfProfileId = 'interactive' | 'standard' | 'paranoid';
 
 export interface KdfParams {
   id: KdfProfileId;
+  alg?: 'argon2id';
   m: number; // KiB
   t: number; // iterations
   p: number; // parallelism

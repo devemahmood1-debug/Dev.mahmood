@@ -3,11 +3,14 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { Copy, Check, ArrowLeft } from 'lucide-react';
+import { Copy, Check, ArrowLeft, ShieldCheck, Download } from 'lucide-react';
 import { useState } from 'react';
+import { HisnCore } from '../core/engine.ts';
+import { SecurityHealthReport } from '../core/health.ts';
 import { AccountSummary, AuditVerificationResult, CipherSuiteId, KdfProfileId } from '../core/types.ts';
 
 interface OverviewViewProps {
+  core: HisnCore;
   vaultId: string;
   accountCount: number;
   auditCount: number;
@@ -29,6 +32,7 @@ const CRYPTO_SPECS = [
 ];
 
 export function OverviewView({
+  core,
   vaultId,
   accountCount,
   auditCount,
@@ -40,7 +44,9 @@ export function OverviewView({
   onNavigate,
 }: OverviewViewProps) {
   const [copiedCmd, setCopiedCmd] = useState(false);
-  const quickCmd = 'npm run hisn -- selftest';
+  const [healthReport, setHealthReport] = useState<SecurityHealthReport | null>(null);
+  const [healthBusy, setHealthBusy] = useState(false);
+  const quickCmd = 'npm run -s hisn -- selftest';
 
   const copyCommand = async () => {
     try {
@@ -50,6 +56,27 @@ export function OverviewView({
     } catch {
       setCopiedCmd(false);
     }
+  };
+
+  const runHealthReport = async () => {
+    setHealthBusy(true);
+    try {
+      const report = await core.getSecurityHealthReport();
+      setHealthReport(report);
+    } finally {
+      setHealthBusy(false);
+    }
+  };
+
+  const exportHealthJson = () => {
+    if (!healthReport) return;
+    const blob = new Blob([JSON.stringify(healthReport, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `hisn-health-report-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -129,15 +156,77 @@ export function OverviewView({
               </span>
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('selftest')}
-            className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 hover:text-emerald-700 transition-colors whitespace-nowrap shrink-0"
-          >
-            <span>تشغيل 24 اختباراً أمنياً</span>
-            <ArrowLeft className="h-4 w-4" />
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              disabled={healthBusy}
+              onClick={runHealthReport}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>{healthBusy ? 'جارٍ الفحص...' : 'تقرير الصحة الأمنية'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('selftest')}
+              className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900 hover:text-emerald-700 transition-colors whitespace-nowrap shrink-0"
+            >
+              <span>تشغيل 30 اختباراً أمنياً</span>
+              <ArrowLeft className="h-4 w-4" />
+            </button>
+          </div>
         </div>
+
+        {healthReport && (
+          <div className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs font-semibold text-slate-900">
+                تقرير الصحة الأمنية (خالي من الأسرار ·{' '}
+                <span className="font-mono" dir="ltr">
+                  {healthReport.schema}
+                </span>
+                )
+              </div>
+              <button
+                type="button"
+                onClick={exportHealthJson}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>تنزيل JSON</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+              <div>
+                <span className="text-slate-500">سلامة التدقيق: </span>
+                <span className={healthReport.integrity.auditValid ? 'font-semibold text-emerald-700' : 'font-semibold text-red-700'}>
+                  {healthReport.integrity.auditValid ? 'سليم' : 'فشل'}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-500">إصدار المانيفست: </span>
+                <span className="font-mono font-semibold text-slate-900">{healthReport.integrity.manifestVersion ?? '—'}</span>
+              </div>
+              <div>
+                <span className="text-slate-500">حسابات مقفلة حالياً: </span>
+                <span className="font-mono font-semibold text-slate-900">{healthReport.accounts.currentlyLocked}</span>
+              </div>
+              <div>
+                <span className="text-slate-500">استهلاك قائمة الإبطال: </span>
+                <span className="font-mono font-semibold text-slate-900" dir="ltr">
+                  {healthReport.sessions.revokedTokenCount}/{healthReport.sessions.revokedTokenLimit}
+                </span>
+              </div>
+            </div>
+            {healthReport.recommendations.length > 0 && (
+              <ul className="space-y-1 text-xs text-slate-700 list-disc pr-5">
+                {healthReport.recommendations.map((rec) => (
+                  <li key={rec}>{rec}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
 
         <div className="overflow-x-auto">
           <table className="w-full text-right text-sm">

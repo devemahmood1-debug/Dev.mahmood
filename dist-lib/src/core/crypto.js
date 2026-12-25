@@ -16,6 +16,7 @@ import { HisnError, } from './types.js';
 export const KDF_PROFILES = {
     interactive: {
         id: 'interactive',
+        alg: 'argon2id',
         m: 16384, // 16 MiB
         t: 2,
         p: 1,
@@ -24,14 +25,16 @@ export const KDF_PROFILES = {
     },
     standard: {
         id: 'standard',
+        alg: 'argon2id',
         m: 65536, // 64 MiB (OWASP RFC 9106 baseline)
         t: 3,
         p: 1,
-        labelAr: 'قياسي قوي (64 MiB · موصى به لـ CLI)',
+        labelAr: 'قياسي قوي (64 MiB · موصى به افتراضياً)',
         labelEn: 'Standard (64 MiB, t=3, p=1)',
     },
     paranoid: {
         id: 'paranoid',
+        alg: 'argon2id',
         m: 131072, // 128 MiB
         t: 4,
         p: 1,
@@ -54,8 +57,8 @@ export function assertValidKdfParams(kdf) {
     if (!kdf || typeof kdf !== 'object') {
         throw new HisnError('CRYPTO_INTEGRITY', 'معاملات اشتقاق المفتاح (Argon2id) مفقودة أو غير صالحة.');
     }
-    if (kdf.alg !== undefined && kdf.alg !== 'argon2id') {
-        throw new HisnError('CRYPTO_INTEGRITY', 'خوارزمية اشتقاق المفتاح غير مدعومة (المطلوب argon2id).');
+    if (kdf.alg !== 'argon2id') {
+        throw new HisnError('CRYPTO_INTEGRITY', 'يجب تحديد خوارزمية اشتقاق المفتاح صراحةً بقيمة argon2id.');
     }
     const { m, t, p } = kdf;
     if (typeof m !== 'number' ||
