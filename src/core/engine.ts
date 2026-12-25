@@ -720,6 +720,7 @@ export class HisnCore {
     totpCode: string | undefined,
     nowMs: number,
     deviceProof?: DeviceProof,
+    options?: { allowAuditRecovery?: boolean },
   ): Promise<UnlockedAccount> {
     const dummyKdf = KDF_PROFILES[state.defaultKdfProfile] ?? KDF_PROFILES.standard;
     let username: string;
@@ -772,6 +773,23 @@ export class HisnCore {
 
     try {
       const payload = this.decryptAndVerifyPayload(state, dek, record);
+
+      // Password-authenticated operations fail closed when audit/revocation state is tampered.
+      // Only backup restoration may authenticate against the existing vault; the restored bundle
+      // is independently required to pass full integrity verification before it is committed.
+      if (!options?.allowAuditRecovery) {
+        const integrity = this.integrityEngine.verify(
+          state,
+          this.verifyManifestInternal(state),
+          this.verifyRootPin(state),
+        );
+        if (!integrity.valid) {
+          throw new HisnError(
+            'CRYPTO_INTEGRITY',
+            `تعذر إكمال المصادقة لأن سلامة الخزنة أو سجل التدقيق غير سليمة: ${integrity.issues.join(' | ')}`,
+          );
+        }
+      }
 
       // CRITICAL FIX #2: check encrypted payload.totpSecret ALONE (ignore record.totp.enabled!)
       const totpCheck = this.totpEngine.verifyIfEnabled(payload, totpCode, nowMs);
@@ -2185,6 +2203,8 @@ export class HisnCore {
           ownerAuth.password,
           ownerAuth.totpCode,
           Date.now(),
+          undefined,
+          { allowAuditRecovery: true },
         );
         if (actingOwner.record.id !== existing.rootOwnerId || actingOwner.record.role !== 'owner') {
           this.disposeUnlocked(actingOwner);

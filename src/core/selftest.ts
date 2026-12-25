@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: MIT
  *
- * Executes 44 cryptographic and adversarial security self-tests.
+ * Executes 45 cryptographic and adversarial security self-tests.
  */
 
 import { ed25519 } from '@noble/curves/ed25519.js';
@@ -1791,6 +1791,31 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
       catch (e) { staleRejected = (e as HisnError).code === 'TOKEN_INVALID'; }
       assert(staleRejected, 'بقيت جلسة صادرة قبل تفعيل TOTP صالحة بعد تغيير حالة MFA.');
       return 'تغيير حالة TOTP يرفع tokenVersion ويمنع إعادة استخدام مطالبات جلسات قديمة.';
+    },
+  ));
+
+  // 45. Password-authenticated vault mutations must fail closed when the audit chain is tampered.
+  results.push(await runOne(
+    'password-authenticated-operation-audit-gate',
+    'منع عمليات الخزنة عند العبث بسلسلة سجل التدقيق',
+    'أمان P0',
+    async () => {
+      const mem = new MemoryStorageAdapter();
+      const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+      const pw = 'Audit!Gate#Mutation2026';
+      await c.register({ username: 'audit_gate', password: pw });
+      const snap = await mem.read();
+      assert(snap !== null && snap.auditLog.length > 0, 'لا يوجد سجل تدقيق لاختبار التلاعب.');
+      snap.auditLog[0].detail += ' tampered=true';
+      await mem.write(snap);
+      let rejected = false;
+      try {
+        await c.setSecret('audit_gate', pw, 'must_not_write', 'blocked');
+      } catch (e) {
+        rejected = (e as HisnError).code === 'CRYPTO_INTEGRITY';
+      }
+      assert(rejected, 'نفّذت النواة عملية كتابة بكلمة مرور صحيحة رغم فساد سجل التدقيق.');
+      return 'توقفت عملية الكتابة قبل تعديل الأسرار لأن سلسلة التدقيق لم تجتز التحقق.';
     },
   ));
 
