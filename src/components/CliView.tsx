@@ -19,7 +19,7 @@ const SNIPPETS: CliSnippet[] = [
     cmd: 'npm install github:USERNAME/REPO',
   },
   {
-    title: '02. تشغيل الاختبارات الأمنية (39 اختباراً)',
+    title: '02. تشغيل الاختبارات الأمنية (46 اختباراً)',
     desc: 'يشمل التشفير المزدوج، حدود Argon2id الصارمة، فحص المخطط، إبطال الرموز الموقّعة، محرك السياسات ABAC، وتنقيح التدقيق.',
     cmd: 'npm run -s hisn -- selftest',
   },

@@ -64,12 +64,14 @@ export interface AccessRequest {
     mfaAuthenticated?: boolean;
     nowMs?: number;
 }
+export type AccessEffectSource = 'explicit-deny' | 'abac-allow' | 'abac-constraint-failed' | 'owner-approval-required' | 'rbac' | 'default-deny';
 export interface AccessDecision {
     status: AccessDecisionStatus;
     allowed: boolean;
     reason: string;
     matchedPolicyId: string | null;
     requiresOwnerApproval: boolean;
+    effectSource?: AccessEffectSource;
 }
 export declare class PolicyEngine {
     private readonly policies;

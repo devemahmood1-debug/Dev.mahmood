@@ -47,6 +47,7 @@ import {
   BackupBundle,
   CipherEnvelope,
   CipherSuiteId,
+  DeviceChallenge,
   HisnError,
   KdfProfileId,
   KeyWrapRecord,
@@ -72,7 +73,7 @@ import {
   buildAuditExportReport,
   verifyAuditLogState,
 } from './audit/audit-engine.ts';
-import { DeviceProof, SessionEngine } from './authentication/session-engine.ts';
+import { ChallengeStore, DeviceProof, SessionEngine } from './authentication/session-engine.ts';
 import { TotpEngine } from './authentication/totp-engine.ts';
 import { PermissionEngine } from './authorization/permission-engine.ts';
 import { AbacPolicy, AccessDecision, PolicyEngine } from './authorization/policy-engine.ts';
@@ -84,6 +85,7 @@ import { VaultEngine } from './vault/vault-engine.ts';
 import {
   CRYPTO_KEY_LENGTHS,
   pruneRevokedTokens,
+  validateBackupBundleSchema,
   validateVaultStateSchema,
 } from './validation.ts';
 
@@ -111,6 +113,8 @@ export interface HisnCoreOptions {
    * Defeats manifest/role rollback attacks (e.g. a demoted admin restoring an old vault.json).
    */
   minManifestVersion?: number;
+  /** Optional pluggable challenge store for single-use device proof nonces */
+  challengeStore?: ChallengeStore;
 }
 
 export interface AuthorityCredentials {
@@ -149,6 +153,15 @@ export interface AuthorizationContext {
   resource?: string;
   action?: string;
   ownerApproval?: OwnerApprovalToken;
+}
+
+/**
+ * Safe options accepted by vault data operations (`getSecret`, `getSecrets`, `setSecret`, `deleteSecret`, `unsealMessage`).
+ * Intentionally omits `resource` and `action` so callers can NEVER spoof authorization targets (confused-deputy defense).
+ */
+export interface VaultOperationOptions {
+  ownerApproval?: OwnerApprovalToken;
+  deviceProof?: DeviceProof;
 }
 
 interface UnlockedAccount {
@@ -273,7 +286,7 @@ export class HisnCore {
   private readonly minManifestVersion: number | null;
   public readonly policy: PolicyEngine = new PolicyEngine();
   private readonly permissionEngine: PermissionEngine = new PermissionEngine(this.policy);
-  private readonly sessionEngine: SessionEngine = new SessionEngine();
+  private readonly sessionEngine: SessionEngine;
   private readonly totpEngine: TotpEngine = new TotpEngine();
   private readonly keyManager: KeyManager = new KeyManager();
   private readonly vaultEngine: VaultEngine = new VaultEngine();
@@ -289,6 +302,7 @@ export class HisnCore {
       typeof options.minManifestVersion === 'number' && Number.isInteger(options.minManifestVersion)
         ? options.minManifestVersion
         : null;
+    this.sessionEngine = new SessionEngine(options.challengeStore);
   }
 
   async isInitialized(): Promise<boolean> {
@@ -1143,6 +1157,41 @@ export class HisnCore {
   }
 
   /**
+   * Issues a single-use CSPRNG challenge bound to `(vaultId, accountId, deviceId, expiresAt)`
+   * required to construct a replay-resistant `DeviceProof`.
+   * Returns a synthetic unstored challenge for unknown usernames to avoid user enumeration.
+   */
+  async issueDeviceChallenge(
+    username: string,
+    deviceId: string,
+    ttlSeconds?: number,
+  ): Promise<DeviceChallenge> {
+    const safeDeviceId = normalizeDeviceId(deviceId);
+    const normUser = normalizeUsername(username);
+    const state = await this.storage.read();
+    if (!state) {
+      throw new HisnError('NOT_FOUND', 'الخزنة غير مهيّأة.');
+    }
+    const record = this.getAccountByUsername(state, normUser);
+    if (!record) {
+      return this.sessionEngine.issueDeviceChallenge(
+        state.vaultId,
+        uuidV4(),
+        safeDeviceId,
+        ttlSeconds,
+        Math.floor(Date.now() / 1000),
+        { persistInStore: false },
+      );
+    }
+    return this.sessionEngine.issueDeviceChallenge(
+      state.vaultId,
+      record.id,
+      safeDeviceId,
+      ttlSeconds,
+    );
+  }
+
+  /**
    * Enrolls a trusted device Ed25519 public key inside the account's encrypted payload.
    * Subsequent logins may present an Ed25519 `deviceProof` to bind `claims.deviceId` cryptographically.
    */
@@ -1193,16 +1242,21 @@ export class HisnCore {
       const state = await this.ensureStateUnlocked();
       const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
       try {
-        if (unlocked.payload.trustedDevices && Object.hasOwn(unlocked.payload.trustedDevices, safeDeviceId)) {
-          delete unlocked.payload.trustedDevices[safeDeviceId];
+        if (!unlocked.payload.trustedDevices || !Object.hasOwn(unlocked.payload.trustedDevices, safeDeviceId)) {
+          throw new HisnError('NOT_FOUND', 'الجهاز المطلوب إلغاؤه غير مسجّل لهذا الحساب.');
         }
+        delete unlocked.payload.trustedDevices[safeDeviceId];
         unlocked.record.encryptedPayload = this.encryptPayload(
           unlocked.dek,
           unlocked.payload,
           unlocked.record.id,
           unlocked.record.encryptedPayload.suite,
         );
-        this.appendAudit(state, 'DEVICE_REVOKED', unlocked.record.id, `device=${safeDeviceId}`, {
+        // Immediately invalidate ALL active sessions issued before device revocation
+        // (including tokens carrying claims.deviceId === safeDeviceId).
+        unlocked.record.tokenVersion += 1;
+        unlocked.record.updatedAt = new Date().toISOString();
+        this.appendAudit(state, 'DEVICE_REVOKED', unlocked.record.id, `device=${safeDeviceId} tokenVersion=${unlocked.record.tokenVersion}`, {
           ed25519Secret: unlocked.edSecret,
           mlDsa87Secret: unlocked.pqSecret,
         });
@@ -1561,7 +1615,7 @@ export class HisnCore {
     key: string,
     value: string,
     totpCode?: string,
-    options?: AuthorizationContext & { deviceProof?: DeviceProof },
+    options?: VaultOperationOptions,
   ): Promise<void> {
     const safeKey = assertSafeKey(key, 'اسم المفتاح');
     if (safeKey.length > MAX_SECRET_KEY_LEN || typeof value !== 'string' || value.length > MAX_SECRET_VAL_LEN) {
@@ -1579,8 +1633,8 @@ export class HisnCore {
       );
       try {
         this.authorizeUnlockedOrThrow(state, unlocked, 'vault:write', {
-          resource: options?.resource ?? `secret:${safeKey}`,
-          action: options?.action ?? 'write',
+          resource: `secret:${safeKey}`,
+          action: 'write',
           ownerApproval: options?.ownerApproval,
         });
         unlocked.payload.secrets[safeKey] = value;
@@ -1606,7 +1660,7 @@ export class HisnCore {
     password: string,
     key: string,
     totpCode?: string,
-    options?: AuthorizationContext & { deviceProof?: DeviceProof },
+    options?: VaultOperationOptions,
   ): Promise<void> {
     const safeKey = assertSafeKey(key, 'اسم المفتاح');
     await this.storage.withLock(async () => {
@@ -1621,8 +1675,8 @@ export class HisnCore {
       );
       try {
         this.authorizeUnlockedOrThrow(state, unlocked, 'vault:write', {
-          resource: options?.resource ?? `secret:${safeKey}`,
-          action: options?.action ?? 'delete',
+          resource: `secret:${safeKey}`,
+          action: 'delete',
           ownerApproval: options?.ownerApproval,
         });
         if (Object.hasOwn(unlocked.payload.secrets, safeKey)) {
@@ -1645,11 +1699,49 @@ export class HisnCore {
     });
   }
 
+  /**
+   * Reads a single secret isolated by its real resource identifier (`secret:${key}`).
+   * Never returns unrelated secrets and never trusts caller-supplied resource/action overrides.
+   */
+  async getSecret(
+    username: string,
+    password: string,
+    key: string,
+    totpCode?: string,
+    options?: VaultOperationOptions,
+  ): Promise<string | null> {
+    const safeKey = assertSafeKey(key, 'اسم المفتاح');
+    return this.storage.withLock(async () => {
+      const state = await this.ensureStateUnlocked();
+      const unlocked = await this.authenticateAndUnlock(
+        state,
+        username,
+        password,
+        totpCode,
+        Date.now(),
+        options?.deviceProof,
+      );
+      try {
+        this.authorizeUnlockedOrThrow(state, unlocked, 'vault:read', {
+          resource: `secret:${safeKey}`,
+          action: 'read',
+          ownerApproval: options?.ownerApproval,
+        });
+        await this.storage.write(state);
+        return Object.hasOwn(unlocked.payload.secrets, safeKey)
+          ? unlocked.payload.secrets[safeKey]
+          : null;
+      } finally {
+        this.disposeUnlocked(unlocked);
+      }
+    });
+  }
+
   async getSecrets(
     username: string,
     password: string,
     totpCode?: string,
-    options?: AuthorizationContext & { deviceProof?: DeviceProof },
+    options?: VaultOperationOptions,
   ): Promise<Record<string, string>> {
     return this.storage.withLock(async () => {
       const state = await this.ensureStateUnlocked();
@@ -1663,10 +1755,26 @@ export class HisnCore {
       );
       try {
         this.authorizeUnlockedOrThrow(state, unlocked, 'vault:read', {
-          resource: options?.resource ?? 'vault:secrets',
-          action: options?.action ?? 'read',
+          resource: 'vault:secrets',
+          action: 'read',
           ownerApproval: options?.ownerApproval,
         });
+        // Fail closed if any individual secret key is explicitly denied by an ABAC policy.
+        for (const secretKey of Object.keys(unlocked.payload.secrets)) {
+          const perKeyDecision = this.permissionEngine.evaluate({
+            accountId: unlocked.record.id,
+            username: unlocked.record.username,
+            role: unlocked.record.role,
+            permission: 'vault:read',
+            resource: `secret:${secretKey}`,
+            action: 'read',
+            deviceId: unlocked.verifiedDeviceId,
+            mfaAuthenticated: unlocked.mfaVerified,
+          });
+          if (perKeyDecision.effectSource === 'explicit-deny') {
+            throw new HisnError('FORBIDDEN', perKeyDecision.reason);
+          }
+        }
         await this.storage.write(state);
         return { ...unlocked.payload.secrets };
       } finally {
@@ -1698,7 +1806,7 @@ export class HisnCore {
     password: string,
     bundle: SealedMessageBundle,
     totpCode?: string,
-    options?: AuthorizationContext & { deviceProof?: DeviceProof },
+    options?: VaultOperationOptions,
   ): Promise<string> {
     if (!bundle || bundle.schema !== 'hisn-pq-sealed/v1') {
       throw new HisnError('CRYPTO_INTEGRITY', 'صيغة الرسالة المختومة غير صالحة.');
@@ -1715,8 +1823,8 @@ export class HisnCore {
       );
       try {
         this.authorizeUnlockedOrThrow(state, unlocked, 'vault:read', {
-          resource: options?.resource ?? 'vault:sealed',
-          action: options?.action ?? 'unseal',
+          resource: 'vault:sealed',
+          action: 'unseal',
           ownerApproval: options?.ownerApproval,
         });
         const text = this.vaultEngine.unsealForAccount(unlocked.record, unlocked.payload, bundle);
@@ -1751,7 +1859,10 @@ export class HisnCore {
           unlocked.record.encryptedPayload.suite,
         );
         unlocked.record.totp = { enabled: true, lastStepUsed: -1 };
-        this.appendAudit(state, 'TOTP_ENABLED', unlocked.record.id, `username=${unlocked.record.username}`, {
+        // Invalidate prior password-only sessions when MFA is newly enabled/rotated
+        unlocked.record.tokenVersion += 1;
+        unlocked.record.updatedAt = new Date().toISOString();
+        this.appendAudit(state, 'TOTP_ENABLED', unlocked.record.id, `username=${unlocked.record.username} tokenVersion=${unlocked.record.tokenVersion}`, {
           ed25519Secret: unlocked.edSecret,
           mlDsa87Secret: unlocked.pqSecret,
         });
@@ -1777,7 +1888,10 @@ export class HisnCore {
           unlocked.record.encryptedPayload.suite,
         );
         unlocked.record.totp = { enabled: false, lastStepUsed: -1 };
-        this.appendAudit(state, 'TOTP_DISABLED', unlocked.record.id, `username=${unlocked.record.username}`, {
+        // Invalidate prior MFA-verified sessions immediately after disabling MFA
+        unlocked.record.tokenVersion += 1;
+        unlocked.record.updatedAt = new Date().toISOString();
+        this.appendAudit(state, 'TOTP_DISABLED', unlocked.record.id, `username=${unlocked.record.username} tokenVersion=${unlocked.record.tokenVersion}`, {
           ed25519Secret: unlocked.edSecret,
           mlDsa87Secret: unlocked.pqSecret,
         });
@@ -2083,9 +2197,7 @@ export class HisnCore {
     passphrase: string,
     ownerAuth?: AuthorityCredentials,
   ): Promise<VaultState> {
-    if (!bundle || bundle.schema !== 'hisn-backup/v3' || !bundle.envelope) {
-      throw new HisnError('BACKUP_INVALID', 'ملف النسخة الاحتياطية غير صالح أو غير متوافق مع v3.');
-    }
+    validateBackupBundleSchema(bundle);
 
     return this.storage.withLock(async () => {
       const existing = await this.storage.read();
@@ -2130,11 +2242,37 @@ export class HisnCore {
         plaintext = decryptEnvelope(bundle.envelope, derived, `backup:${bundle.vaultId}`);
         const restored: unknown = JSON.parse(bytesToUtf8(plaintext));
         validateVaultStateSchema(restored);
-        const mCheck = this.verifyManifestInternal(restored);
-        if (!mCheck.valid) {
-          throw new HisnError('CRYPTO_INTEGRITY', `النسخة الاحتياطية تفشل فحص المانيفست: ${mCheck.reason}`);
+        if (restored.vaultId !== bundle.vaultId) {
+          throw new HisnError('CRYPTO_INTEGRITY', 'عدم تطابق معرّف الخزنة (vaultId) بين غلاف النسخة الاحتياطية ومحتواها.');
         }
-        this.appendAudit(restored, 'BACKUP_IMPORTED', actingOwner?.record.id ?? null, `sourceVault=${bundle.vaultId}`);
+        // Full integrity verification: manifest + minManifestVersion + root pin + audit chain + checkpoint + revocation consistency
+        const pin = this.verifyRootPin(restored);
+        const manifestCheck = this.verifyManifestInternal(restored);
+        const integrity = this.integrityEngine.verify(restored, manifestCheck, pin);
+        if (!integrity.valid) {
+          throw new HisnError(
+            'CRYPTO_INTEGRITY',
+            `النسخة الاحتياطية تفشل فحص النزاهة الشامل: ${integrity.issues.join(' | ')}`,
+          );
+        }
+        const restoredActing = actingOwner
+          ? this.getAccountById(restored, actingOwner.record.id)
+          : null;
+        const canSignInRestored = Boolean(
+          actingOwner &&
+            restoredActing &&
+            restoredActing.publicKeys.ed25519 === actingOwner.record.publicKeys.ed25519 &&
+            restoredActing.publicKeys.mlDsa87 === actingOwner.record.publicKeys.mlDsa87,
+        );
+        this.appendAudit(
+          restored,
+          'BACKUP_IMPORTED',
+          canSignInRestored ? actingOwner!.record.id : null,
+          `sourceVault=${bundle.vaultId}${!canSignInRestored && actingOwner ? ` importedBy=${actingOwner.record.id}` : ''}`,
+          canSignInRestored && actingOwner
+            ? { ed25519Secret: actingOwner.edSecret, mlDsa87Secret: actingOwner.pqSecret }
+            : undefined,
+        );
         await this.storage.write(restored);
         return restored;
       } catch (err) {

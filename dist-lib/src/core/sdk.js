@@ -6,7 +6,7 @@
  * Exposes independent domain engines over the verified `HisnCore` engine
  * without breaking backwards compatibility or forcing any UI framework dependency.
  */
-import { HisnCore } from './engine.js';
+import { HisnCore, } from './engine.js';
 export const Hisn = {
     async create(options) {
         const core = new HisnCore({
@@ -16,6 +16,7 @@ export const Hisn = {
             minPasswordLength: options.security?.minPasswordLength,
             expectedRootFingerprint: options.security?.expectedRootFingerprint,
             minManifestVersion: options.security?.minManifestVersion,
+            challengeStore: options.challengeStore,
         });
         if (options.policies) {
             for (const p of options.policies) {
@@ -38,6 +39,7 @@ export const Hisn = {
                 changePassword: (username, oldPassword, newPassword, totpCode, allowWeak) => core.changePassword(username, oldPassword, newPassword, totpCode, allowWeak),
             },
             devices: {
+                challenge: (username, deviceId, ttlSeconds) => core.issueDeviceChallenge(username, deviceId, ttlSeconds),
                 register: (username, password, deviceId, deviceEd25519PublicBase64Url, totpCode) => core.registerDevice(username, password, deviceId, deviceEd25519PublicBase64Url, totpCode),
                 revoke: (username, password, deviceId, totpCode) => core.revokeDevice(username, password, deviceId, totpCode),
             },
@@ -59,6 +61,7 @@ export const Hisn = {
                 disable: (username, password, totpCode) => core.disableTotp(username, password, totpCode),
             },
             vault: {
+                getSecret: (username, password, key, totpCode, opOptions) => core.getSecret(username, password, key, totpCode, opOptions),
                 getSecrets: (username, password, totpCode, opOptions) => core.getSecrets(username, password, totpCode, opOptions),
                 setSecret: (username, password, key, value, totpCode, opOptions) => core.setSecret(username, password, key, value, totpCode, opOptions),
                 deleteSecret: (username, password, key, totpCode, opOptions) => core.deleteSecret(username, password, key, totpCode, opOptions),

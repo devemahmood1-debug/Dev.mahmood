@@ -20,6 +20,7 @@ export const MAX_TOKEN_BYTES = 16 * 1024;
 export const MAX_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
 export const MAX_REVOKED_TOKENS = 10_000;
 export const MAX_USED_APPROVALS = 10_000;
+export const MAX_USED_DEVICE_CHALLENGES = 10_000;
 export const MAX_ACCOUNTS_COUNT = 50_000;
 export const MAX_AUDIT_ENTRIES = 100_000;
 
@@ -55,6 +56,8 @@ const ALLOWED_CLAIM_KEYS = new Set([
   'iss',
   'deviceId',
   'mfa',
+  'mfaAt',
+  'mfaMethod',
 ]);
 const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
@@ -114,6 +117,7 @@ const VAULT_STATE_KEYS = new Set([
   'accounts',
   'revokedTokenIds',
   'usedApprovalIds',
+  'usedDeviceChallenges',
   'auditLog',
 ]);
 
@@ -155,6 +159,30 @@ const MANIFEST_KEYS = new Set([
 const GRANT_KEYS = new Set(['id', 'username', 'role', 'publicKeys']);
 const SELF_CERT_KEYS = new Set(['v', 'vaultId', 'id', 'username', 'role', 'publicKeys', 'ed25519Sig', 'mlDsa87Sig']);
 const ENVELOPE_KEYS = new Set(['v', 'suite', 'nInner', 'nOuter', 'ct']);
+const PUBLIC_KEY_KEYS = new Set(['ed25519', 'mlDsa87', 'x25519', 'mlKem1024']);
+const ARCHIVED_KEY_KEYS = new Set(['ed25519', 'mlDsa87']);
+const ACCOUNT_RECORD_KEYS = new Set([
+  'id',
+  'username',
+  'displayName',
+  'role',
+  'createdAt',
+  'updatedAt',
+  'publicKeys',
+  'selfCert',
+  'passwordWrap',
+  'recoveryWrap',
+  'encryptedPayload',
+  'failedAttempts',
+  'lockedUntil',
+  'totp',
+  'tokenVersion',
+]);
+const PASSWORD_WRAP_KEYS = new Set(['kdf', 'authVerifier', 'wrappedDek']);
+const KDF_KEYS = new Set(['alg', 'm', 't', 'p', 'salt', 'profile']);
+const RECOVERY_WRAP_KEYS = new Set(['salt', 'verifier', 'wrappedDek', 'createdAt']);
+const TOTP_STATE_KEYS = new Set(['enabled', 'lastStepUsed']);
+const BACKUP_BUNDLE_KEYS = new Set(['schema', 'vaultId', 'exportedAt', 'kdf', 'integritySha512', 'envelope']);
 
 function isValidIsoDate(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 10 && value.length <= 64 && Number.isFinite(Date.parse(value));
@@ -174,6 +202,7 @@ export function validatePublicKeyLengths(keys: AccountPublicKeys, label = 'ال�
   if (!isPlainObject(keys)) {
     throw new HisnError('CRYPTO_INTEGRITY', `${label} مفقودة أو غير صالحة.`);
   }
+  assertStrictKeys(keys as unknown as Record<string, unknown>, PUBLIC_KEY_KEYS, label);
   assertBase64UrlLength(keys.ed25519, CRYPTO_KEY_LENGTHS.ed25519Public, `${label} (Ed25519)`);
   assertBase64UrlLength(keys.x25519, CRYPTO_KEY_LENGTHS.x25519Public, `${label} (X25519)`);
   assertBase64UrlLength(keys.mlDsa87, CRYPTO_KEY_LENGTHS.mlDsa87Public, `${label} (ML-DSA-87)`);
@@ -200,6 +229,8 @@ export function validateCipherEnvelopeShape(env: unknown, label = 'غلاف ال
   assertBase64UrlLength(env.nOuter, CRYPTO_KEY_LENGTHS.xchachaNonce, `nOuter في ${label}`);
   if (env.suite === 'cascade-aes256gcmsiv-xchacha20poly1305') {
     assertBase64UrlLength(env.nInner, CRYPTO_KEY_LENGTHS.aesGcmSivNonce, `nInner في ${label}`);
+  } else if (env.nInner !== undefined) {
+    throw new HisnError('CRYPTO_INTEGRITY', `حقل nInner غير مسموح داخل ${label} لمنظومة XChaCha20-Poly1305.`);
   }
   if (typeof env.ct !== 'string' || env.ct.length < 22 || !BASE64URL_PATTERN.test(env.ct)) {
     throw new HisnError('CRYPTO_INTEGRITY', `النص المشفر داخل ${label} تالف أو ناقص.`);
@@ -293,6 +324,22 @@ export function validateSessionClaims(
   if (claims.mfa !== undefined && typeof claims.mfa !== 'boolean') {
     throw new HisnError('TOKEN_INVALID', 'حقل mfa داخل رمز الجلسة غير صالح.');
   }
+  if (claims.mfaAt !== undefined) {
+    if (
+      claims.mfa !== true ||
+      typeof claims.mfaAt !== 'number' ||
+      !Number.isInteger(claims.mfaAt) ||
+      claims.mfaAt <= 0 ||
+      claims.mfaAt > (claims.iat as number) + 5
+    ) {
+      throw new HisnError('TOKEN_INVALID', 'حقل mfaAt داخل رمز الجلسة غير صالح.');
+    }
+  }
+  if (claims.mfaMethod !== undefined) {
+    if (claims.mfa !== true || claims.mfaMethod !== 'totp') {
+      throw new HisnError('TOKEN_INVALID', 'حقل mfaMethod داخل رمز الجلسة غير صالح.');
+    }
+  }
   return claims as unknown as SessionClaims;
 }
 
@@ -344,6 +391,7 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
     if (!isPlainObject(acc)) {
       throw new HisnError('CRYPTO_INTEGRITY', `سجل الحساب (@${key}) تالف.`);
     }
+    assertStrictKeys(acc, ACCOUNT_RECORD_KEYS, `accounts.${key}`);
     if (typeof acc.id !== 'string' || !UUID_V4_PATTERN.test(acc.id)) {
       throw new HisnError('CRYPTO_INTEGRITY', `معرّف الحساب (@${key}) غير صالح.`);
     }
@@ -364,6 +412,8 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
     if (!isPlainObject(acc.passwordWrap) || !isPlainObject(acc.passwordWrap.kdf)) {
       throw new HisnError('CRYPTO_INTEGRITY', `تغليف كلمة المرور للحساب (@${key}) مفقود أو تالف.`);
     }
+    assertStrictKeys(acc.passwordWrap, PASSWORD_WRAP_KEYS, `accounts.${key}.passwordWrap`);
+    assertStrictKeys(acc.passwordWrap.kdf, KDF_KEYS, `accounts.${key}.passwordWrap.kdf`);
     assertValidKdfParams(acc.passwordWrap.kdf as { alg?: unknown; m: unknown; t: unknown; p: unknown });
     if (!VALID_KDF_PROFILES.has(acc.passwordWrap.kdf.profile as KdfProfileId)) {
       throw new HisnError('CRYPTO_INTEGRITY', `ملف KDF للحساب (@${key}) غير صالح.`);
@@ -381,8 +431,12 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
     if (!isPlainObject(acc.recoveryWrap)) {
       throw new HisnError('CRYPTO_INTEGRITY', `تغليف الاسترداد للحساب (@${key}) تالف.`);
     }
+    assertStrictKeys(acc.recoveryWrap, RECOVERY_WRAP_KEYS, `accounts.${key}.recoveryWrap`);
     assertBase64UrlLength(acc.recoveryWrap.salt, 32, `recovery salt (@${key})`);
     assertBase64UrlLength(acc.recoveryWrap.verifier, 32, `recovery verifier (@${key})`);
+    if (!isValidIsoDate(acc.recoveryWrap.createdAt)) {
+      throw new HisnError('CRYPTO_INTEGRITY', `تاريخ تغليف الاسترداد للحساب (@${key}) غير صالح.`);
+    }
     validateCipherEnvelopeShape(acc.recoveryWrap.wrappedDek, `recovery wrappedDek (@${key})`);
     validateCipherEnvelopeShape(acc.encryptedPayload, `encryptedPayload (@${key})`);
 
@@ -392,9 +446,10 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
     if (acc.lockedUntil !== null && !isValidIsoDate(acc.lockedUntil)) {
       throw new HisnError('CRYPTO_INTEGRITY', `وقت القفل للحساب (@${key}) غير صالح.`);
     }
-    if (!isPlainObject(acc.totp) || typeof acc.totp.enabled !== 'boolean' || typeof acc.totp.lastStepUsed !== 'number') {
+    if (!isPlainObject(acc.totp) || typeof acc.totp.enabled !== 'boolean' || typeof acc.totp.lastStepUsed !== 'number' || !Number.isInteger(acc.totp.lastStepUsed)) {
       throw new HisnError('CRYPTO_INTEGRITY', `حالة TOTP الظاهرية للحساب (@${key}) تالفة.`);
     }
+    assertStrictKeys(acc.totp, TOTP_STATE_KEYS, `accounts.${key}.totp`);
     if (typeof acc.tokenVersion !== 'number' || !Number.isInteger(acc.tokenVersion) || acc.tokenVersion < 1) {
       throw new HisnError('CRYPTO_INTEGRITY', `tokenVersion للحساب (@${key}) غير صالح.`);
     }
@@ -511,13 +566,36 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
     }
   }
 
+  if (raw.usedDeviceChallenges !== undefined) {
+    if (!isPlainObject(raw.usedDeviceChallenges)) {
+      throw new HisnError('CRYPTO_INTEGRITY', 'سجل تحديات الأجهزة المستخدمة تالف.');
+    }
+    const entries = Object.entries(raw.usedDeviceChallenges);
+    if (entries.length > MAX_USED_DEVICE_CHALLENGES) {
+      throw new HisnError('CRYPTO_INTEGRITY', 'سجل تحديات الأجهزة يتجاوز الحد الأقصى المسموح.');
+    }
+    for (const [digest, exp] of entries) {
+      if (
+        FORBIDDEN_PROTO_KEYS.has(digest) ||
+        !BASE64URL_PATTERN.test(digest) ||
+        digest.length < 40 ||
+        digest.length > 128 ||
+        typeof exp !== 'number' ||
+        !Number.isFinite(exp)
+      ) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'عنصر غير صالح في سجل تحديات الأجهزة.');
+      }
+    }
+  }
+
   if (!isPlainObject(raw.archivedPublicKeys)) {
     throw new HisnError('CRYPTO_INTEGRITY', 'أرشيف المفاتيح العامة تالف.');
   }
   for (const [id, keys] of Object.entries(raw.archivedPublicKeys)) {
-    if (FORBIDDEN_PROTO_KEYS.has(id) || !isPlainObject(keys)) {
+    if (FORBIDDEN_PROTO_KEYS.has(id) || !UUID_V4_PATTERN.test(id) || !isPlainObject(keys)) {
       throw new HisnError('CRYPTO_INTEGRITY', 'عنصر غير صالح في أرشيف المفاتيح العامة.');
     }
+    assertStrictKeys(keys, ARCHIVED_KEY_KEYS, `archivedPublicKeys.${id}`);
     assertBase64UrlLength(keys.ed25519, CRYPTO_KEY_LENGTHS.ed25519Public, 'archived Ed25519');
     assertBase64UrlLength(keys.mlDsa87, CRYPTO_KEY_LENGTHS.mlDsa87Public, 'archived ML-DSA-87');
   }
@@ -597,4 +675,47 @@ export function pruneUsedApprovals(used: Record<string, number>, nowSec: number)
   if (Object.keys(used).length >= MAX_USED_APPROVALS) {
     throw new HisnError('CAPACITY_EXCEEDED', 'سجل موافقات المالك المستخدمة ممتلئ مؤقتاً حتى تنتهي صلاحية الموافقات الحالية.');
   }
+}
+
+export function pruneUsedDeviceChallenges(used: Record<string, number>, nowSec: number): void {
+  for (const [digest, exp] of Object.entries(used)) {
+    if (!Number.isFinite(exp) || exp <= nowSec) {
+      delete used[digest];
+    }
+  }
+  if (Object.keys(used).length >= MAX_USED_DEVICE_CHALLENGES) {
+    throw new HisnError('CAPACITY_EXCEEDED', 'سجل تحديات الأجهزة المستخدمة ممتلئ مؤقتاً حتى تنتهي صلاحية التحديات الحالية.');
+  }
+}
+
+export function validateBackupBundleSchema(bundle: unknown): void {
+  if (!isPlainObject(bundle)) {
+    throw new HisnError('BACKUP_INVALID', 'ملف النسخة الاحتياطية ليس كائناً صالحاً.');
+  }
+  assertStrictKeys(bundle, BACKUP_BUNDLE_KEYS, 'backupBundle');
+  if (bundle.schema !== 'hisn-backup/v3') {
+    throw new HisnError('BACKUP_INVALID', 'إصدار النسخة الاحتياطية غير متوافق مع hisn-backup/v3.');
+  }
+  if (typeof bundle.vaultId !== 'string' || !UUID_V4_PATTERN.test(bundle.vaultId)) {
+    throw new HisnError('BACKUP_INVALID', 'معرّف الخزنة في النسخة الاحتياطية غير صالح.');
+  }
+  if (!isValidIsoDate(bundle.exportedAt)) {
+    throw new HisnError('BACKUP_INVALID', 'تاريخ تصدير النسخة الاحتياطية غير صالح.');
+  }
+  if (!isPlainObject(bundle.kdf)) {
+    throw new HisnError('BACKUP_INVALID', 'إعدادات KDF للنسخة الاحتياطية تالفة.');
+  }
+  assertStrictKeys(bundle.kdf, KDF_KEYS, 'backupBundle.kdf');
+  if (!VALID_KDF_PROFILES.has(bundle.kdf.profile as KdfProfileId)) {
+    throw new HisnError('BACKUP_INVALID', 'ملف KDF للنسخة الاحتياطية غير صالح.');
+  }
+  if (typeof bundle.kdf.salt !== 'string' || !BASE64URL_PATTERN.test(bundle.kdf.salt)) {
+    throw new HisnError('BACKUP_INVALID', 'قيمة salt للنسخة الاحتياطية غير صالحة.');
+  }
+  const saltBytes = base64UrlToBytes(bundle.kdf.salt);
+  if (saltBytes.length < KDF_LIMITS.minSaltBytes || saltBytes.length > KDF_LIMITS.maxSaltBytes) {
+    throw new HisnError('BACKUP_INVALID', 'طول salt للنسخة الاحتياطية خارج الحدود الآمنة.');
+  }
+  assertBase64UrlLength(bundle.integritySha512, 64, 'backupBundle.integritySha512');
+  validateCipherEnvelopeShape(bundle.envelope, 'backupBundle.envelope');
 }

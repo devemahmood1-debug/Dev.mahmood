@@ -2,9 +2,9 @@
  * @license
  * SPDX-License-Identifier: MIT
  */
-import { AccountRole, AccountSummary, AuditEntry, AuditVerificationResult, BackupBundle, CipherSuiteId, KdfProfileId, LoginResult, OwnerApprovalToken, Permission, RegisterResult, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter, VaultIntegrityResult, VaultState, VerifiedSession } from './types.ts';
+import { AccountRole, AccountSummary, AuditEntry, AuditVerificationResult, BackupBundle, CipherSuiteId, DeviceChallenge, KdfProfileId, LoginResult, OwnerApprovalToken, Permission, RegisterResult, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter, VaultIntegrityResult, VaultState, VerifiedSession } from './types.ts';
 import { AuditExportReport } from './audit/audit-engine.ts';
-import { DeviceProof } from './authentication/session-engine.ts';
+import { ChallengeStore, DeviceProof } from './authentication/session-engine.ts';
 import { AbacPolicy, AccessDecision, PolicyEngine } from './authorization/policy-engine.ts';
 import { SecurityHealthReport } from './health.ts';
 export interface HisnCoreOptions {
@@ -22,6 +22,8 @@ export interface HisnCoreOptions {
      * Defeats manifest/role rollback attacks (e.g. a demoted admin restoring an old vault.json).
      */
     minManifestVersion?: number;
+    /** Optional pluggable challenge store for single-use device proof nonces */
+    challengeStore?: ChallengeStore;
 }
 export interface AuthorityCredentials {
     username: string;
@@ -56,6 +58,14 @@ export interface AuthorizationContext {
     resource?: string;
     action?: string;
     ownerApproval?: OwnerApprovalToken;
+}
+/**
+ * Safe options accepted by vault data operations (`getSecret`, `getSecrets`, `setSecret`, `deleteSecret`, `unsealMessage`).
+ * Intentionally omits `resource` and `action` so callers can NEVER spoof authorization targets (confused-deputy defense).
+ */
+export interface VaultOperationOptions {
+    ownerApproval?: OwnerApprovalToken;
+    deviceProof?: DeviceProof;
 }
 export declare class HisnCore {
     private readonly storage;
@@ -118,6 +128,12 @@ export declare class HisnCore {
         manifestVersion: number;
     }>;
     login(input: LoginInput): Promise<LoginResult>;
+    /**
+     * Issues a single-use CSPRNG challenge bound to `(vaultId, accountId, deviceId, expiresAt)`
+     * required to construct a replay-resistant `DeviceProof`.
+     * Returns a synthetic unstored challenge for unknown usernames to avoid user enumeration.
+     */
+    issueDeviceChallenge(username: string, deviceId: string, ttlSeconds?: number): Promise<DeviceChallenge>;
     /**
      * Enrolls a trusted device Ed25519 public key inside the account's encrypted payload.
      * Subsequent logins may present an Ed25519 `deviceProof` to bind `claims.deviceId` cryptographically.
@@ -205,19 +221,16 @@ export declare class HisnCore {
     getAuditLog(): Promise<AuditEntry[]>;
     getAuditCheckpoint(): Promise<SignedAuditCheckpoint | null>;
     verifyVaultIntegrity(externalCheckpoint?: SignedAuditCheckpoint): Promise<VaultIntegrityResult>;
-    setSecret(username: string, password: string, key: string, value: string, totpCode?: string, options?: AuthorizationContext & {
-        deviceProof?: DeviceProof;
-    }): Promise<void>;
-    deleteSecret(username: string, password: string, key: string, totpCode?: string, options?: AuthorizationContext & {
-        deviceProof?: DeviceProof;
-    }): Promise<void>;
-    getSecrets(username: string, password: string, totpCode?: string, options?: AuthorizationContext & {
-        deviceProof?: DeviceProof;
-    }): Promise<Record<string, string>>;
+    setSecret(username: string, password: string, key: string, value: string, totpCode?: string, options?: VaultOperationOptions): Promise<void>;
+    deleteSecret(username: string, password: string, key: string, totpCode?: string, options?: VaultOperationOptions): Promise<void>;
+    /**
+     * Reads a single secret isolated by its real resource identifier (`secret:${key}`).
+     * Never returns unrelated secrets and never trusts caller-supplied resource/action overrides.
+     */
+    getSecret(username: string, password: string, key: string, totpCode?: string, options?: VaultOperationOptions): Promise<string | null>;
+    getSecrets(username: string, password: string, totpCode?: string, options?: VaultOperationOptions): Promise<Record<string, string>>;
     sealForAccount(recipientUsername: string, plaintextMessage: string): Promise<SealedMessageBundle>;
-    unsealMessage(username: string, password: string, bundle: SealedMessageBundle, totpCode?: string, options?: AuthorizationContext & {
-        deviceProof?: DeviceProof;
-    }): Promise<string>;
+    unsealMessage(username: string, password: string, bundle: SealedMessageBundle, totpCode?: string, options?: VaultOperationOptions): Promise<string>;
     enableTotp(username: string, password: string, currentTotpCode?: string): Promise<{
         secret: string;
         otpAuthUri: string;

@@ -41,13 +41,22 @@ const ALLOWED_POLICY_KEYS = new Set([
 ]);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const VALID_ROLES = new Set(['owner', 'admin', 'member', 'viewer']);
-function cloneStringArray(value, field) {
+function cloneStringArray(value, field, allowTrailingWildcard = false) {
     if (value === undefined)
         return undefined;
     if (!Array.isArray(value) || value.length > 256 || !value.every((v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 128)) {
         throw new HisnError('INVALID_INPUT', `حقل السياسة (${field}) يجب أن يكون مصفوفة نصوص غير فارغة.`);
     }
-    return value.map((v) => v.trim());
+    return value.map((v) => {
+        const trimmed = v.trim();
+        if (allowTrailingWildcard) {
+            const starIdx = trimmed.indexOf('*');
+            if (starIdx !== -1 && starIdx !== trimmed.length - 1) {
+                throw new HisnError('INVALID_INPUT', `النجمة (*) في حقل السياسة (${field}) مسموحة فقط في نهاية النمط.`);
+            }
+        }
+        return trimmed;
+    });
 }
 function validateAndClonePolicy(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -87,9 +96,9 @@ function validateAndClonePolicy(raw) {
         ...(roles ? { roles: Object.freeze(roles) } : {}),
         ...(raw.accountIds !== undefined ? { accountIds: Object.freeze(cloneStringArray(raw.accountIds, 'accountIds')) } : {}),
         ...(raw.usernames !== undefined ? { usernames: Object.freeze(cloneStringArray(raw.usernames, 'usernames')) } : {}),
-        ...(raw.permissions !== undefined ? { permissions: Object.freeze(cloneStringArray(raw.permissions, 'permissions')) } : {}),
-        ...(raw.resources !== undefined ? { resources: Object.freeze(cloneStringArray(raw.resources, 'resources')) } : {}),
-        ...(raw.actions !== undefined ? { actions: Object.freeze(cloneStringArray(raw.actions, 'actions')) } : {}),
+        ...(raw.permissions !== undefined ? { permissions: Object.freeze(cloneStringArray(raw.permissions, 'permissions', true)) } : {}),
+        ...(raw.resources !== undefined ? { resources: Object.freeze(cloneStringArray(raw.resources, 'resources', true)) } : {}),
+        ...(raw.actions !== undefined ? { actions: Object.freeze(cloneStringArray(raw.actions, 'actions', true)) } : {}),
         ...(raw.deviceIds !== undefined ? { deviceIds: Object.freeze(cloneStringArray(raw.deviceIds, 'deviceIds')) } : {}),
         ...(raw.requireMfa !== undefined ? { requireMfa: raw.requireMfa } : {}),
         ...(raw.expiresAt !== undefined ? { expiresAt: raw.expiresAt } : {}),
@@ -185,6 +194,7 @@ export class PolicyEngine {
                 reason: `مرفوض بموجب سياسة المنع (${policy.id}).`,
                 matchedPolicyId: policy.id,
                 requiresOwnerApproval: false,
+                effectSource: 'explicit-deny',
             };
         }
         // Step 2: Scoped ABAC Allow Policies (prevents RBAC fallback when ABAC constrains the target!)
@@ -220,6 +230,7 @@ export class PolicyEngine {
                     reason: firstFailureReason || 'مرفوض لعدم استيفاء قيود سياسات ABAC.',
                     matchedPolicyId: firstFailurePolicyId,
                     requiresOwnerApproval: false,
+                    effectSource: 'abac-constraint-failed',
                 };
             }
             if (satisfied.requireOwnerApproval) {
@@ -229,6 +240,7 @@ export class PolicyEngine {
                     reason: `العملية معلّقة وتتطلب موافقة موقّعة من المالك الجذري بموجب السياسة (${satisfied.id}).`,
                     matchedPolicyId: satisfied.id,
                     requiresOwnerApproval: true,
+                    effectSource: 'owner-approval-required',
                 };
             }
             return {
@@ -237,6 +249,7 @@ export class PolicyEngine {
                 reason: `مسموح بموجب السياسة (${satisfied.id}).`,
                 matchedPolicyId: satisfied.id,
                 requiresOwnerApproval: false,
+                effectSource: 'abac-allow',
             };
         }
         // Step 3: Built-in RBAC Fallback (only when NO scoped ABAC allow policy targeted this request)
@@ -248,6 +261,7 @@ export class PolicyEngine {
                 reason: `مسموح عبر صلاحيات الدور (${request.role}).`,
                 matchedPolicyId: null,
                 requiresOwnerApproval: false,
+                effectSource: 'rbac',
             };
         }
         // Step 4: Strict Default Deny
@@ -257,6 +271,7 @@ export class PolicyEngine {
             reason: `مرفوض افتراضياً (Default Deny): الحساب لا يملك الصلاحية (${request.permission}).`,
             matchedPolicyId: null,
             requiresOwnerApproval: false,
+            effectSource: 'default-deny',
         };
     }
 }

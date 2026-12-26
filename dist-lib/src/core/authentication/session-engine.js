@@ -7,25 +7,105 @@
  * authoritative `mfa` (true ONLY when TOTP was actually verified) and proof-verified `deviceId`.
  */
 import { ed25519 } from '@noble/curves/ed25519.js';
-import { base64UrlToBytes, bytesToBase64Url, bytesToUtf8, hybridSign, hybridVerify, utf8ToBytes, uuidV4, zeroize, } from '../crypto.js';
+import { base64UrlToBytes, bytesToBase64Url, bytesToUtf8, hybridSign, hybridVerify, randomBytes, sha512Base64Url, utf8ToBytes, uuidV4, zeroize, } from '../crypto.js';
 import { HisnError, ROLE_PERMISSIONS, } from '../types.js';
-import { CRYPTO_KEY_LENGTHS, validateSessionClaims, validateTokenFormat } from '../validation.js';
+import { CRYPTO_KEY_LENGTHS, MAX_USED_DEVICE_CHALLENGES, pruneUsedDeviceChallenges, validateSessionClaims, validateTokenFormat, } from '../validation.js';
 export const DEFAULT_TOKEN_TTL_SECONDS = 3600;
+export const DEFAULT_DEVICE_CHALLENGE_TTL_SECONDS = 120;
+export const MAX_DEVICE_CHALLENGE_TTL_SECONDS = 300;
+export const MIN_DEVICE_CHALLENGE_TTL_SECONDS = 15;
+export class MemoryChallengeStore {
+    entries = new Map();
+    prune(nowSec) {
+        for (const [k, v] of this.entries.entries()) {
+            if (v.expiresAt <= nowSec) {
+                this.entries.delete(k);
+            }
+        }
+    }
+    save(digest, meta) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        this.prune(nowSec);
+        if (this.entries.size >= MAX_USED_DEVICE_CHALLENGES) {
+            throw new HisnError('CAPACITY_EXCEEDED', 'سجل تحديات الأجهزة النشطة ممتلئ مؤقتاً. حاول بعد قليل.');
+        }
+        this.entries.set(digest, { ...meta });
+    }
+    consume(digest, nowSec) {
+        this.prune(nowSec);
+        const meta = this.entries.get(digest);
+        if (!meta)
+            return null;
+        this.entries.delete(digest);
+        if (meta.expiresAt <= nowSec)
+            return null;
+        return meta;
+    }
+}
+export function computeDeviceChallengeDigest(vaultId, accountId, deviceId, challenge, expiresAt) {
+    return sha512Base64Url(utf8ToBytes(`hisn-device-challenge/v2:${vaultId}:${accountId}:${deviceId}:${challenge}:${expiresAt}`));
+}
+export function canonicalDeviceProofMessage(vaultId, accountId, deviceId, challenge, expiresAt) {
+    return utf8ToBytes(`hisn-device-auth/v2:${vaultId}:${accountId}:${deviceId}:${challenge}:${expiresAt}`);
+}
 export class SessionEngine {
+    challengeStore;
+    constructor(challengeStore) {
+        this.challengeStore = challengeStore ?? new MemoryChallengeStore();
+    }
     /**
-     * Verifies that a caller genuinely holds the Ed25519 private key of a previously enrolled trusted device.
-     * Never trusts an unsigned deviceId string from the client!
+     * Issues a short-lived, single-use CSPRNG challenge bound to `(vaultId, accountId, deviceId, expiresAt)`.
+     */
+    issueDeviceChallenge(vaultId, accountId, deviceId, ttlSeconds = DEFAULT_DEVICE_CHALLENGE_TTL_SECONDS, nowSec = Math.floor(Date.now() / 1000), options) {
+        const safeTtl = Math.min(Math.max(MIN_DEVICE_CHALLENGE_TTL_SECONDS, Math.floor(ttlSeconds)), MAX_DEVICE_CHALLENGE_TTL_SECONDS);
+        const challenge = bytesToBase64Url(randomBytes(32));
+        const expiresAt = nowSec + safeTtl;
+        const meta = {
+            vaultId,
+            accountId,
+            deviceId,
+            challenge,
+            issuedAt: nowSec,
+            expiresAt,
+        };
+        if (options?.persistInStore !== false) {
+            const digest = computeDeviceChallengeDigest(vaultId, accountId, deviceId, challenge, expiresAt);
+            this.challengeStore.save(digest, meta);
+        }
+        return meta;
+    }
+    /**
+     * Verifies that a caller genuinely holds the Ed25519 private key of a previously enrolled trusted device
+     * AND consumes the issued single-use challenge atomically (blocking replays both in-memory and across restarts
+     * via `state.usedDeviceChallenges`).
      */
     verifyDeviceProof(state, record, payload, proof, nowSec = Math.floor(Date.now() / 1000)) {
-        if (!proof || typeof proof.deviceId !== 'string' || typeof proof.timestamp !== 'number' || typeof proof.signature !== 'string') {
-            throw new HisnError('AUTH_FAILED', 'إثبات ملكية الجهاز غير مكتمل.');
+        if (!proof ||
+            typeof proof.deviceId !== 'string' ||
+            typeof proof.challenge !== 'string' ||
+            typeof proof.expiresAt !== 'number' ||
+            typeof proof.signature !== 'string') {
+            throw new HisnError('AUTH_FAILED', 'إثبات ملكية الجهاز غير مكتمل أو يفتقد إلى تحدي الاستخدام الواحد (challenge).');
+        }
+        if (!Number.isInteger(proof.expiresAt) || proof.expiresAt <= nowSec) {
+            throw new HisnError('AUTH_FAILED', 'انتهت صلاحية تحدي إثبات ملكية الجهاز.');
+        }
+        if (proof.expiresAt - nowSec > MAX_DEVICE_CHALLENGE_TTL_SECONDS + 5) {
+            throw new HisnError('AUTH_FAILED', 'مدة صلاحية تحدي الجهاز تتجاوز الحد المسموح.');
+        }
+        let challengeBytes;
+        try {
+            challengeBytes = base64UrlToBytes(proof.challenge);
+        }
+        catch {
+            throw new HisnError('AUTH_FAILED', 'ترميز تحدي الجهاز غير صالح.');
+        }
+        if (challengeBytes.length < 32) {
+            throw new HisnError('AUTH_FAILED', 'طول تحدي الجهاز أقل من الحد الآمن (32 بايت).');
         }
         const enrolled = payload.trustedDevices;
         if (!enrolled || !Object.hasOwn(enrolled, proof.deviceId)) {
             throw new HisnError('FORBIDDEN', 'هذا الجهاز غير مسجّل كجهاز موثوق لهذا الحساب.');
-        }
-        if (!Number.isInteger(proof.timestamp) || Math.abs(nowSec - proof.timestamp) > 300) {
-            throw new HisnError('AUTH_FAILED', 'انتهت صلاحية طابع الزمن لإثبات ملكية الجهاز.');
         }
         const pubKey = base64UrlToBytes(enrolled[proof.deviceId]);
         const sig = base64UrlToBytes(proof.signature);
@@ -33,10 +113,22 @@ export class SessionEngine {
             sig.length !== CRYPTO_KEY_LENGTHS.ed25519Signature) {
             throw new HisnError('AUTH_FAILED', 'مفتاح أو توقيع إثبات الجهاز غير صالح.');
         }
-        const challenge = utf8ToBytes(`hisn-device-auth:${state.vaultId}:${record.id}:${proof.deviceId}:${proof.timestamp}`);
+        const digest = computeDeviceChallengeDigest(state.vaultId, record.id, proof.deviceId, proof.challenge, proof.expiresAt);
+        if (state.usedDeviceChallenges && Object.hasOwn(state.usedDeviceChallenges, digest)) {
+            throw new HisnError('AUTH_FAILED', 'تم استخدام تحدي الجهاز هذا مسبقاً (حماية ضد إعادة التشغيل Replay).');
+        }
+        const issued = this.challengeStore.consume(digest, nowSec);
+        if (!issued ||
+            issued.vaultId !== state.vaultId ||
+            issued.accountId !== record.id ||
+            issued.deviceId !== proof.deviceId ||
+            issued.expiresAt !== proof.expiresAt) {
+            throw new HisnError('AUTH_FAILED', 'تحدي إثبات ملكية الجهاز غير معروف أو مستخدم مسبقاً أو لا يطابق هذا الحساب/الجهاز.');
+        }
+        const message = canonicalDeviceProofMessage(state.vaultId, record.id, proof.deviceId, proof.challenge, proof.expiresAt);
         let valid = false;
         try {
-            valid = ed25519.verify(sig, challenge, pubKey);
+            valid = ed25519.verify(sig, message, pubKey);
         }
         catch {
             valid = false;
@@ -44,11 +136,17 @@ export class SessionEngine {
         if (!valid) {
             throw new HisnError('AUTH_FAILED', 'فشل التحقق من توقيع إثبات ملكية الجهاز.');
         }
+        if (!state.usedDeviceChallenges) {
+            state.usedDeviceChallenges = {};
+        }
+        pruneUsedDeviceChallenges(state.usedDeviceChallenges, nowSec);
+        state.usedDeviceChallenges[digest] = proof.expiresAt;
         return proof.deviceId;
     }
     issueToken(state, record, payload, options) {
         const nowSec = Math.floor(Date.now() / 1000);
         const safeTtl = Math.min(Math.max(60, Math.floor(options?.ttlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS)), 86400 * 7);
+        const mfa = Boolean(options?.mfaVerified);
         const claims = {
             v: 1,
             iss: state.vaultId,
@@ -60,7 +158,8 @@ export class SessionEngine {
             tokenVersion: record.tokenVersion,
             iat: nowSec,
             exp: nowSec + safeTtl,
-            mfa: Boolean(options?.mfaVerified),
+            mfa,
+            ...(mfa ? { mfaAt: nowSec, mfaMethod: 'totp' } : {}),
             ...(options?.verifiedDeviceId ? { deviceId: options.verifiedDeviceId } : {}),
         };
         const bodyB64 = bytesToBase64Url(utf8ToBytes(JSON.stringify(claims)));

@@ -7,8 +7,15 @@
  * without breaking backwards compatibility or forcing any UI framework dependency.
  */
 
-import { HisnCore, AuthorityCredentials, AuthorizationContext, LoginInput, RegisterInput } from './engine.ts';
-import { DeviceProof } from './authentication/session-engine.ts';
+import {
+  HisnCore,
+  AuthorityCredentials,
+  AuthorizationContext,
+  LoginInput,
+  RegisterInput,
+  VaultOperationOptions,
+} from './engine.ts';
+import { ChallengeStore } from './authentication/session-engine.ts';
 import { AbacPolicy, AccessDecision } from './policy.ts';
 import {
   AccountRole,
@@ -31,10 +38,11 @@ export interface HisnCreateOptions {
     expectedRootFingerprint?: string;
     minManifestVersion?: number;
   };
+  challengeStore?: ChallengeStore;
   policies?: AbacPolicy[];
 }
 
-export type VaultOperationOptions = AuthorizationContext & { deviceProof?: DeviceProof };
+export type { VaultOperationOptions };
 
 export interface HisnPlatform {
   readonly core: HisnCore;
@@ -69,6 +77,11 @@ export interface HisnPlatform {
   };
   /** Trusted Device Engine (Ed25519 proof-of-possession) */
   readonly devices: {
+    challenge: (
+      username: string,
+      deviceId: string,
+      ttlSeconds?: number,
+    ) => ReturnType<HisnCore['issueDeviceChallenge']>;
     register: (
       username: string,
       password: string,
@@ -120,6 +133,13 @@ export interface HisnPlatform {
   };
   /** Isolated Encrypted Vault Engine (core-enforced RBAC/ABAC/MFA/device/approval) */
   readonly vault: {
+    getSecret: (
+      username: string,
+      password: string,
+      key: string,
+      totpCode?: string,
+      options?: VaultOperationOptions,
+    ) => ReturnType<HisnCore['getSecret']>;
     getSecrets: (
       username: string,
       password: string,
@@ -194,6 +214,7 @@ export const Hisn = {
       minPasswordLength: options.security?.minPasswordLength,
       expectedRootFingerprint: options.security?.expectedRootFingerprint,
       minManifestVersion: options.security?.minManifestVersion,
+      challengeStore: options.challengeStore,
     });
     if (options.policies) {
       for (const p of options.policies) {
@@ -219,6 +240,8 @@ export const Hisn = {
           core.changePassword(username, oldPassword, newPassword, totpCode, allowWeak),
       },
       devices: {
+        challenge: (username, deviceId, ttlSeconds) =>
+          core.issueDeviceChallenge(username, deviceId, ttlSeconds),
         register: (username, password, deviceId, deviceEd25519PublicBase64Url, totpCode) =>
           core.registerDevice(username, password, deviceId, deviceEd25519PublicBase64Url, totpCode),
         revoke: (username, password, deviceId, totpCode) =>
@@ -243,6 +266,8 @@ export const Hisn = {
         disable: (username, password, totpCode) => core.disableTotp(username, password, totpCode),
       },
       vault: {
+        getSecret: (username, password, key, totpCode, opOptions) =>
+          core.getSecret(username, password, key, totpCode, opOptions),
         getSecrets: (username, password, totpCode, opOptions) =>
           core.getSecrets(username, password, totpCode, opOptions),
         setSecret: (username, password, key, value, totpCode, opOptions) =>

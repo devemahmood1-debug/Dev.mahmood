@@ -197,9 +197,18 @@ export function deriveDekSubkeys(dek, purpose) {
  * or single-layer XChaCha20-Poly1305 with strict AAD context binding.
  */
 export function encryptEnvelope(plaintext, keys, aadText, suite) {
+    if (suite !== 'cascade-aes256gcmsiv-xchacha20poly1305' && suite !== 'xchacha20-poly1305') {
+        throw new HisnError('CRYPTO_INTEGRITY', 'منظومة التشفير المطلوبة غير مدعومة.');
+    }
+    if (!(keys.xchachaKey instanceof Uint8Array) || keys.xchachaKey.length !== 32) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح XChaCha20-Poly1305 غير صالح.');
+    }
     const aad = utf8ToBytes(`hisn/v1|suite=${suite}|aad=${aadText}`);
     const nOuter = randomBytes(24);
     if (suite === 'cascade-aes256gcmsiv-xchacha20poly1305') {
+        if (!(keys.aesSivKey instanceof Uint8Array) || keys.aesSivKey.length !== 32) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح AES-256-GCM-SIV غير صالح.');
+        }
         const nInner = randomBytes(12);
         const innerCt = gcmsiv(keys.aesSivKey, nInner, aad).encrypt(plaintext);
         try {
@@ -228,15 +237,37 @@ export function decryptEnvelope(envelope, keys, aadText) {
     if (!envelope || envelope.v !== 1) {
         throw new HisnError('CRYPTO_INTEGRITY', 'إصدار غلاف التشفير غير مدعوم.');
     }
+    if (envelope.suite !== 'cascade-aes256gcmsiv-xchacha20poly1305' &&
+        envelope.suite !== 'xchacha20-poly1305') {
+        throw new HisnError('CRYPTO_INTEGRITY', 'منظومة التشفير داخل الغلاف غير مدعومة.');
+    }
+    if (typeof envelope.nOuter !== 'string' || typeof envelope.ct !== 'string') {
+        throw new HisnError('CRYPTO_INTEGRITY', 'حقول غلاف التشفير غير مكتملة.');
+    }
+    if (!(keys.xchachaKey instanceof Uint8Array) || keys.xchachaKey.length !== 32) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح فك التشفير غير صالح.');
+    }
     const aad = utf8ToBytes(`hisn/v1|suite=${envelope.suite}|aad=${aadText}`);
     const nOuter = base64UrlToBytes(envelope.nOuter);
+    if (nOuter.length !== 24) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول nonce الخارجي (XChaCha20-Poly1305) غير صالح.');
+    }
     const ct = base64UrlToBytes(envelope.ct);
+    if (ct.length < 16) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'النص المشفّر مبتور أو تالف.');
+    }
     try {
         if (envelope.suite === 'cascade-aes256gcmsiv-xchacha20poly1305') {
-            if (!envelope.nInner) {
+            if (!(keys.aesSivKey instanceof Uint8Array) || keys.aesSivKey.length !== 32) {
+                throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح AES-256-GCM-SIV غير صالح.');
+            }
+            if (!envelope.nInner || typeof envelope.nInner !== 'string') {
                 throw new HisnError('CRYPTO_INTEGRITY', 'بيانات التشفير المزدوج غير مكتملة.');
             }
             const nInner = base64UrlToBytes(envelope.nInner);
+            if (nInner.length !== 12) {
+                throw new HisnError('CRYPTO_INTEGRITY', 'طول nonce الداخلي (AES-256-GCM-SIV) غير صالح.');
+            }
             const innerCt = xchacha20poly1305(keys.xchachaKey, nOuter, aad).decrypt(ct);
             try {
                 return gcmsiv(keys.aesSivKey, nInner, aad).decrypt(innerCt);
@@ -244,6 +275,9 @@ export function decryptEnvelope(envelope, keys, aadText) {
             finally {
                 zeroize(innerCt);
             }
+        }
+        if (envelope.nInner !== undefined) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'حقل nInner غير مسموح في منظومة XChaCha20-Poly1305 المفردة.');
         }
         return xchacha20poly1305(keys.xchachaKey, nOuter, aad).decrypt(ct);
     }
@@ -477,13 +511,17 @@ export function computeTotpCode(secretBase32, step) {
         remaining = Math.floor(remaining / 256);
     }
     const digest = hmac(sha1, key, counter);
-    const offset = digest[digest.length - 1] & 0x0f;
-    const binary = ((digest[offset] & 0x7f) << 24) |
-        ((digest[offset + 1] & 0xff) << 16) |
-        ((digest[offset + 2] & 0xff) << 8) |
-        (digest[offset + 3] & 0xff);
-    zeroize(key);
-    return (binary % 1_000_000).toString().padStart(6, '0');
+    try {
+        const offset = digest[digest.length - 1] & 0x0f;
+        const binary = ((digest[offset] & 0x7f) << 24) |
+            ((digest[offset + 1] & 0xff) << 16) |
+            ((digest[offset + 2] & 0xff) << 8) |
+            (digest[offset + 3] & 0xff);
+        return (binary % 1_000_000).toString().padStart(6, '0');
+    }
+    finally {
+        zeroize(key, counter, digest);
+    }
 }
 export function verifyTotpCode(secretBase32, code, lastStepUsed, nowMs = Date.now()) {
     const cleanCode = code.trim();
@@ -493,16 +531,26 @@ export function verifyTotpCode(secretBase32, code, lastStepUsed, nowMs = Date.no
     const currentStep = Math.floor(nowMs / 30_000);
     const codeBytes = utf8ToBytes(cleanCode);
     let matchedStep = -1;
-    for (let drift = -1; drift <= 1; drift++) {
-        const step = currentStep + drift;
-        if (step <= lastStepUsed)
-            continue;
-        const expected = utf8ToBytes(computeTotpCode(secretBase32, step));
-        if (constantTimeEqual(codeBytes, expected)) {
-            matchedStep = step;
+    try {
+        for (let drift = -1; drift <= 1; drift++) {
+            const step = currentStep + drift;
+            if (step <= lastStepUsed)
+                continue;
+            const expected = utf8ToBytes(computeTotpCode(secretBase32, step));
+            try {
+                if (constantTimeEqual(codeBytes, expected)) {
+                    matchedStep = step;
+                }
+            }
+            finally {
+                zeroize(expected);
+            }
         }
+        return { valid: matchedStep !== -1, matchedStep };
     }
-    return { valid: matchedStep !== -1, matchedStep };
+    finally {
+        zeroize(codeBytes);
+    }
 }
 export function buildOtpAuthUri(secretBase32, username, issuer = 'HisnLocalAuth') {
     const label = encodeURIComponent(`${issuer}:${username}`);

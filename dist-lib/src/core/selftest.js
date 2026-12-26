@@ -5,11 +5,12 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { buildAuditExportReport, redactAuditDetail } from './audit.js';
 import { assertValidKdfParams, base64UrlToBytes, bytesToBase64Url, bytesToUtf8, computeTotpCode, decryptEnvelope, encryptEnvelope, generateHybridIdentityKeys, hybridSign, hybridVerify, randomBytes, sha512Base64Url, utf8ToBytes, } from './crypto.js';
+import { canonicalDeviceProofMessage } from './authentication/session-engine.js';
 import { HisnCore } from './engine.js';
 import { PolicyEngine } from './policy.js';
 import { Hisn } from './sdk.js';
 import { MemoryStorageAdapter } from './storage.js';
-import { MAX_REVOKED_TOKENS, pruneRevokedTokens, validateVaultStateSchema } from './validation.js';
+import { MAX_REVOKED_TOKENS, pruneRevokedTokens, validateSessionClaims, validateVaultStateSchema, } from './validation.js';
 async function runOne(id, nameAr, category, fn) {
     const start = performance.now();
     try {
@@ -1018,31 +1019,76 @@ export async function runSecuritySelfTests() {
             setBlocked = e.code === 'FORBIDDEN';
         }
         assert(setBlocked, 'سمحت setSecret بالكتابة دون إثبات الجهاز المطلوب!');
-        // Wrong private key signature MUST be rejected
+        // Legacy timestamp-only proof (no challenge nonce) MUST be rejected
         const nowSec = Math.floor(Date.now() / 1000);
-        const challenge = utf8ToBytes(`hisn-device-auth:${(await mem.read()).vaultId}:${reg.account.id}:laptop-01:${nowSec}`);
-        const forgedSig = ed25519.sign(challenge, otherPriv);
+        const legacyMsg = utf8ToBytes(`hisn-device-auth:${(await mem.read()).vaultId}:${reg.account.id}:laptop-01:${nowSec}`);
+        const legacySig = ed25519.sign(legacyMsg, devPriv);
+        let legacyRejected = false;
+        try {
+            await c.login({
+                username: 'omar',
+                password: pw,
+                deviceProof: { deviceId: 'laptop-01', timestamp: nowSec, signature: bytesToBase64Url(legacySig) },
+            });
+        }
+        catch (e) {
+            legacyRejected = e.code === 'AUTH_FAILED';
+        }
+        assert(legacyRejected, 'قبل النظام إثبات جهاز قديم يعتمد على طابع الزمن وحده دون تحدي!');
+        // Wrong private key signature on a real challenge MUST be rejected
+        const chWrong = await c.issueDeviceChallenge('omar', 'laptop-01');
+        const msgWrong = canonicalDeviceProofMessage(chWrong.vaultId, chWrong.accountId, chWrong.deviceId, chWrong.challenge, chWrong.expiresAt);
+        const forgedSig = ed25519.sign(msgWrong, otherPriv);
         let forgedDevRejected = false;
         try {
             await c.login({
                 username: 'omar',
                 password: pw,
-                deviceProof: { deviceId: 'laptop-01', timestamp: nowSec, signature: bytesToBase64Url(forgedSig) },
+                deviceProof: {
+                    deviceId: 'laptop-01',
+                    challenge: chWrong.challenge,
+                    expiresAt: chWrong.expiresAt,
+                    signature: bytesToBase64Url(forgedSig),
+                },
             });
         }
         catch (e) {
             forgedDevRejected = e.code === 'AUTH_FAILED';
         }
         assert(forgedDevRejected, 'قبل النظام توقيع جهاز بمفتاح غير مسجّل!');
-        // Valid Ed25519 proof succeeds and binds claims.deviceId
-        const validSig = ed25519.sign(challenge, devPriv);
-        const proof = { deviceId: 'laptop-01', timestamp: nowSec, signature: bytesToBase64Url(validSig) };
-        const devLogin = await c.login({ username: 'omar', password: pw, deviceProof: proof });
+        // Valid Ed25519 proof succeeds ONCE and binds claims.deviceId
+        const ch1 = await c.issueDeviceChallenge('omar', 'laptop-01');
+        const msg1 = canonicalDeviceProofMessage(ch1.vaultId, ch1.accountId, ch1.deviceId, ch1.challenge, ch1.expiresAt);
+        const proof1 = {
+            deviceId: 'laptop-01',
+            challenge: ch1.challenge,
+            expiresAt: ch1.expiresAt,
+            signature: bytesToBase64Url(ed25519.sign(msg1, devPriv)),
+        };
+        const devLogin = await c.login({ username: 'omar', password: pw, deviceProof: proof1 });
         assert(devLogin.claims.deviceId === 'laptop-01', 'لم يُربط deviceId داخل الرمز الموقّع!');
         const allowed = await c.checkPermission(devLogin.sessionToken, 'vault:write');
         assert(allowed.allowed, 'رُفض جهاز موثوق بعد إثبات Ed25519 صحيح!');
-        await c.setSecret('omar', pw, 'k', 'v', undefined, { deviceProof: proof });
-        return 'ثبت ربط الجهاز بتوقيع Ed25519 ومنع التراجع لـ RBAC عند غياب أو فشل الإثبات.';
+        // Replaying proof1 within the TTL window MUST be rejected!
+        let replayRejected = false;
+        try {
+            await c.login({ username: 'omar', password: pw, deviceProof: proof1 });
+        }
+        catch (e) {
+            replayRejected = e.code === 'AUTH_FAILED';
+        }
+        assert(replayRejected, 'نجحت إعادة استخدام DeviceProof نفسه (Replay Attack)!');
+        // Fresh challenge for setSecret succeeds
+        const ch2 = await c.issueDeviceChallenge('omar', 'laptop-01');
+        const msg2 = canonicalDeviceProofMessage(ch2.vaultId, ch2.accountId, ch2.deviceId, ch2.challenge, ch2.expiresAt);
+        const proof2 = {
+            deviceId: 'laptop-01',
+            challenge: ch2.challenge,
+            expiresAt: ch2.expiresAt,
+            signature: bytesToBase64Url(ed25519.sign(msg2, devPriv)),
+        };
+        await c.setSecret('omar', pw, 'k', 'v', undefined, { deviceProof: proof2 });
+        return 'ثبت ربط الجهاز بتحدي CSPRNG أحادي الاستخدام ورفض Replay والإثبات القديم.';
     }));
     // 33. P0 #2: Core vault operations enforce RBAC matrix (viewer cannot write/delete)
     results.push(await runOne('vault-core-authorization-matrix', 'فرض مصفوفة الصلاحيات داخل نواة الخزنة (منع viewer من الكتابة والحذف)', 'أمان P0', async () => {
@@ -1309,6 +1355,300 @@ export async function runSecuritySelfTests() {
         const broken = await c.verifyVaultIntegrity(cpAfter);
         assert(!broken.valid, 'لم يكشف verifyVaultIntegrity حذف JTI موقّع من revokedTokenIds!');
         return 'ثبت توقيع TOKEN_REVOKED وتحديث نقطة التثبيت وكشف حذف أي JTI سارٍ.';
+    }));
+    // 40. Confused-deputy defense: caller cannot spoof resource/action on vault operations
+    results.push(await runOne('confused-deputy-blocked', 'منع هجوم Confused Deputy عبر تجاهل resource/action الممرَّر من المستدعي', 'أمان P0', async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'C0nfused!Deputy#Guard2026';
+        await c.register({ username: 'deputy', password: pw });
+        c.addPolicy({
+            id: 'deny-prod-write',
+            effect: 'deny',
+            usernames: ['deputy'],
+            permissions: ['vault:write'],
+            resources: ['secret:prod_*'],
+        });
+        let spoofBlocked = false;
+        try {
+            // Attacker passes a benign resource override pretending to write `secret:public_note`
+            await c.setSecret('deputy', pw, 'prod_db', 'pwned', undefined, {
+                resource: 'secret:public_note',
+                action: 'read',
+            });
+        }
+        catch (e) {
+            spoofBlocked = e.code === 'FORBIDDEN';
+        }
+        assert(spoofBlocked, 'نجح تزوير resource/action لتجاوز سياسة منع الكتابة على secret:prod_db!');
+        // Allowed key still works
+        await c.setSecret('deputy', pw, 'public_note', 'safe_val');
+        return 'تجاهلت النواة resource/action الخارجي وفرضت المورد الفعلي secret:prod_db.';
+    }));
+    // 41. Single-key getSecret isolation & bulk getSecrets explicit-deny protection
+    results.push(await runOne('single-secret-isolation', 'عزل قراءة السر الفردي getSecret وحظر القراءة الجماعية عند وجود منع صريح', 'أمان P0', async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'S1ngle!Secret#Iso2026';
+        await c.register({ username: 'isol_u', password: pw });
+        await c.setSecret('isol_u', pw, 'public_key', 'HELLO_PUBLIC');
+        await c.setSecret('isol_u', pw, 'top_secret', 'NEVER_LEAK_THIS');
+        c.addPolicy({
+            id: 'deny-top-secret-read',
+            effect: 'deny',
+            usernames: ['isol_u'],
+            permissions: ['vault:read'],
+            resources: ['secret:top_secret'],
+        });
+        const pubVal = await c.getSecret('isol_u', pw, 'public_key');
+        assert(pubVal === 'HELLO_PUBLIC', 'فشلت قراءة المفتاح المسموح به عبر getSecret!');
+        const missingVal = await c.getSecret('isol_u', pw, 'does_not_exist');
+        assert(missingVal === null, 'يجب أن يعيد المفتاح غير الموجود null.');
+        let singleBlocked = false;
+        try {
+            await c.getSecret('isol_u', pw, 'top_secret');
+        }
+        catch (e) {
+            singleBlocked = e.code === 'FORBIDDEN';
+        }
+        assert(singleBlocked, 'سمحت getSecret بقراءة مفتاح ممنوع صراحة!');
+        let bulkBlocked = false;
+        try {
+            await c.getSecrets('isol_u', pw);
+        }
+        catch (e) {
+            bulkBlocked = e.code === 'FORBIDDEN';
+        }
+        assert(bulkBlocked, 'سمحت getSecrets بتسريب مفتاح ممنوع صراحة عبر القراءة الجماعية!');
+        return 'نجحت القراءة المعزولة للمسموح وحُظر الممنوع في getSecret وgetSecrets.';
+    }));
+    // 42. Immediate session invalidation on device revocation, enableTotp, and disableTotp
+    results.push(await runOne('session-invalidation-device-mfa', 'إبطال الجلسات فوراً عند إلغاء جهاز أو تفعيل/تعطيل المصادقة الثنائية TOTP', 'أمان P1', async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'R0tate!Session#Life2026';
+        await c.register({ username: 'rot_u', password: pw });
+        // Device revocation invalidates active device session immediately
+        const devPriv = randomBytes(32);
+        const devPub = ed25519.getPublicKey(devPriv);
+        await c.registerDevice('rot_u', pw, 'phone-01', bytesToBase64Url(devPub));
+        const ch = await c.issueDeviceChallenge('rot_u', 'phone-01');
+        const msg = canonicalDeviceProofMessage(ch.vaultId, ch.accountId, ch.deviceId, ch.challenge, ch.expiresAt);
+        const devLogin = await c.login({
+            username: 'rot_u',
+            password: pw,
+            deviceProof: {
+                deviceId: 'phone-01',
+                challenge: ch.challenge,
+                expiresAt: ch.expiresAt,
+                signature: bytesToBase64Url(ed25519.sign(msg, devPriv)),
+            },
+        });
+        await c.verifyToken(devLogin.sessionToken);
+        await c.revokeDevice('rot_u', pw, 'phone-01');
+        let devTokRevoked = false;
+        try {
+            await c.verifyToken(devLogin.sessionToken);
+        }
+        catch (e) {
+            devTokRevoked = e.code === 'TOKEN_INVALID';
+        }
+        assert(devTokRevoked, 'بقي رمز الجهاز الملغى صالحاً بعد revokeDevice!');
+        // enableTotp invalidates prior password-only session
+        const preMfaLogin = await c.login({ username: 'rot_u', password: pw });
+        const { secret } = await c.enableTotp('rot_u', pw);
+        let preMfaRevoked = false;
+        try {
+            await c.verifyToken(preMfaLogin.sessionToken);
+        }
+        catch (e) {
+            preMfaRevoked = e.code === 'TOKEN_INVALID';
+        }
+        assert(preMfaRevoked, 'بقيت الجلسة بدون MFA صالحة بعد enableTotp!');
+        // disableTotp invalidates prior mfa:true session
+        const step = Math.floor(Date.now() / 30_000);
+        const mfaLogin = await c.login({
+            username: 'rot_u',
+            password: pw,
+            totpCode: computeTotpCode(secret, step - 1),
+        });
+        assert(mfaLogin.claims.mfa === true, 'يجب أن تحمل الجلسة mfa=true');
+        await c.disableTotp('rot_u', pw, computeTotpCode(secret, step));
+        let mfaTokRevoked = false;
+        try {
+            await c.verifyToken(mfaLogin.sessionToken);
+        }
+        catch (e) {
+            mfaTokRevoked = e.code === 'TOKEN_INVALID';
+        }
+        assert(mfaTokRevoked, 'بقيت جلسة mfa=true صالحة بعد disableTotp!');
+        return 'أُبطلت الجلسات القديمة فوراً عند إلغاء الجهاز وتفعيل وتعطيل TOTP.';
+    }));
+    // 43. importBackup enforces full integrity (audit + revocation + vaultId match + rollback)
+    results.push(await runOne('import-backup-full-integrity', 'فرض فحص النزاهة الشامل (تدقيق/إبطال/vaultId/rollback) داخل importBackup', 'أمان P1', async () => {
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'B4ckup!Full#Check2026';
+        await c.register({ username: 'bowner', password: pw });
+        const state = await mem.read();
+        assert(state !== null, 'الخزنة فارغة');
+        const makeBackup = async (mutatedState, outerVaultId) => {
+            const { derivePasswordKeys, encryptEnvelope } = await import('./crypto.js');
+            const { KDF_PROFILES } = await import('./crypto.js');
+            const kdf = KDF_PROFILES.interactive;
+            const salt = randomBytes(32);
+            const vId = outerVaultId ?? mutatedState.vaultId;
+            const derived = await derivePasswordKeys('Pass#BackupTest12', salt, kdf, `backup:${vId}`);
+            const env = encryptEnvelope(utf8ToBytes(JSON.stringify(mutatedState)), derived, `backup:${vId}`, 'cascade-aes256gcmsiv-xchacha20poly1305');
+            return {
+                schema: 'hisn-backup/v3',
+                vaultId: vId,
+                exportedAt: new Date().toISOString(),
+                kdf: { alg: 'argon2id', m: kdf.m, t: kdf.t, p: kdf.p, salt: bytesToBase64Url(salt), profile: 'interactive' },
+                integritySha512: sha512Base64Url(utf8ToBytes(env.ct)),
+                envelope: env,
+            };
+        };
+        // 1. Tampered audit log inside valid encrypted backup
+        const badAudit = JSON.parse(JSON.stringify(state));
+        badAudit.auditLog[0].detail = 'FORGED_BACKUP_AUDIT';
+        const badAuditBundle = await makeBackup(badAudit);
+        let auditRejected = false;
+        try {
+            await new HisnCore({ storage: new MemoryStorageAdapter() }).importBackup(badAuditBundle, 'Pass#BackupTest12');
+        }
+        catch (e) {
+            auditRejected = e.code === 'CRYPTO_INTEGRITY';
+        }
+        assert(auditRejected, 'قبل importBackup نسخة احتياطية بسجل تدقيق مزوّر!');
+        // 2. Missing checkpoint inside backup
+        const noCp = JSON.parse(JSON.stringify(state));
+        noCp.auditCheckpoint = null;
+        const noCpBundle = await makeBackup(noCp);
+        let cpRejected = false;
+        try {
+            await new HisnCore({ storage: new MemoryStorageAdapter() }).importBackup(noCpBundle, 'Pass#BackupTest12');
+        }
+        catch (e) {
+            cpRejected = e.code === 'CRYPTO_INTEGRITY';
+        }
+        assert(cpRejected, 'قبل importBackup نسخة احتياطية بدون auditCheckpoint!');
+        // 3. Mismatched vaultId between outer envelope and inner state
+        const mismatchBundle = await makeBackup(state, '11111111-1111-4111-8111-111111111111');
+        let mismatchRejected = false;
+        try {
+            await new HisnCore({ storage: new MemoryStorageAdapter() }).importBackup(mismatchBundle, 'Pass#BackupTest12');
+        }
+        catch (e) {
+            mismatchRejected = e.code === 'CRYPTO_INTEGRITY';
+        }
+        assert(mismatchRejected, 'قبل importBackup نسخة احتياطية لا يتطابق فيها vaultId!');
+        // 4. Rolled-back manifest version when minManifestVersion is pinned
+        const rollbackBundle = await makeBackup(state);
+        let rollbackRejected = false;
+        try {
+            await new HisnCore({ storage: new MemoryStorageAdapter(), minManifestVersion: 99 }).importBackup(rollbackBundle, 'Pass#BackupTest12');
+        }
+        catch (e) {
+            rollbackRejected = e.code === 'CRYPTO_INTEGRITY';
+        }
+        assert(rollbackRejected, 'قبل importBackup نسخة احتياطية بإصدار مانيفست أقدم من الحد المثبت!');
+        return 'رُفضت النسخ الاحتياطية ذات التدقيق المزوّر أو بلا نقطة تثبيت أو vaultId مخالف أو rollback.';
+    }));
+    // 44. Strict CipherEnvelope suite, key length, nonce length & truncated ciphertext checks
+    results.push(await runOne('crypto-envelope-strict-checks', 'التحقق الصارم من منظومة التشفير وأطوال المفاتيح والـ nonces والنص المبتور', 'أساسيات التشفير', async () => {
+        const keys = { aesSivKey: randomBytes(32), xchachaKey: randomBytes(32) };
+        const valid = encryptEnvelope(utf8ToBytes('hello-hisn'), keys, 'ctx', 'cascade-aes256gcmsiv-xchacha20poly1305');
+        const single = encryptEnvelope(utf8ToBytes('hello-single'), keys, 'ctx', 'xchacha20-poly1305');
+        const cases = [
+            () => encryptEnvelope(utf8ToBytes('x'), keys, 'ctx', 'aes-ecb'),
+            () => encryptEnvelope(utf8ToBytes('x'), { aesSivKey: randomBytes(16), xchachaKey: randomBytes(32) }, 'ctx', 'cascade-aes256gcmsiv-xchacha20poly1305'),
+            () => decryptEnvelope({ ...valid, suite: 'unknown' }, keys, 'ctx'),
+            () => decryptEnvelope({ ...valid, nOuter: bytesToBase64Url(randomBytes(12)) }, keys, 'ctx'),
+            () => decryptEnvelope({ ...valid, nInner: bytesToBase64Url(randomBytes(24)) }, keys, 'ctx'),
+            () => decryptEnvelope({ ...valid, ct: bytesToBase64Url(randomBytes(8)) }, keys, 'ctx'),
+            () => decryptEnvelope({ ...single, nInner: bytesToBase64Url(randomBytes(12)) }, keys, 'ctx'),
+        ];
+        for (const fn of cases) {
+            let rejected = false;
+            try {
+                fn();
+            }
+            catch (e) {
+                rejected = e.code === 'CRYPTO_INTEGRITY';
+            }
+            assert(rejected, 'قبل محرك التشفير غلافاً أو مفتاحاً أو nonce غير صالح!');
+        }
+        return 'رُفضت المنظومة المجهولة والمفاتيح/nonces الخاطئة والنص المبتور وnInner الدخيل.';
+    }));
+    // 45. Audit redaction for snake_case/kebab-case/camelCase & unanchoredTailCount tracking
+    results.push(await runOne('audit-redaction-cases-and-tail', 'تنقيح snake_case/kebab-case/camelCase وحساب الذيل غير المثبّت بعد checkpoint', 'سجل التدقيق', async () => {
+        const payload = JSON.stringify({
+            'api-key': 'KEBAB_SECRET_1',
+            session_token: 'SNAKE_TOK_2',
+            private_key: 'SNAKE_PRIV_3',
+            recovery_key: 'SNAKE_REC_4',
+            totp_secret: 'SNAKE_TOTP_5',
+            'master-key': 'KEBAB_MASTER_6',
+            client_secret: 'SNAKE_CLIENT_7',
+            'x-api-key': 'HEADER_KEY_8',
+        });
+        const red = redactAuditDetail(payload);
+        for (const leak of [
+            'KEBAB_SECRET_1',
+            'SNAKE_TOK_2',
+            'SNAKE_PRIV_3',
+            'SNAKE_REC_4',
+            'SNAKE_TOTP_5',
+            'KEBAB_MASTER_6',
+            'SNAKE_CLIENT_7',
+            'HEADER_KEY_8',
+        ]) {
+            assert(!red.includes(leak), `تسربت قيمة في التنقيح (${leak})!`);
+        }
+        const free = 'api-key=FREE_1 session_token=FREE_2 client-secret=FREE_3';
+        const redFree = redactAuditDetail(free);
+        assert(!redFree.includes('FREE_1') && !redFree.includes('FREE_2') && !redFree.includes('FREE_3'), 'تسربت قيمة نصية بصيغة snake/kebab!');
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        await c.register({ username: 'tail_u', password: 'Ta1l!Anchor#Check2026' });
+        const afterReg = await c.verifyAuditLog();
+        assert(afterReg.valid && afterReg.unanchoredTailCount === 0, 'يجب أن يكون unanchoredTailCount=0 بعد حدث موقّع!');
+        await c.exportBackup('Backup!TailPass12', 'interactive');
+        const afterUnsigned = await c.verifyAuditLog();
+        assert(afterUnsigned.valid && afterUnsigned.unanchoredTailCount === 1 && afterUnsigned.latestCheckpointIndex !== null, 'لم يُحسب الذيل غير المثبّت بعد checkpoint بدقة!');
+        return 'نُقّحت كل أنماط التسمية وحُسب unanchoredTailCount=1 بعد حدث غير موقّع.';
+    }));
+    // 46. RFC 6238 TOTP test vector + signed mfaAt/mfaMethod claim enforcement
+    results.push(await runOne('rfc6238-totp-and-mfa-claims', 'متجهات اختبار RFC 6238 لـ TOTP والتحقق من مطالبات mfaAt/mfaMethod الموقّعة', 'أساسيات التشفير', async () => {
+        // RFC 6238 ASCII secret "12345678901234567890" -> Base32: GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ
+        const rfcSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+        assert(computeTotpCode(rfcSecret, Math.floor(59 / 30)) === '287082', 'فشل متجه RFC 6238 عند T=59s!');
+        assert(computeTotpCode(rfcSecret, Math.floor(1111111109 / 30)) === '081804', 'فشل متجه RFC 6238 عند T=1111111109s!');
+        const mem = new MemoryStorageAdapter();
+        const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+        const pw = 'Mfa!Timestamp#Vec2026';
+        await c.register({ username: 'mfa_vec', password: pw });
+        const { secret } = await c.enableTotp('mfa_vec', pw);
+        const login = await c.login({
+            username: 'mfa_vec',
+            password: pw,
+            totpCode: computeTotpCode(secret, Math.floor(Date.now() / 30_000)),
+        });
+        assert(login.claims.mfa === true &&
+            typeof login.claims.mfaAt === 'number' &&
+            login.claims.mfaMethod === 'totp', 'لم تُختم مطالبات mfaAt وmfaMethod عند نجاح TOTP!');
+        // Forged claims with mfa: false and mfaAt set MUST fail validateSessionClaims
+        const nowSec = Math.floor(Date.now() / 1000);
+        let rejected = false;
+        try {
+            validateSessionClaims({ ...login.claims, mfa: false, mfaAt: nowSec }, login.claims.iss, nowSec);
+        }
+        catch (e) {
+            rejected = e.code === 'TOKEN_INVALID';
+        }
+        assert(rejected, 'قُبل حقل mfaAt مع mfa=false!');
+        return 'تطابقت متجهات RFC 6238 وتحققت مطالبات mfaAt/mfaMethod الموقّعة.';
     }));
     return results;
 }

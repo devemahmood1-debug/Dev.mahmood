@@ -110,6 +110,10 @@ export class FileStorageAdapter {
     }
     async readLockMeta(file) {
         try {
+            const stat = await fs.lstat(file);
+            if (!stat.isFile() || stat.size > 4096) {
+                return null;
+            }
             const raw = await fs.readFile(file, 'utf8');
             const parsed = JSON.parse(raw);
             if (parsed &&
@@ -257,11 +261,14 @@ export class FileStorageAdapter {
     async read() {
         await this.assertRealPathConfined(this.filePath);
         try {
-            const stat = await fs.stat(this.filePath);
-            if (!stat.isFile()) {
+            const lstat = await fs.lstat(this.filePath);
+            if (lstat.isSymbolicLink()) {
+                throw new HisnError('INVALID_INPUT', 'تم رفض ملف الخزنة لأنه رابط رمزي (symlink).');
+            }
+            if (!lstat.isFile()) {
                 throw new HisnError('CRYPTO_INTEGRITY', 'مسار ملف الخزنة ليس ملفاً عادياً.');
             }
-            if (stat.size > MAX_VAULT_FILE_BYTES) {
+            if (lstat.size > MAX_VAULT_FILE_BYTES) {
                 throw new HisnError('CRYPTO_INTEGRITY', `حجم ملف الخزنة يتجاوز الحد الأقصى المسموح (${MAX_VAULT_FILE_BYTES} بايت).`);
             }
             const raw = await fs.readFile(this.filePath, 'utf8');
@@ -315,6 +322,10 @@ export class FileStorageAdapter {
     async clear() {
         await this.assertRealPathConfined(this.filePath);
         try {
+            const lstat = await fs.lstat(this.filePath);
+            if (lstat.isSymbolicLink()) {
+                throw new HisnError('INVALID_INPUT', 'تم رفض حذف ملف الخزنة لأنه رابط رمزي (symlink).');
+            }
             await fs.unlink(this.filePath);
             await this.syncParentDir(path.dirname(this.filePath));
         }

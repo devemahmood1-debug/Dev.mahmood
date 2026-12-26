@@ -33,8 +33,11 @@ const SENSITIVE_FIELD_NAMES = new Set([
     'pwd',
     'passphrase',
     'secret',
+    'clientsecret',
+    'masterkey',
     'totp',
     'totpsecret',
+    'otp',
     'privatekey',
     'ed25519secretkey',
     'mldsa87secretkey',
@@ -44,18 +47,23 @@ const SENSITIVE_FIELD_NAMES = new Set([
     'pqsecret',
     'recoverykey',
     'apikey',
-    'api_key',
+    'xapikey',
     'token',
     'sessiontoken',
     'accesstoken',
     'refreshtoken',
+    'idtoken',
     'bearer',
     'authorization',
     'dek',
     'authverifier',
     'verifier',
     'seed',
+    'mnemonic',
 ]);
+function normalizeFieldName(key) {
+    return key.toLowerCase().replace(/[-_]/g, '');
+}
 function scrubObjectRecursive(value, depth = 0) {
     if (depth > 8)
         return '[REDACTED_DEPTH]';
@@ -65,7 +73,7 @@ function scrubObjectRecursive(value, depth = 0) {
     if (value && typeof value === 'object') {
         const out = {};
         for (const [k, v] of Object.entries(value)) {
-            if (SENSITIVE_FIELD_NAMES.has(k.toLowerCase())) {
+            if (SENSITIVE_FIELD_NAMES.has(normalizeFieldName(k))) {
                 out[k] = '[REDACTED]';
             }
             else {
@@ -86,7 +94,7 @@ function scrubFreeText(text) {
         .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+/g, '[REDACTED_TOKEN]')
         .replace(/HISN-[0-9A-F-]{20,}/gi, '[REDACTED_RECOVERY_KEY]')
         .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED_TOKEN]')
-        .replace(/(["']?(?:password|passwd|pwd|passphrase|secret|totpSecret|totp|privateKey|recoveryKey|apiKey|api_key|token|sessionToken|accessToken|refreshToken|bearer|authorization|dek|authVerifier|verifier|seed)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi, '$1[REDACTED]');
+        .replace(/(["']?(?:password|passwd|pwd|passphrase|secret|client[-_]?secret|master[-_]?key|totp[-_]?secret|totp|otp|private[-_]?key|ed25519[-_]?secret[-_]?key|mldsa87[-_]?secret[-_]?key|x25519[-_]?secret[-_]?key|mlkem1024[-_]?secret[-_]?key|recovery[-_]?key|x[-_]?api[-_]?key|api[-_]?key|session[-_]?token|access[-_]?token|refresh[-_]?token|id[-_]?token|token|bearer|authorization|dek|auth[-_]?verifier|verifier|seed|mnemonic)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi, '$1[REDACTED]');
 }
 /**
  * Structure-aware + free-text audit detail scrubber.
@@ -374,11 +382,20 @@ export function verifyAuditLogState(state, externalCheckpoint) {
         }
         checkpointVerified = true;
     }
+    let latestCheckpointIndex = null;
+    for (const cp of checkpointsToVerify) {
+        latestCheckpointIndex = latestCheckpointIndex === null ? cp.index : Math.max(latestCheckpointIndex, cp.index);
+    }
+    const unanchoredTailCount = latestCheckpointIndex !== null
+        ? Math.max(0, state.auditLog.length - (latestCheckpointIndex + 1))
+        : state.auditLog.length;
     return {
         valid: true,
         totalEntries: state.auditLog.length,
         signedEntries,
         checkpointVerified,
+        latestCheckpointIndex,
+        unanchoredTailCount,
         brokenAtIndex: null,
         reason: null,
     };

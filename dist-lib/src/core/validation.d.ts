@@ -8,6 +8,7 @@ export declare const MAX_TOKEN_BYTES: number;
 export declare const MAX_TOKEN_TTL_SECONDS: number;
 export declare const MAX_REVOKED_TOKENS = 10000;
 export declare const MAX_USED_APPROVALS = 10000;
+export declare const MAX_USED_DEVICE_CHALLENGES = 10000;
 export declare const MAX_ACCOUNTS_COUNT = 50000;
 export declare const MAX_AUDIT_ENTRIES = 100000;
 export declare const CRYPTO_KEY_LENGTHS: {
@@ -44,3 +45,5 @@ export declare function pruneRevokedTokens(revoked: Record<string, number>, nowS
     reserveSlot?: boolean;
 }): void;
 export declare function pruneUsedApprovals(used: Record<string, number>, nowSec: number): void;
+export declare function pruneUsedDeviceChallenges(used: Record<string, number>, nowSec: number): void;
+export declare function validateBackupBundleSchema(bundle: unknown): void;

@@ -46,16 +46,19 @@ node dist-lib/cli.js selftest
 - **تنقيح سجل التدقيق المتقدم:** تنقيح متكرر لكائنات JSON وحقول الأسرار و`Bearer` ومفاتيح `PEM` و`hisn1.*` و`eyJ*` و`HISN-*`، مع إعادة التنقيح عند تصدير تقرير التدقيق (`buildAuditExportReport()`).
 - **تخزين IndexedDB وFileStorageAdapter:** ينتظر `IndexedDbStorageAdapter` اكتمال المعاملة (`tx.oncomplete`) ويدعم Web Locks API عند توفرها؛ ويفرض `FileStorageAdapter` احتواء `realpath`، وحدّ `16 MiB`، وقفل PID حي مع `fsync()` للمجلد الأب.
 
-## أمثلة CLI والاختبارات (39 اختباراً أمنياً + اختبارات تكامل Node)
+## أمثلة CLI والاختبارات (46 اختباراً أمنياً + اختبارات تكامل وعدائية وقياس أداء)
 
 ```bash
 npm run build:lib
 node dist-lib/cli.js selftest
 node tests/integration.mjs
+node tests/adversarial.mjs
+node tests/benchmark.mjs
 
 npm run -s hisn -- init --kdf standard --suite cascade --json
 HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- register --user admin --password-env HISN_PW --json
 HISN_PW='Str0ng!Vault#Passphrase2026' HISN_VAL='secret-123' npm run -s hisn -- data set --user admin --key api_key --password-env HISN_PW --val-env HISN_VAL --json
+HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- data get --user admin --key api_key --password-env HISN_PW --json
 HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- revoke --token "<TOKEN>" --user admin --password-env HISN_PW --json
 npm run -s hisn -- verify-vault --pin-root "<ROOT_FINGERPRINT>" --min-manifest-version 2 --json
 npm run -s hisn -- audit --json
@@ -101,3 +104,10 @@ const health = await hisn.integrity.healthReport();
 ```
 
 > كما يبقى `new HisnCore({ storage, ... })` مدعوماً بالكامل للتوافق العكسي.
+
+## تغييرات أمنية غير متوافقة مع الإصدارات الأقدم (Breaking Security Upgrades)
+
+1. **إزالة `resource` و`action` من خيارات عمليات الخزنة:** لم تعد دوال `getSecret` و`getSecrets` و`setSecret` و`deleteSecret` و`unsealMessage` تقبل `resource` أو `action` من المستدعي؛ تُشتق الموارد والأفعال داخلياً فقط لمنع تجاوز سياسات الصلاحيات (Confused Deputy).
+2. **تحديات CSPRNG أحادية الاستخدام لإثبات الجهاز (`DeviceProof`):** لم يعد يُقبل إثبات الجهاز المبني على طابع الزمن وحده. يجب أولاً طلب تحدٍ عبر `core.issueDeviceChallenge(username, deviceId)` أو `hisn.devices.challenge(username, deviceId)`، ثم توقيع رسالة `hisn-device-auth/v2:...` بمفتاح Ed25519 الخاص بالجهاز. تُرفَض إعادة استخدام أي تحدٍ داخل الذاكرة وعبر إعادة التشغيل (`usedDeviceChallenges`).
+3. **إبطال الجلسات فوراً عند إلغاء الجهاز أو تغيير MFA:** تقوم `revokeDevice()` و`enableTotp()` و`disableTotp()` الآن برفع `tokenVersion` فوراً، فتُبطَل جميع الرموز الصادرة مسبقاً تلقائياً.
+4. **قراءة سر واحد معزول:** أُضيفت `getSecret(username, password, key, totpCode?, options?)` و`data get --key <name>` لتطبيق سياسات القراءة على `secret:<key>` منفرداً، كما تفشل `getSecrets()` بشكل آمن (`FORBIDDEN`) إذا وُجد منع صريح على أي مفتاح داخل الخزنة.

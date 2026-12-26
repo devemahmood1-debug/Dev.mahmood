@@ -231,6 +231,8 @@ export interface VaultState {
   revokedTokenIds: Record<string, number>; // jti -> expiry epoch seconds
   /** Single-use consumed owner approval IDs -> expiry epoch seconds (optional for backwards compat) */
   usedApprovalIds?: Record<string, number>;
+  /** Single-use consumed device proof challenge digests -> expiry epoch seconds (optional for backwards compat) */
+  usedDeviceChallenges?: Record<string, number>;
   auditLog: AuditEntry[];
 }
 
@@ -268,8 +270,22 @@ export interface SessionClaims {
   exp: number; // epoch seconds
   /** True ONLY when the issuing authentication actually verified TOTP against encrypted payload.totpSecret */
   mfa?: boolean;
+  /** Epoch seconds when MFA was actually verified (present ONLY when mfa === true) */
+  mfaAt?: number;
+  /** MFA factor verified (present ONLY when mfa === true) */
+  mfaMethod?: 'totp';
   /** Set ONLY when the device proved possession of an enrolled trusted device Ed25519 private key */
   deviceId?: string;
+}
+
+export interface DeviceChallenge {
+  vaultId: string;
+  accountId: string;
+  deviceId: string;
+  /** 32-byte CSPRNG random challenge encoded as base64url */
+  challenge: string;
+  issuedAt: number; // epoch seconds
+  expiresAt: number; // epoch seconds
 }
 
 export interface OwnerApprovalToken {
@@ -355,6 +371,10 @@ export interface AuditVerificationResult {
   totalEntries: number;
   signedEntries: number;
   checkpointVerified: boolean;
+  /** Index of the latest verified hybrid-signed checkpoint, or null if none */
+  latestCheckpointIndex?: number | null;
+  /** Number of entries appended AFTER the latest verified checkpoint (unanchored tail) */
+  unanchoredTailCount?: number;
   brokenAtIndex: number | null;
   reason: string | null;
 }

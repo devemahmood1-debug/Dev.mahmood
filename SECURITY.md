@@ -8,7 +8,7 @@
 - **`@noble/curves` (2.5.x):** Ed25519، X25519 — مدقَّقة تاريخياً.
 - **`@noble/post-quantum` (0.8.x):** ML-DSA-87 (FIPS 204)، ML-KEM-1024 (FIPS 203) — تنفيذ أحدث لم يُحظَ بعد بنفس مستوى المراجعة والتدقيق التاريخي طويل الأمد للحزم الكلاسيكية. لهذا تُدمَج **بشكل هجين** مع Ed25519 وX25519 بحيث لا تسقط الأمان الكلاسيكي لو وُجد خلل مستقبلي في الخوارزمية الأحدث.
 
-> **تنبيه مهني:** استخدام خوارزميات ما بعد الكم والتشفير المزدوج يرفع كلفة الهجوم التشفيري المستقبلي، لكنه لا يعالج أخطاء المنطق أو الصلاحيات أو اختراق نظام التشغيل؛ لذا تُختبر الضمانات المنطقية والتشغيلية مباشرة عبر 39 اختباراً أمنياً آلياً (`selftest`) واختبارات تكامل Node (`tests/integration.mjs`) تشمل الروابط الرمزية وحدّ `16 MiB` والتزامن متعدد العمليات و`IndexedDB`. لا تغني الاختبارات الداخلية عن مراجعة أمنية مستقلة (third-party audit).
+> **تنبيه مهني:** استخدام خوارزميات ما بعد الكم والتشفير المزدوج يرفع كلفة الهجوم التشفيري المستقبلي، لكنه لا يعالج أخطاء المنطق أو الصلاحيات أو اختراق نظام التشغيل؛ لذا تُختبر الضمانات المنطقية والتشغيلية مباشرة عبر 46 اختباراً أمنياً آلياً (`selftest`) واختبارات تكامل Node (`tests/integration.mjs`) ومجموعة الاختبارات العدائية وفحص المستهلك الخارجي (`tests/adversarial.mjs`) تشمل الروابط الرمزية وحدّ `16 MiB` والتزامن متعدد العمليات و`IndexedDB` ومنع Replay وConfused Deputy. لا تغني الاختبارات الداخلية عن مراجعة أمنية مستقلة (third-party audit).
 
 ## الضمانات المنفّذة في `v0.3.0` (`hisn-vault/v3`)
 
@@ -39,6 +39,10 @@
     - **التحقق البنيوي الكامل وحدّ الحجم:** يتحقق `validateVaultStateSchema()` من كل `AuditEntry` و`auditCheckpoint` و`manifest` و`selfCert` و`usedApprovalIds` ورفض `__proto__`/`constructor`/`prototype`، مع فرض `MAX_VAULT_FILE_BYTES = 16 MiB` قبل القراءة في `FileStorageAdapter` و`IndexedDbStorageAdapter`.
     - **تنقيح JSON وإعادة التنقيح عند التصدير:** ينقّح `redactAuditDetail()` كائنات JSON المتداخلة وحقول الأسرار و`Bearer` و`PEM` و`hisn1.*` و`eyJ*` و`HISN-*`، ويعيد `buildAuditExportReport()` تنقيح كل إدخال عند التصدير.
     - `assertValidKdfParams()` يُلزم بوجود `alg === 'argon2id'` صراحةً، وتُنفَّذ `getVaultSummary()` داخل `withLock()`.
+  - **حماية Confused Deputy وعزل `getSecret()`:** لا تقبل عمليات الخزنة (`getSecret`, `getSecrets`, `setSecret`, `deleteSecret`, `unsealMessage`) تجاوز `resource` أو `action` من المستدعي؛ وتُشتق داخلياً من المورد الفعلي (`secret:<key>`). كما تفشل `getSecrets()` بشكل آمن (`FORBIDDEN`) إذا استهدف منع صريح أي مفتاح داخل الخزنة.
+  - **مقاومة إعادة التشغيل (`DeviceProof` Replay Defense):** يتطلب إثبات الجهاز تحدي CSPRNG أحادي الاستخدام يصدر عبر `issueDeviceChallenge()` (`hisn-device-auth/v2:...`) ويُستهلك ذرياً داخل الذاكرة (`ChallengeStore`) وبشكل دائم داخل `state.usedDeviceChallenges`، مع رفض الإثباتات القديمة المعتمدة على طابع الزمن وحده.
+  - **إبطال الجلسات الفوري وتوثيق MFA:** ترفع `revokeDevice()` و`enableTotp()` و`disableTotp()` قيمة `tokenVersion` فوراً لإبطال جميع الجلسات السابقة، وتختم الجلسات الموثقة فعلياً بـ `mfaAt` و`mfaMethod: 'totp'`.
+  - **فحص النزاهة الشامل للاستعادة والتشفير والملفات:** ينفّذ `importBackup()` فحص `validateBackupBundleSchema()` وتطابق `vaultId` و`IntegrityEngine.verify()` (مانيفست، إصدار rollback، بصمة الجذر، التدقيق، نقطة التثبيت، واتساق الإبطال). وترفض `encryptEnvelope()`/`decryptEnvelope()` أطوال المفاتيح والـ nonces الخاطئة والنص المبتور و`nInner` في النمط المفرد. ويُبلغ `verifyAuditLog()` عن `latestCheckpointIndex` و`unanchoredTailCount`، كما يُطابق `redactAuditDetail()` صيغ `snake_case` و`kebab-case` و`camelCase`.
 
 ## حدود صريحة (مهاجم يملك كتابة مطلقة على القرص أو المتصفح)
 

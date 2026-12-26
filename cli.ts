@@ -187,7 +187,7 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   verify-vault [--pin-root <fp>] [--min-manifest-version <n>]  فحص نزاهة المانيفست وسجل التدقيق
   list                                        عرض ملخص الحسابات (بدون أسرار)
   data set --user <u> --key <name>            حفظ سر معزول (القيمة عبر --val-env أو --val-stdin)
-  data get --user <u> [--totp <6>]            قراءة أسرار الحساب المعزولة
+  data get --user <u> [--key <name>] [--totp <6>]  قراءة سر واحد أو جميع أسرار الحساب المعزولة
   data del --user <u> --key <name>            حذف سر من خزنة الحساب
   seal --to <u> --msg <text> [--out <file>]   ختم رسالة (X25519 + ML-KEM-1024)
   unseal --user <u> --in <file> [--totp <6>]  فك ختم رسالة مشفّرة
@@ -400,8 +400,14 @@ async function main(): Promise<void> {
         await core.setSecret(username, password, key, val, totpCode);
         printOut({ ok: true, saved: key }, asJson);
       } else if (subcommand === 'get') {
-        const secrets = await core.getSecrets(username, password, totpCode);
-        printOut({ ok: true, secrets }, asJson);
+        const key = strFlag(flags, 'key');
+        if (key) {
+          const value = await core.getSecret(username, password, key, totpCode);
+          printOut({ ok: true, key, value }, asJson);
+        } else {
+          const secrets = await core.getSecrets(username, password, totpCode);
+          printOut({ ok: true, secrets }, asJson);
+        }
       } else if (subcommand === 'del') {
         const key = strFlag(flags, 'key');
         if (!key) throw new HisnError('INVALID_INPUT', 'يجب تحديد --key <secretName>.');

@@ -6,8 +6,8 @@
  * Exposes independent domain engines over the verified `HisnCore` engine
  * without breaking backwards compatibility or forcing any UI framework dependency.
  */
-import { HisnCore, AuthorityCredentials, AuthorizationContext, LoginInput, RegisterInput } from './engine.ts';
-import { DeviceProof } from './authentication/session-engine.ts';
+import { HisnCore, AuthorityCredentials, AuthorizationContext, LoginInput, RegisterInput, VaultOperationOptions } from './engine.ts';
+import { ChallengeStore } from './authentication/session-engine.ts';
 import { AbacPolicy, AccessDecision } from './policy.ts';
 import { AccountRole, BackupBundle, CipherSuiteId, KdfProfileId, OwnerApprovalToken, Permission, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter } from './types.ts';
 export interface HisnCreateOptions {
@@ -19,11 +19,10 @@ export interface HisnCreateOptions {
         expectedRootFingerprint?: string;
         minManifestVersion?: number;
     };
+    challengeStore?: ChallengeStore;
     policies?: AbacPolicy[];
 }
-export type VaultOperationOptions = AuthorizationContext & {
-    deviceProof?: DeviceProof;
-};
+export type { VaultOperationOptions };
 export interface HisnPlatform {
     readonly core: HisnCore;
     /** Identity Engine */
@@ -42,6 +41,7 @@ export interface HisnPlatform {
     };
     /** Trusted Device Engine (Ed25519 proof-of-possession) */
     readonly devices: {
+        challenge: (username: string, deviceId: string, ttlSeconds?: number) => ReturnType<HisnCore['issueDeviceChallenge']>;
         register: (username: string, password: string, deviceId: string, deviceEd25519PublicBase64Url: string, totpCode?: string) => ReturnType<HisnCore['registerDevice']>;
         revoke: (username: string, password: string, deviceId: string, totpCode?: string) => ReturnType<HisnCore['revokeDevice']>;
     };
@@ -75,6 +75,7 @@ export interface HisnPlatform {
     };
     /** Isolated Encrypted Vault Engine (core-enforced RBAC/ABAC/MFA/device/approval) */
     readonly vault: {
+        getSecret: (username: string, password: string, key: string, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['getSecret']>;
         getSecrets: (username: string, password: string, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['getSecrets']>;
         setSecret: (username: string, password: string, key: string, value: string, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['setSecret']>;
         deleteSecret: (username: string, password: string, key: string, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['deleteSecret']>;
