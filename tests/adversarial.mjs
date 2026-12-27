@@ -899,6 +899,74 @@ try {
     assert.equal(outerResult, null, 'Outer call MUST NOT succeed after inner already consumed');
   });
 
+  // 19. Concurrent password change with active session verification & device revocation
+  await check('concurrency-password-change-and-device-revocation', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const oldPw = '0ld!PassWord#2026';
+    const newPw = 'N3w!PassWord#2026';
+    const reg = await core.register({ username: 'conc_pw', password: oldPw });
+    const devPriv = randomBytes(32);
+    await core.registerDevice('conc_pw', oldPw, 'laptop1', bytesToBase64Url(ed25519.getPublicKey(devPriv)));
+    const beforeSess = await core.login({ username: 'conc_pw', password: oldPw });
+
+    // Run password change concurrently with multiple verifications; never corrupt vault or throw internal error
+    const ops = await Promise.allSettled([
+      core.changePassword('conc_pw', oldPw, newPw),
+      core.verifyToken(beforeSess.sessionToken),
+      core.verifyToken(reg.sessionToken),
+    ]);
+    assert.equal(ops[0].status, 'fulfilled', 'Password change must succeed');
+    // After password change completes, ALL prior tokens MUST be invalidated
+    await assert.rejects(
+      () => core.verifyToken(beforeSess.sessionToken),
+      (err) => err instanceof HisnError && err.code === 'TOKEN_INVALID',
+    );
+    await assert.rejects(
+      () => core.verifyToken(reg.sessionToken),
+      (err) => err instanceof HisnError && err.code === 'TOKEN_INVALID',
+    );
+    // New password logs in cleanly and revoking device bumps version again
+    const afterSess = await core.login({ username: 'conc_pw', password: newPw });
+    await Promise.all([
+      core.revokeDevice('conc_pw', newPw, 'laptop1'),
+      core.verifyVaultIntegrity(),
+    ]);
+    await assert.rejects(
+      () => core.verifyToken(afterSess.sessionToken),
+      (err) => err instanceof HisnError && err.code === 'TOKEN_INVALID',
+    );
+    const finalInt = await core.verifyVaultIntegrity();
+    assert.equal(finalInt.valid, true);
+  });
+
+  // 20. Concurrent backup restore serialized with reads/writes
+  await check('concurrency-backup-restore-serialized', async () => {
+    const baseDir = path.join(tmpRoot, 'backup-conc-dir');
+    await fs.mkdir(baseDir, { recursive: true });
+    const adapter = new FileStorageAdapter('vault.json', { allowedBaseDir: baseDir });
+    const core = new HisnCore({ storage: adapter, defaultKdfProfile: 'interactive' });
+    const pw = 'Bkp!OwnerPass#2026';
+    const bkpPw = 'Backup!Pass#2026';
+    await core.register({ username: 'bkp_owner', password: pw });
+    await core.setSecret('bkp_owner', pw, 'snap', 'v1');
+    const bundle = await core.exportBackup(bkpPw, 'interactive');
+    await core.setSecret('bkp_owner', pw, 'snap', 'v2');
+
+    // Run importBackup concurrently with read & integrity check — lock must serialize without corruption
+    const settled = await Promise.allSettled([
+      core.importBackup(bundle, bkpPw, { username: 'bkp_owner', password: pw }),
+      core.getSecret('bkp_owner', pw, 'snap'),
+      core.verifyVaultIntegrity(),
+    ]);
+    assert.equal(settled[0].status, 'fulfilled', 'Authorized backup restore must succeed');
+    assert.equal(settled[1].status, 'fulfilled', 'Serialized secret read must succeed');
+    assert.ok(settled[1].value === 'v1' || settled[1].value === 'v2');
+    assert.equal(settled[2].status, 'fulfilled');
+    assert.equal(settled[2].value.valid, true);
+    assert.equal(await core.getSecret('bkp_owner', pw, 'snap'), 'v1');
+    assert.equal((await core.verifyVaultIntegrity()).valid, true);
+  });
+
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
 } finally {
   await fs.rm(tmpRoot, { recursive: true, force: true });

@@ -39,31 +39,32 @@
     "test:vectors": "node tests/vectors.mjs",
     "test:integration": "node tests/integration.mjs",
     "test:adversarial": "node tests/adversarial.mjs",
+    "test:fuzz": "node tests/fuzz.mjs",
     "test:bench": "node tests/benchmark.mjs",
     "verify:supply-chain": "node scripts/verify-supply-chain.mjs",
-    "test": "npm run build:lib && npm run test:selftest && npm run test:vectors && npm run test:integration && npm run test:adversarial",
+    "test": "npm run build:lib && npm run test:selftest && npm run test:vectors && npm run test:integration && npm run test:adversarial && npm run test:fuzz",
     "hisn": "tsx cli.ts"
   },
   "dependencies": {
     "@noble/ciphers": "^2.5.0",
     "@noble/curves": "^2.5.2",
     "@noble/hashes": "^2.5.1",
-    "@noble/post-quantum": "^0.8.1",
-    "@tailwindcss/vite": "^4.3.3",
-    "@vitejs/plugin-react": "^6.1.1",
-    "lucide-react": "^0.546.0",
-    "react": "^19.0.1",
-    "react-dom": "^19.0.1",
-    "vite": "^8.3.0"
+    "@noble/post-quantum": "^0.8.1"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.1",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
+    "lucide-react": "^0.546.0",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vite": "^8.3.0"
   }
 }

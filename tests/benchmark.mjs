@@ -8,6 +8,8 @@ import path from 'node:path';
 
 const coreUrl = pathToFileURL(path.resolve('dist-lib/src/core/index.js')).href;
 const {
+  HisnCore,
+  MemoryStorageAdapter,
   KDF_PROFILES,
   derivePasswordKeys,
   encryptEnvelope,
@@ -83,3 +85,18 @@ await bench('Cascade AEAD Encrypt (4 KiB)', 20, () => {
 await bench('Cascade AEAD Decrypt (4 KiB)', 20, () => {
   decryptEnvelope(env, aeadKeys, 'bench');
 });
+
+const mem = new MemoryStorageAdapter();
+const core = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+const reg = await core.register({ username: 'bench_owner', password: 'Bench!Owner#2026' });
+const stateSnap = await mem.read();
+
+await bench('Session Verify (hybrid + manifest)', 5, () => core.verifyToken(reg.sessionToken));
+await bench('Vault Integrity Verify (1 account)', 5, () => core.verifyVaultIntegrity());
+await bench('MemoryStorage write (1 account)', 10, () => mem.write(stateSnap));
+await bench('MemoryStorage read + schema validate', 10, () => mem.read());
+
+const memUsage = process.memoryUsage();
+console.log(
+  `\nMemory snapshot: rss=${(memUsage.rss / 1024 / 1024).toFixed(1)} MiB  heapUsed=${(memUsage.heapUsed / 1024 / 1024).toFixed(1)} MiB`,
+);

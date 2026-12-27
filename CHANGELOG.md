@@ -23,6 +23,19 @@ This project follows [Semantic Versioning](https://semver.org/) (note: in `0.x.y
 - Added `scripts/verify-supply-chain.mjs` (CycloneDX 1.5 SBOM, runtime license allowlist, static secret scan, `dist-lib` integrity checks).
 - Added `.github/workflows/ci.yml` and `.github/workflows/release.yml` (least-privilege GitHub Actions workflows).
 - Added `docs/THREAT_MODEL.md`, `docs/CRYPTOGRAPHY.md`, `docs/STANDARDS_MAPPING.md`, `docs/API_AND_MIGRATION.md`, and `CONTRIBUTING.md`.
+- **Additional Hardening & Readiness (still `0.4.0`):**
+  - Moved UI/build packages (`react`, `react-dom`, `vite`, `tailwindcss`, `@tailwindcss/vite`, `@vitejs/plugin-react`, `lucide-react`) to `devDependencies`; runtime `dependencies` now contain only the 4 `@noble/*` packages.
+  - `PermissionEngine`: validated finite positive `ttlSeconds` and safe positive integer `nowSec`/`iat`/`exp`, switched signatures/keys to `strictBase64UrlToBytes()` inside `try/catch`.
+  - `PolicyEngine`: enforced strict ISO-8601 `expiresAt` and finite non-negative `nowMs` in `evaluate()` so `NaN` cannot bypass expiring `deny` rules.
+  - `MemoryStorageAdapter` & `IndexedDbStorageAdapter`: switched `16 MiB` cap enforcement to UTF-8 byte length, validated `dbName`, and eliminated double `JSON.stringify` on write.
+  - `audit-engine.ts`: guarded `base64UrlToBytes`/`hybridVerify` in `verifyAuditLogState()` and validated `nowSec` in `verifyRevocationConsistency()`.
+  - `validation.ts`: switched `assertBase64UrlLength`, `validateTokenFormat`, and salt checks to canonical `strictBase64UrlToBytes()` and safe integers.
+  - `cli.ts`: null-prototype `flags` map blocking prototype keys, fail-closed validation for `--kdf`/`--suite`/`--ttl`/`--min-manifest-version`, bounded JSON reads (`24 MiB`) with clean parse errors.
+  - `health.ts`: guarded `Object.hasOwn` on counter maps.
+  - Added **RFC 7748** (X25519) & **RFC 9106** (Argon2id §5.3) KAT vectors to `tests/vectors.mjs`.
+  - Added deterministic seeded fuzz/property suite (`tests/fuzz.mjs`), concurrency tests #19–#20 (`tests/adversarial.mjs`), and expanded `tests/benchmark.mjs`.
+  - Upgraded `scripts/verify-supply-chain.mjs` (recursive direct + transitive license check, runtime UI package ban, `files` hygiene), `.github/workflows/{ci,codeql,release}.yml` (OS/Node 20-22-24 matrix, dependency review, CodeQL, SLSA provenance attestation).
+  - Added governance (`CODE_OF_CONDUCT.md`, `SUPPORT.md`, `GOVERNANCE.md`, PR/issue templates), runnable `examples/`, and full `docs/` suite (`INSTALLATION`, `QUICK_START`, `API_REFERENCE`, `ARCHITECTURE`, `KEY_MANAGEMENT`, `STORAGE_SECURITY`, `BACKUP_AND_RECOVERY`, `PLATFORM_COMPATIBILITY`, `SECURITY_LIMITATIONS`, `RELEASE_PROCESS`, `MIGRATION_GUIDE`, `EXTERNAL_AUDIT_PLAN`).
 
 ## [0.3.0] - 2026-12-26
 - Prior modular `HISN 2.0` hardening release (`hisn-vault/v3`, `Hisn.create()` SDK, `PolicyEngine` RBAC+ABAC, signed `claims.mfa`/`deviceId`, `OwnerApprovalToken`, `FileStorageAdapter` & `IndexedDbStorageAdapter` hardening, 46-test `selftest`).

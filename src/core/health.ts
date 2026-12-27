@@ -46,11 +46,14 @@ export function buildSecurityHealthReport(
 
   const accounts = state ? Object.values(state.accounts) : [];
   for (const acc of accounts) {
-    byRole[acc.role] = (byRole[acc.role] ?? 0) + 1;
+    if (Object.hasOwn(byRole, acc.role)) {
+      byRole[acc.role] += 1;
+    }
     if (acc.totp.enabled) totpHintEnabled += 1;
     if (acc.lockedUntil && Date.parse(acc.lockedUntil) > nowMs) currentlyLocked += 1;
-    kdfDistribution[acc.passwordWrap.kdf.profile] =
-      (kdfDistribution[acc.passwordWrap.kdf.profile] ?? 0) + 1;
+    if (Object.hasOwn(kdfDistribution, acc.passwordWrap.kdf.profile)) {
+      kdfDistribution[acc.passwordWrap.kdf.profile] += 1;
+    }
   }
 
   const recommendations: string[] = [];

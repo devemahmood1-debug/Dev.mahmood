@@ -11,9 +11,10 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ed25519 } from '@noble/curves/ed25519.js';
+import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
+import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha512 } from '@noble/hashes/sha2.js';
 import { gcmsiv } from '@noble/ciphers/aes.js';
@@ -24,6 +25,7 @@ const nodeUrl = pathToFileURL(path.resolve('dist-lib/src/core/node-storage.js'))
 const {
   HisnError,
   KDF_PROFILES,
+  assertValidKdfParams,
   bytesToBase32,
   bytesToBase64Url,
   bytesToHex,
@@ -228,6 +230,59 @@ await check('constant-time-guards-and-file-lock-symlink-defense', async () => {
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+// 7. RFC 7748 Section 5.2 & Section 6.1 official X25519 test vectors
+await check('kat-rfc7748-x25519-vectors', () => {
+  // Section 5.2 first test vector
+  const scalar1 = hexToBytes('a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4');
+  const u1 = hexToBytes('e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c');
+  const expected1 = 'c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552';
+  assert.equal(bytesToHex(x25519.getSharedSecret(scalar1, u1)), expected1);
+
+  // Section 6.1 Diffie-Hellman key exchange vector (Alice & Bob)
+  const alicePriv = hexToBytes('77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a');
+  const alicePubExpected = '8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a';
+  const bobPriv = hexToBytes('5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb');
+  const bobPubExpected = 'de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f';
+  const sharedExpected = '4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742';
+
+  const alicePub = x25519.getPublicKey(alicePriv);
+  const bobPub = x25519.getPublicKey(bobPriv);
+  assert.equal(bytesToHex(alicePub), alicePubExpected);
+  assert.equal(bytesToHex(bobPub), bobPubExpected);
+  assert.equal(bytesToHex(x25519.getSharedSecret(alicePriv, bobPub)), sharedExpected);
+  assert.equal(bytesToHex(x25519.getSharedSecret(bobPriv, alicePub)), sharedExpected);
+});
+
+// 8. RFC 9106 Section 5.3 official Argon2id v1.3 test vector + HISN minimum floor enforcement
+await check('kat-rfc9106-argon2id-v13-vector-and-hisn-floor', async () => {
+  const password = new Uint8Array(32).fill(0x01);
+  const salt = new Uint8Array(16).fill(0x02);
+  const secret = new Uint8Array(8).fill(0x03);
+  const ad = new Uint8Array(12).fill(0x04);
+  const expectedTag = '0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659';
+
+  const tag = await argon2idAsync(password, salt, {
+    t: 3,
+    m: 32,
+    p: 4,
+    dkLen: 32,
+    version: 0x13,
+    key: secret,
+    personalization: ad,
+  });
+  assert.equal(bytesToHex(tag), expectedTag);
+
+  // Confirm HISN policy rejects low-memory RFC test parameters in production vaults
+  assert.throws(
+    () => assertValidKdfParams({ alg: 'argon2id', m: 32, t: 3, p: 4 }),
+    (e) => e instanceof HisnError && e.code === 'CRYPTO_INTEGRITY',
+  );
+  // Confirm HISN policy rejects non-integer / out-of-bounds / missing alg
+  assert.throws(() => assertValidKdfParams({ m: 65536, t: 3, p: 1 }), (e) => e instanceof HisnError);
+  assert.throws(() => assertValidKdfParams({ alg: 'argon2id', m: 65535, t: 3, p: 1 }), (e) => e instanceof HisnError);
+  assert.throws(() => assertValidKdfParams({ alg: 'argon2id', m: 262144, t: 8, p: 1 }), (e) => e instanceof HisnError);
 });
 
 console.log(`\nVectors & KAT suite PASSED: ${results.length}/${results.length}`);

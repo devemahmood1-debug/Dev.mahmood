@@ -15,19 +15,24 @@ concurrency:
 
 jobs:
   verify:
-    name: Build, Typecheck, Security Tests & Supply Chain
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    name: Verify (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: ["20", "22", "24"]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Setup Node.js
+      - name: Setup Node.js ${{ matrix.node }}
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -46,30 +51,54 @@ jobs:
       - name: Build web demo (vite build)
         run: bun run build
 
-      - name: Run self-test suite (46 security tests)
-        run: bun run test:selftest
+      - name: Run self-test suite
+        run: node dist-lib/cli.js selftest
 
       - name: Run standards KAT & test vectors
-        run: bun run test:vectors
+        run: node tests/vectors.mjs
 
       - name: Run integration tests
-        run: bun run test:integration
+        run: node tests/integration.mjs
 
-      - name: Run adversarial tests
-        run: bun run test:adversarial
+      - name: Run adversarial & concurrency tests
+        run: node tests/adversarial.mjs
 
-      - name: Audit dependencies
+      - name: Run deterministic fuzz & property tests
+        run: node tests/fuzz.mjs
+
+      - name: Dependency audit (Ubuntu / Node 22)
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
         run: bun audit
 
-      - name: Supply chain checks & SBOM generation
+      - name: Supply chain checks & CycloneDX SBOM (Ubuntu / Node 22)
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
         run: node scripts/verify-supply-chain.mjs --sbom sbom.cdx.json
 
-      - name: Dry-run package archive validation
+      - name: Tarball pack check (Ubuntu / Node 22)
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
         run: npm pack --dry-run
 
       - name: Upload CycloneDX SBOM artifact
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
         uses: actions/upload-artifact@v4
         with:
           name: hisn-auth-sbom
           path: sbom.cdx.json
           retention-days: 30
+
+  dependency-review:
+    name: Dependency Review (PRs)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Dependency Review
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: moderate

@@ -8,6 +8,7 @@
  * - Cross-check detecting deletion of unexpired revoked JTIs from `revokedTokenIds`
  */
 import { base64UrlToBytes, bytesToBase64Url, constantTimeEqual, hybridSign, hybridVerify, sha512Base64Url, utf8ToBytes, } from '../crypto.js';
+import { HisnError, } from '../types.js';
 export const ALWAYS_SIGNED_AUDIT_TYPES = new Set([
     'ACCOUNT_REGISTER',
     'LOGIN_SUCCESS',
@@ -205,6 +206,9 @@ export function appendAuditEntry(state, type, actorId, detail, signer) {
  * Detects if an attacker deletes an unexpired JTI from `revokedTokenIds` while keeping the audit entry.
  */
 export function verifyRevocationConsistency(state, nowSec = Math.floor(Date.now() / 1000)) {
+    if (typeof nowSec !== 'number' || !Number.isSafeInteger(nowSec) || nowSec <= 0) {
+        throw new HisnError('INVALID_INPUT', 'طابع الوقت الحالي (nowSec) غير صالح للتحقق من اتساق الإلغاء.');
+    }
     const jtiExpRegex = /jti=([0-9a-f-]{36})\s+exp=(\d+)/i;
     for (const entry of state.auditLog) {
         if (entry.type !== 'TOKEN_REVOKED')
@@ -302,7 +306,20 @@ export function verifyAuditLogState(state, externalCheckpoint) {
                     reason: `المفاتيح العامة لموقّع السجل رقم ${i} غير موجودة.`,
                 };
             }
-            const check = hybridVerify(utf8ToBytes(entry.hash), base64UrlToBytes(entry.ed25519Sig), base64UrlToBytes(entry.mlDsa87Sig), base64UrlToBytes(keys.ed25519), base64UrlToBytes(keys.mlDsa87));
+            let check;
+            try {
+                check = hybridVerify(utf8ToBytes(entry.hash), base64UrlToBytes(entry.ed25519Sig), base64UrlToBytes(entry.mlDsa87Sig), base64UrlToBytes(keys.ed25519), base64UrlToBytes(keys.mlDsa87));
+            }
+            catch {
+                return {
+                    valid: false,
+                    totalEntries: state.auditLog.length,
+                    signedEntries,
+                    checkpointVerified: false,
+                    brokenAtIndex: i,
+                    reason: `ترميز التوقيع أو المفاتيح العامة تالف عند السجل رقم ${i}.`,
+                };
+            }
             if (!check.ed25519 || !check.mlDsa87) {
                 return {
                     valid: false,
@@ -346,14 +363,27 @@ export function verifyAuditLogState(state, externalCheckpoint) {
                 reason: 'مفاتيح موقّع نقطة التثبيت (Audit Checkpoint) غير موجودة.',
             };
         }
-        const cpOk = hybridVerify(canonicalCheckpointContent({
-            index: cp.index,
-            length: cp.length,
-            headHash: cp.headHash,
-            signedCount: cp.signedCount,
-            signerId: cp.signerId,
-            timestamp: cp.timestamp,
-        }), base64UrlToBytes(cp.ed25519Sig), base64UrlToBytes(cp.mlDsa87Sig), base64UrlToBytes(signerKeys.ed25519), base64UrlToBytes(signerKeys.mlDsa87));
+        let cpOk;
+        try {
+            cpOk = hybridVerify(canonicalCheckpointContent({
+                index: cp.index,
+                length: cp.length,
+                headHash: cp.headHash,
+                signedCount: cp.signedCount,
+                signerId: cp.signerId,
+                timestamp: cp.timestamp,
+            }), base64UrlToBytes(cp.ed25519Sig), base64UrlToBytes(cp.mlDsa87Sig), base64UrlToBytes(signerKeys.ed25519), base64UrlToBytes(signerKeys.mlDsa87));
+        }
+        catch {
+            return {
+                valid: false,
+                totalEntries: state.auditLog.length,
+                signedEntries,
+                checkpointVerified: false,
+                brokenAtIndex: cp.index,
+                reason: 'ترميز توقيع نقطة تثبيت سجل التدقيق أو مفاتيح الموقّع تالف.',
+            };
+        }
         if (!cpOk.ed25519 || !cpOk.mlDsa87) {
             return {
                 valid: false,

@@ -6,7 +6,7 @@
  * Signs and verifies single-use hybrid-signed (`Ed25519 + ML-DSA-87`) OwnerApprovalTokens
  * strictly bound to vaultId, requesterId, permission, resource, action, and short expiry.
  */
-import { base64UrlToBytes, bytesToBase64Url, hybridSign, hybridVerify, utf8ToBytes, uuidV4, } from '../crypto.js';
+import { bytesToBase64Url, hybridSign, hybridVerify, strictBase64UrlToBytes, utf8ToBytes, uuidV4, } from '../crypto.js';
 import { HisnError } from '../types.js';
 import { CRYPTO_KEY_LENGTHS, pruneUsedApprovals } from '../validation.js';
 import { PolicyEngine } from './policy-engine.js';
@@ -52,7 +52,14 @@ export class PermissionEngine {
         if (ownerId !== state.rootOwnerId) {
             throw new HisnError('FORBIDDEN', 'فقط المالك الجذري للخزنة يمكنه إصدار موافقات العمليات.');
         }
-        const ttl = Math.min(Math.max(30, Math.floor(binding.ttlSeconds ?? 300)), MAX_OWNER_APPROVAL_TTL_SECONDS);
+        if (typeof nowSec !== 'number' || !Number.isSafeInteger(nowSec) || nowSec <= 0) {
+            throw new HisnError('INVALID_INPUT', 'طابع الوقت الحالي (nowSec) غير صالح لإصدار موافقة المالك.');
+        }
+        const rawTtl = binding.ttlSeconds ?? 300;
+        if (typeof rawTtl !== 'number' || !Number.isFinite(rawTtl) || rawTtl <= 0) {
+            throw new HisnError('INVALID_INPUT', 'مدة صلاحية موافقة المالك (ttlSeconds) يجب أن تكون عدداً موجباً محدوداً.');
+        }
+        const ttl = Math.min(Math.max(30, Math.floor(rawTtl)), MAX_OWNER_APPROVAL_TTL_SECONDS);
         const base = {
             schema: 'hisn-approval/v1',
             approvalId: uuidV4(),
@@ -73,6 +80,9 @@ export class PermissionEngine {
         };
     }
     verifyAndConsumeOwnerApproval(state, approval, expected, nowSec = Math.floor(Date.now() / 1000)) {
+        if (typeof nowSec !== 'number' || !Number.isSafeInteger(nowSec) || nowSec <= 0) {
+            throw new HisnError('INVALID_INPUT', 'طابع الوقت الحالي (nowSec) غير صالح للتحقق من موافقة المالك.');
+        }
         if (!approval || typeof approval !== 'object' || Array.isArray(approval)) {
             throw new HisnError('APPROVAL_REQUIRED', 'موافقة المالك الموقّعة مطلوبة لإتمام هذه العملية.');
         }
@@ -96,8 +106,9 @@ export class PermissionEngine {
             (rec.action ?? undefined) !== (expected.action ?? undefined) ||
             typeof rec.iat !== 'number' ||
             typeof rec.exp !== 'number' ||
-            !Number.isInteger(rec.iat) ||
-            !Number.isInteger(rec.exp) ||
+            !Number.isSafeInteger(rec.iat) ||
+            !Number.isSafeInteger(rec.exp) ||
+            rec.iat <= 0 ||
             rec.exp <= rec.iat ||
             rec.exp - rec.iat > MAX_OWNER_APPROVAL_TTL_SECONDS ||
             rec.iat > nowSec + 60 ||
@@ -109,8 +120,19 @@ export class PermissionEngine {
         if (!state.rootOwnerPublicKeys) {
             throw new HisnError('CRYPTO_INTEGRITY', 'المفاتيح العامة للمالك الجذري مفقودة للتحقق من الموافقة.');
         }
-        const edSig = base64UrlToBytes(rec.ed25519Sig);
-        const pqSig = base64UrlToBytes(rec.mlDsa87Sig);
+        let edSig;
+        let pqSig;
+        let ownerEdPk;
+        let ownerPqPk;
+        try {
+            edSig = strictBase64UrlToBytes(rec.ed25519Sig);
+            pqSig = strictBase64UrlToBytes(rec.mlDsa87Sig);
+            ownerEdPk = strictBase64UrlToBytes(state.rootOwnerPublicKeys.ed25519);
+            ownerPqPk = strictBase64UrlToBytes(state.rootOwnerPublicKeys.mlDsa87);
+        }
+        catch {
+            throw new HisnError('FORBIDDEN', 'ترميز تواقيع أو مفاتيح موافقة المالك غير قياسي أو تالف.');
+        }
         if (edSig.length !== CRYPTO_KEY_LENGTHS.ed25519Signature ||
             pqSig.length !== CRYPTO_KEY_LENGTHS.mlDsa87Signature) {
             throw new HisnError('FORBIDDEN', 'أطوال تواقيع موافقة المالك غير صالحة.');
@@ -126,7 +148,7 @@ export class PermissionEngine {
             ...(rec.action !== undefined ? { action: rec.action } : {}),
             iat: rec.iat,
             exp: rec.exp,
-        }), edSig, pqSig, base64UrlToBytes(state.rootOwnerPublicKeys.ed25519), base64UrlToBytes(state.rootOwnerPublicKeys.mlDsa87));
+        }), edSig, pqSig, ownerEdPk, ownerPqPk);
         if (!ok.ed25519 || !ok.mlDsa87) {
             throw new HisnError('FORBIDDEN', 'فشل التحقق من التوقيع الهجين لموافقة المالك.');
         }

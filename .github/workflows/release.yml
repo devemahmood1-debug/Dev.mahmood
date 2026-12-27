@@ -10,12 +10,13 @@ permissions:
 
 jobs:
   prepare-release:
-    name: Validate & Draft Release
+    name: Validate, Attest & Draft Release
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
       id-token: write
+      attestations: write
     steps:
       - name: Checkout tag
         uses: actions/checkout@v4
@@ -56,6 +57,7 @@ jobs:
           bun run test:vectors
           bun run test:integration
           bun run test:adversarial
+          bun run test:fuzz
 
       - name: Audit dependencies
         run: bun audit
@@ -68,6 +70,13 @@ jobs:
           TARBALL="$(npm pack --silent)"
           sha256sum "$TARBALL" hisn-auth.cdx.json > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            hisn-auth-*.tgz
+            hisn-auth.cdx.json
 
       - name: Create draft GitHub Release
         env:

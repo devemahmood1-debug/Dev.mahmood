@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { assertValidKdfParams, base64UrlToBytes, KDF_LIMITS } from './crypto.ts';
+import { assertValidKdfParams, strictBase64UrlToBytes, KDF_LIMITS } from './crypto.ts';
 import {
   AccountPublicKeys,
   AccountRole,
@@ -192,7 +192,7 @@ function assertBase64UrlLength(value: unknown, expectedLen: number, label: strin
   if (typeof value !== 'string' || !BASE64URL_PATTERN.test(value)) {
     throw new HisnError('CRYPTO_INTEGRITY', `${label} ليس بصيغة Base64URL صالحة.`);
   }
-  const bytes = base64UrlToBytes(value);
+  const bytes = strictBase64UrlToBytes(value);
   if (bytes.length !== expectedLen) {
     throw new HisnError('CRYPTO_INTEGRITY', `طول ${label} غير صالح (${bytes.length} بايت، المتوقع ${expectedLen}).`);
   }
@@ -252,8 +252,15 @@ export function validateTokenFormat(token: unknown): [string, string, string, st
   if (!BASE64URL_PATTERN.test(parts[1]) || !BASE64URL_PATTERN.test(parts[2]) || !BASE64URL_PATTERN.test(parts[3])) {
     throw new HisnError('TOKEN_INVALID', 'ترميز رمز الجلسة غير صالح.');
   }
-  const edSig = base64UrlToBytes(parts[2]);
-  const pqSig = base64UrlToBytes(parts[3]);
+  let edSig: Uint8Array;
+  let pqSig: Uint8Array;
+  try {
+    edSig = strictBase64UrlToBytes(parts[2]);
+    pqSig = strictBase64UrlToBytes(parts[3]);
+    strictBase64UrlToBytes(parts[1]);
+  } catch {
+    throw new HisnError('TOKEN_INVALID', 'ترميز أجزاء رمز الجلسة غير قياسي أو تالف.');
+  }
   if (
     edSig.length !== CRYPTO_KEY_LENGTHS.ed25519Signature ||
     pqSig.length !== CRYPTO_KEY_LENGTHS.mlDsa87Signature
@@ -298,14 +305,14 @@ export function validateSessionClaims(
   if (!Array.isArray(claims.permissions) || claims.permissions.length > 64 || !claims.permissions.every((p) => typeof p === 'string' && p.length > 0 && p.length <= 64)) {
     throw new HisnError('TOKEN_INVALID', 'قائمة الصلاحيات داخل الرمز غير صالحة.');
   }
-  if (typeof claims.tokenVersion !== 'number' || !Number.isInteger(claims.tokenVersion) || claims.tokenVersion < 1) {
+  if (typeof claims.tokenVersion !== 'number' || !Number.isSafeInteger(claims.tokenVersion) || claims.tokenVersion < 1) {
     throw new HisnError('TOKEN_INVALID', 'إصدار الرمز (tokenVersion) غير صالح.');
   }
   if (
     typeof claims.iat !== 'number' ||
     typeof claims.exp !== 'number' ||
-    !Number.isInteger(claims.iat) ||
-    !Number.isInteger(claims.exp) ||
+    !Number.isSafeInteger(claims.iat) ||
+    !Number.isSafeInteger(claims.exp) ||
     claims.iat <= 0 ||
     claims.exp <= claims.iat ||
     claims.exp - claims.iat > MAX_TOKEN_TTL_SECONDS
@@ -328,7 +335,7 @@ export function validateSessionClaims(
     if (
       claims.mfa !== true ||
       typeof claims.mfaAt !== 'number' ||
-      !Number.isInteger(claims.mfaAt) ||
+      !Number.isSafeInteger(claims.mfaAt) ||
       claims.mfaAt <= 0 ||
       claims.mfaAt > (claims.iat as number) + 5
     ) {
@@ -421,7 +428,7 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
     if (typeof acc.passwordWrap.kdf.salt !== 'string' || !BASE64URL_PATTERN.test(acc.passwordWrap.kdf.salt)) {
       throw new HisnError('CRYPTO_INTEGRITY', `salt للحساب (@${key}) غير صالح.`);
     }
-    const saltBytes = base64UrlToBytes(acc.passwordWrap.kdf.salt);
+    const saltBytes = strictBase64UrlToBytes(acc.passwordWrap.kdf.salt);
     if (saltBytes.length < KDF_LIMITS.minSaltBytes || saltBytes.length > KDF_LIMITS.maxSaltBytes) {
       throw new HisnError('CRYPTO_INTEGRITY', `طول salt للحساب (@${key}) خارج الحدود الآمنة.`);
     }
@@ -716,7 +723,7 @@ export function validateBackupBundleSchema(bundle: unknown): void {
   if (typeof bundle.kdf.salt !== 'string' || !BASE64URL_PATTERN.test(bundle.kdf.salt)) {
     throw new HisnError('BACKUP_INVALID', 'قيمة salt للنسخة الاحتياطية غير صالحة.');
   }
-  const saltBytes = base64UrlToBytes(bundle.kdf.salt);
+  const saltBytes = strictBase64UrlToBytes(bundle.kdf.salt);
   if (saltBytes.length < KDF_LIMITS.minSaltBytes || saltBytes.length > KDF_LIMITS.maxSaltBytes) {
     throw new HisnError('BACKUP_INVALID', 'طول salt للنسخة الاحتياطية خارج الحدود الآمنة.');
   }

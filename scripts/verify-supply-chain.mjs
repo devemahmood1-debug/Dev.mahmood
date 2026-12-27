@@ -3,18 +3,20 @@
  * SPDX-License-Identifier: MIT
  *
  * Supply chain verification script for `hisn-auth`:
- * - Verifies package.json exports, bin, and LICENSE exist on disk after `build:lib`.
+ * - Verifies package.json exports, bin, LICENSE, and published file list hygiene.
  * - Verifies dist-lib contains no unexpected stray files outside compiled `src/core` + `cli.js`.
- * - Checks runtime dependency licenses against an explicit permissive allowlist.
- * - Performs lightweight static secret scanning across source/tests/scripts.
- * - Generates a CycloneDX 1.5 JSON SBOM when `--sbom <file>` is supplied.
+ * - Walks DIRECT and TRANSITIVE runtime dependencies to audit licenses against an explicit allowlist.
+ * - Performs lightweight static secret scanning across source/tests/scripts/examples.
+ * - Generates a CycloneDX 1.5 JSON SBOM covering direct + transitive runtime dependencies when `--sbom <file>` is supplied.
  */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 
 const ALLOWED_LICENSES = new Set(['MIT', 'ISC', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', '0BSD', 'CC0-1.0']);
+const FORBIDDEN_PACK_PATTERNS = [/^\.env/i, /^\.hisn-vault/i, /\.pem$/i, /\.key$/i, /^tests\//i, /^node_modules\//i];
 
 const SECRET_PATTERNS = [
   { name: 'AWS Access Key', regex: /\bAKIA[0-9A-Z]{16}\b/g },
@@ -44,12 +46,18 @@ const sbomOut = sbomArgIdx !== -1 ? process.argv[sbomArgIdx + 1] : null;
 const pkg = JSON.parse(await fs.readFile('package.json', 'utf8'));
 const failures = [];
 
-// 1. Package metadata & built export verification
+// 1. Package metadata, files allowlist hygiene & built export verification
 for (const reqFile of ['LICENSE', 'README.md', 'SECURITY.md']) {
   try {
     await fs.access(reqFile);
   } catch {
     failures.push(`Missing required file: ${reqFile}`);
+  }
+}
+
+for (const entry of pkg.files ?? []) {
+  if (FORBIDDEN_PACK_PATTERNS.some((re) => re.test(String(entry)))) {
+    failures.push(`Forbidden pattern in package.json "files": ${entry}`);
   }
 }
 
@@ -68,6 +76,13 @@ for (const rel of targetsToCheck) {
     await fs.access(rel);
   } catch {
     failures.push(`Declared export/bin missing on disk: ${rel}`);
+  }
+}
+
+// Ensure core runtime dependencies contain NO UI/build packages
+for (const uiPkg of ['react', 'react-dom', 'vite', 'tailwindcss', '@tailwindcss/vite', '@vitejs/plugin-react', 'lucide-react']) {
+  if (pkg.dependencies && Object.hasOwn(pkg.dependencies, uiPkg)) {
+    failures.push(`UI/build package "${uiPkg}" must NOT be in runtime dependencies (move to devDependencies).`);
   }
 }
 
@@ -91,30 +106,61 @@ try {
   failures.push('dist-lib directory missing — run npm run build:lib first.');
 }
 
-// 3. Dependency license audit + CycloneDX 1.5 SBOM components
+// 3. Recursive DIRECT + TRANSITIVE runtime dependency license audit + CycloneDX 1.5 SBOM
+const rootRequire = createRequire(import.meta.url);
+const visited = new Set();
 const components = [];
-for (const [depName, declaredRange] of Object.entries(pkg.dependencies ?? {})) {
-  const depPkgPath = path.join('node_modules', depName, 'package.json');
+const queue = Object.keys(pkg.dependencies ?? {}).map((name) => ({ name, fromPath: path.resolve('package.json'), direct: true }));
+
+while (queue.length > 0) {
+  const item = queue.shift();
+  const resolver = createRequire(item.fromPath);
+  let depPkgPath;
   try {
-    const depPkg = JSON.parse(await fs.readFile(depPkgPath, 'utf8'));
-    const lic = typeof depPkg.license === 'string' ? depPkg.license : 'UNKNOWN';
-    if (!ALLOWED_LICENSES.has(lic)) {
-      failures.push(`Disallowed or unknown runtime license for ${depName}: ${lic}`);
-    }
-    components.push({
-      type: 'library',
-      name: depName,
-      version: depPkg.version ?? String(declaredRange),
-      purl: `pkg:npm/${encodeURIComponent(depName)}@${depPkg.version ?? ''}`,
-      licenses: [{ license: { id: lic } }],
-    });
+    depPkgPath = resolver.resolve(`${item.name}/package.json`);
   } catch {
-    failures.push(`Unable to read installed dependency metadata: ${depName}`);
+    const fallback = path.join('node_modules', item.name, 'package.json');
+    try {
+      await fs.access(fallback);
+      depPkgPath = path.resolve(fallback);
+    } catch {
+      failures.push(`Unable to locate installed runtime dependency: ${item.name}`);
+      continue;
+    }
+  }
+  let depPkg;
+  try {
+    depPkg = JSON.parse(await fs.readFile(depPkgPath, 'utf8'));
+  } catch {
+    failures.push(`Unable to parse package.json for dependency: ${item.name}`);
+    continue;
+  }
+  const key = `${depPkg.name ?? item.name}@${depPkg.version ?? 'unknown'}`;
+  if (visited.has(key)) continue;
+  visited.add(key);
+
+  const lic = typeof depPkg.license === 'string' ? depPkg.license : 'UNKNOWN';
+  if (!ALLOWED_LICENSES.has(lic)) {
+    failures.push(`Disallowed or unknown runtime license for ${key} (${item.direct ? 'direct' : 'transitive'}): ${lic}`);
+  }
+  components.push({
+    type: 'library',
+    name: depPkg.name ?? item.name,
+    version: depPkg.version ?? 'unknown',
+    scope: item.direct ? 'required' : 'required',
+    purl: `pkg:npm/${encodeURIComponent(depPkg.name ?? item.name)}@${depPkg.version ?? ''}`,
+    licenses: [{ license: { id: lic } }],
+    properties: [{ name: 'hisn:dependencyDepth', value: item.direct ? 'direct' : 'transitive' }],
+  });
+
+  for (const child of Object.keys(depPkg.dependencies ?? {})) {
+    queue.push({ name: child, fromPath: depPkgPath, direct: false });
   }
 }
+void rootRequire;
 
-// 4. Static secret scan across source/tests/scripts
-const scanRoots = ['src', 'cli.ts', 'tests', 'scripts'];
+// 4. Static secret scan across source/tests/scripts/examples
+const scanRoots = ['src', 'cli.ts', 'tests', 'scripts', 'examples'];
 const scanFiles = [];
 for (const r of scanRoots) {
   const st = await fs.stat(r).catch(() => null);
@@ -132,7 +178,7 @@ for (const f of scanFiles) {
   }
 }
 
-// 5. Compute SHA-256 digest of dist-lib/cli.js + dist-lib/src/core/index.js
+// 5. Compute SHA-256 digest of published runtime entry points
 const hashes = {};
 for (const art of ['dist-lib/cli.js', 'dist-lib/src/core/index.js', 'dist-lib/src/core/node-storage.js']) {
   try {
@@ -160,7 +206,7 @@ if (sbomOut) {
   };
   await fs.mkdir(path.dirname(path.resolve(sbomOut)), { recursive: true });
   await fs.writeFile(sbomOut, JSON.stringify(sbom, null, 2) + '\n', 'utf8');
-  console.log(`SBOM written: ${sbomOut} (${components.length} runtime dependencies)`);
+  console.log(`SBOM written: ${sbomOut} (${components.length} direct+transitive runtime dependencies)`);
 }
 
 if (failures.length > 0) {
@@ -169,7 +215,11 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log(`Supply chain verification PASSED (${components.length} runtime deps, ${scanFiles.length} files scanned).`);
+const directCount = components.filter((c) => c.properties[0].value === 'direct').length;
+const transitiveCount = components.length - directCount;
+console.log(
+  `Supply chain verification PASSED (${directCount} direct + ${transitiveCount} transitive runtime deps, ${scanFiles.length} files scanned).`,
+);
 for (const [k, v] of Object.entries(hashes)) {
   console.log(`  sha256 ${k}: ${v}`);
 }

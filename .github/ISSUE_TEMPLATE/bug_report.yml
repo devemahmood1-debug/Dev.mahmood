@@ -1,0 +1,34 @@
+name: Bug Report
+description: Report a reproducible bug in hisn-auth (non-security)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "**Security warning:** Do NOT report security vulnerabilities here. Use Private Vulnerability Reporting per `SECURITY.md`. Never paste passwords, tokens, recovery keys, or real vault contents."
+  - type: input
+    id: version
+    attributes:
+      label: hisn-auth version
+      placeholder: "0.4.0"
+    validations:
+      required: true
+  - type: input
+    id: runtime
+    attributes:
+      label: Runtime & OS
+      placeholder: "Node v22.x / Linux x64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Sanitized code or CLI command (use --password-env with dummy value)
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual behavior
+    validations:
+      required: true

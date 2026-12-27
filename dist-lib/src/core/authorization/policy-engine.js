@@ -76,8 +76,11 @@ function validateAndClonePolicy(raw) {
     if (raw.description !== undefined && (typeof raw.description !== 'string' || raw.description.length > 512)) {
         throw new HisnError('INVALID_INPUT', 'وصف السياسة غير صالح.');
     }
-    if (raw.expiresAt !== undefined && (typeof raw.expiresAt !== 'string' || !Number.isFinite(Date.parse(raw.expiresAt)))) {
-        throw new HisnError('INVALID_INPUT', 'تاريخ انتهاء السياسة (expiresAt) غير صالح.');
+    if (raw.expiresAt !== undefined &&
+        (typeof raw.expiresAt !== 'string' ||
+            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(raw.expiresAt) ||
+            !Number.isFinite(Date.parse(raw.expiresAt)))) {
+        throw new HisnError('INVALID_INPUT', 'تاريخ انتهاء السياسة (expiresAt) يجب أن يكون بصيغة ISO-8601 صالحة.');
     }
     if (raw.requireMfa !== undefined && typeof raw.requireMfa !== 'boolean') {
         throw new HisnError('INVALID_INPUT', 'قيمة requireMfa يجب أن تكون boolean.');
@@ -175,6 +178,9 @@ export class PolicyEngine {
     }
     evaluate(request) {
         const nowMs = request.nowMs ?? Date.now();
+        if (typeof nowMs !== 'number' || !Number.isFinite(nowMs) || nowMs < 0) {
+            throw new HisnError('INVALID_INPUT', 'طابع الوقت الحالي (nowMs) غير صالح لتقييم السياسات.');
+        }
         const activePolicies = [...this.policies.values()].filter((p) => !p.expiresAt || Date.parse(p.expiresAt) > nowMs);
         // Step 1: Explicit Deny Overrides
         for (const policy of activePolicies) {

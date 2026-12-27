@@ -23,7 +23,7 @@ node dist-lib/cli.js selftest
 
 ## المعمارية المعيارية لمنصة `HISN 2.0` (إصدار الحزمة `0.4.0` — متوافق مع `HisnCore` و`hisn-vault/v3`)
 
-> **ملاحظة الإصدار والهيكلة:** رقم الحزمة في `package.json` هو `0.4.0`، بينما يشير `HISN 2.0` إلى مرحلة المعمارية المعيارية الجديدة داخل `src/core/`. تبقى حزم React/Vite/Tailwind في نفس `package.json` لتشغيل العرض التفاعلي في بيئة المعاينة الموحّدة؛ ويمكن فصل المكتبة لاحقاً إلى monorepo مستقل (`packages/core`, `packages/cli`, `apps/demo`) عند النشر التجاري.
+> **ملاحظة الإصدار والهيكلة:** رقم الحزمة في `package.json` هو `0.4.0`، بينما يشير `HISN 2.0` إلى مرحلة المعمارية المعيارية الجديدة داخل `src/core/`. نُقلت حزم الواجهة والبناء (`react`, `react-dom`, `vite`, `tailwindcss`, `@tailwindcss/vite`, `@vitejs/plugin-react`, `lucide-react`) إلى `devDependencies` بحيث تبقى `dependencies` التشغيلية للمكتبة محصورة في حزم `@noble/*` الأربع فقط.
 
 أُعيد تنظيم النواة إلى وحدات مجال مستقلة مع إبقاء `HisnCore` كواجهة متوافقة عكسياً:
 
@@ -32,7 +32,7 @@ node dist-lib/cli.js selftest
 - **`src/core/authorization/{policy-engine,permission-engine}.ts`:** محرك `RBAC + ABAC` غير قابل للتعديل الخارجي (`deep clone + Object.freeze`) بترتيب تقييم من 4 خطوات، وإصدار واستهلاك رموز موافقة المالك `OwnerApprovalToken` (`hisn-approval/v1`).
 - **`src/core/keys/key-manager.ts` & `src/core/vault/vault-engine.ts`:** تغليف `DEK` والختم/فك الختم الهجين (`X25519 + ML-KEM-1024`).
 - **`src/core/audit/audit-engine.ts` & `src/core/integrity/integrity-engine.ts`:** سلسلة التدقيق الهجينة، تنقيح `JSON/Bearer/PEM` المتكرر وإعادة التنقيح عند التصدير، ومطابقة `TOKEN_REVOKED` مع `revokedTokenIds`.
-- **`src/core/storage/{storage-interface,indexeddb-adapter,file-adapter}.ts`:** محوّلات التخزين مع حد أقصى `16 MiB` (`MAX_VAULT_FILE_BYTES`) قبل القراءة، مع بقاء re-exports متوافقة في `policy.ts` و`audit.ts` و`storage.ts` و`node-storage.ts`.
+- **`src/core/storage/{storage-interface,indexeddb-adapter,file-adapter}.ts`:** محوّلات التخزين مع حد أقصى `16 MiB` (`MAX_VAULT_FILE_BYTES`) بقياس بايتات UTF-8، مع بقاء re-exports متوافقة في `policy.ts` و`audit.ts` و`storage.ts` و`node-storage.ts`.
 - **`src/core/sdk.ts` (`Hisn.create()`):** واجهة SDK موحّدة: `accounts`، `sessions`، `devices`، `approvals`، `permissions`، `totp`، `vault`، `recovery`، `backup`، `audit`، و`integrity`.
 
 ## الحمايات المطبّقة في `0.4.0` (`hisn-vault/v3` + تصلّب P0/P1)
@@ -46,15 +46,16 @@ node dist-lib/cli.js selftest
 - **تنقيح سجل التدقيق المتقدم:** تنقيح متكرر لكائنات JSON وحقول الأسرار و`Bearer` ومفاتيح `PEM` و`hisn1.*` و`eyJ*` و`HISN-*`، مع إعادة التنقيح عند تصدير تقرير التدقيق (`buildAuditExportReport()`).
 - **تخزين IndexedDB وFileStorageAdapter:** ينتظر `IndexedDbStorageAdapter` اكتمال المعاملة (`tx.oncomplete`) ويدعم Web Locks API عند توفرها؛ ويفرض `FileStorageAdapter` احتواء `realpath`، وحدّ `16 MiB`، وقفل PID حي مع `fsync()` للمجلد الأب.
 
-## أمثلة CLI والاختبارات (46 اختباراً أمنياً + متجهات معيارية + تكامل + عدائية + أداء)
+## أمثلة CLI والاختبارات (اختبارات أمنية + متجهات معيارية + تكامل + عدائية + Fuzzing + أداء)
 
 ```bash
-npm test                     # يبني dist-lib ويشغّل selftest + vectors + integration + adversarial
+npm test                     # يبني dist-lib ويشغّل selftest + vectors + integration + adversarial + fuzz
 npm run build:lib
 npm run test:selftest
 npm run test:vectors
 npm run test:integration
 npm run test:adversarial
+npm run test:fuzz
 npm run test:bench
 npm run verify:supply-chain
 
@@ -144,3 +145,12 @@ class CustomAtomicChallengeStore implements ChallengeStore {
   }
 }
 ```
+
+## الوثائق والأمثلة والحوكمة (Documentation & Governance)
+
+- **البدء والتثبيت:** `docs/INSTALLATION.md` · `docs/QUICK_START.md` · `examples/`
+- **المعمارية والمرجع:** `docs/ARCHITECTURE.md` · `docs/API_REFERENCE.md` · `docs/KEY_MANAGEMENT.md` · `docs/STORAGE_SECURITY.md` · `docs/BACKUP_AND_RECOVERY.md`
+- **الأمن والمعايير والحدود:** `SECURITY.md` · `docs/THREAT_MODEL.md` · `docs/CRYPTOGRAPHY.md` · `docs/STANDARDS_MAPPING.md` · `docs/SECURITY_LIMITATIONS.md` · `docs/EXTERNAL_AUDIT_PLAN.md`
+- **التوافق والترحيل والإصدارات:** `docs/PLATFORM_COMPATIBILITY.md` · `docs/MIGRATION_GUIDE.md` · `docs/API_AND_MIGRATION.md` · `docs/RELEASE_PROCESS.md` · `CHANGELOG.md`
+- **الحوكمة والمساهمة:** `LICENSE` · `CONTRIBUTING.md` · `CODE_OF_CONDUCT.md` · `SUPPORT.md` · `GOVERNANCE.md`
+

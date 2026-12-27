@@ -29,17 +29,26 @@ interface ParsedArgs {
   flags: Record<string, string | boolean>;
 }
 
+const FORBIDDEN_FLAG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
-  const flags: Record<string, string | boolean> = {};
+  const flags: Record<string, string | boolean> = Object.create(null) as Record<string, string | boolean>;
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token.startsWith('--')) {
       const eq = token.indexOf('=');
       if (eq !== -1) {
-        flags[token.slice(2, eq)] = token.slice(eq + 1);
+        const key = token.slice(2, eq);
+        if (FORBIDDEN_FLAG_KEYS.has(key) || key.length === 0) {
+          throw new HisnError('INVALID_INPUT', `خيار غير مسموح: --${key}`);
+        }
+        flags[key] = token.slice(eq + 1);
       } else {
         const key = token.slice(2);
+        if (FORBIDDEN_FLAG_KEYS.has(key) || key.length === 0) {
+          throw new HisnError('INVALID_INPUT', `خيار غير مسموح: --${key}`);
+        }
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith('--')) {
           flags[key] = next;
@@ -160,6 +169,25 @@ function resolveSafeFile(target: string): string {
   return resolved;
 }
 
+const MAX_CLI_JSON_INPUT_BYTES = 24 * 1024 * 1024; // 24 MiB ceiling for Base64-wrapped backups/messages
+
+async function readJsonFileBounded(filePath: string, label: string): Promise<unknown> {
+  const resolved = resolveSafeFile(filePath);
+  const st = await fs.lstat(resolved);
+  if (!st.isFile()) {
+    throw new HisnError('INVALID_INPUT', `${label} ليس ملفاً عادياً صالحاً.`);
+  }
+  if (st.size > MAX_CLI_JSON_INPUT_BYTES) {
+    throw new HisnError('CAPACITY_EXCEEDED', `حجم ${label} يتجاوز الحد الأقصى المسموح (24 MiB).`);
+  }
+  const raw = await fs.readFile(resolved, 'utf8');
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new HisnError('INVALID_INPUT', `محتوى ${label} ليس JSON صالحاً.`);
+  }
+}
+
 function printOut(data: unknown, asJson: boolean): void {
   if (asJson) {
     process.stdout.write(JSON.stringify(data, null, 2) + '\n');
@@ -247,17 +275,23 @@ async function main(): Promise<void> {
   }
 
   const vaultPath = strFlag(flags, 'vault') ?? '.hisn-vault/vault.json';
-  const kdfArg = (strFlag(flags, 'kdf') ?? 'standard') as KdfProfileId;
-  const kdfProfile: KdfProfileId = ['interactive', 'standard', 'paranoid'].includes(kdfArg) ? kdfArg : 'standard';
-  const suiteArg = strFlag(flags, 'suite') ?? 'cascade';
+  const kdfRaw = strFlag(flags, 'kdf');
+  if (kdfRaw !== undefined && !['interactive', 'standard', 'paranoid'].includes(kdfRaw)) {
+    throw new HisnError('INVALID_INPUT', 'قيمة --kdf يجب أن تكون interactive أو standard أو paranoid.');
+  }
+  const kdfProfile: KdfProfileId = (kdfRaw as KdfProfileId | undefined) ?? 'standard';
+  const suiteRaw = strFlag(flags, 'suite');
+  if (suiteRaw !== undefined && suiteRaw !== 'cascade' && suiteRaw !== 'xchacha') {
+    throw new HisnError('INVALID_INPUT', 'قيمة --suite يجب أن تكون cascade أو xchacha.');
+  }
   const cipherSuite: CipherSuiteId =
-    suiteArg === 'xchacha' ? 'xchacha20-poly1305' : 'cascade-aes256gcmsiv-xchacha20poly1305';
+    suiteRaw === 'xchacha' ? 'xchacha20-poly1305' : 'cascade-aes256gcmsiv-xchacha20poly1305';
 
   const minManifestRaw = strFlag(flags, 'min-manifest-version');
   let minManifestVersion: number | undefined;
   if (minManifestRaw !== undefined) {
     const parsed = Number(minManifestRaw);
-    if (!Number.isInteger(parsed) || parsed < 1) {
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
       throw new HisnError('INVALID_INPUT', 'قيمة --min-manifest-version يجب أن تكون عدداً صحيحاً >= 1.');
     }
     minManifestVersion = parsed;
@@ -323,7 +357,15 @@ async function main(): Promise<void> {
         promptLabel: 'Password: ',
         forbiddenRawFlag: 'password',
       });
-      const ttl = strFlag(flags, 'ttl') ? Number(strFlag(flags, 'ttl')) : undefined;
+      const ttlRaw = strFlag(flags, 'ttl');
+      let ttl: number | undefined;
+      if (ttlRaw !== undefined) {
+        const parsedTtl = Number(ttlRaw);
+        if (!Number.isSafeInteger(parsedTtl) || parsedTtl <= 0) {
+          throw new HisnError('INVALID_INPUT', 'قيمة --ttl يجب أن تكون عدداً صحيحاً موجباً بالثواني.');
+        }
+        ttl = parsedTtl;
+      }
       const result = await core.login({
         username,
         password,
@@ -445,11 +487,11 @@ async function main(): Promise<void> {
         promptLabel: 'Password: ',
         forbiddenRawFlag: 'password',
       });
-      const raw = await fs.readFile(resolveSafeFile(inPath), 'utf8');
+      const parsedBundle = await readJsonFileBounded(inPath, 'ملف الرسالة المختومة');
       const message = await core.unsealMessage(
         username,
         password,
-        JSON.parse(raw) as SealedMessageBundle,
+        parsedBundle as SealedMessageBundle,
         strFlag(flags, 'totp'),
       );
       printOut({ ok: true, message }, asJson);
@@ -582,8 +624,8 @@ async function main(): Promise<void> {
         forbiddenRawFlag: 'password',
       });
       const ownerAuth = await getOptionalAuthority(flags);
-      const raw = await fs.readFile(resolveSafeFile(inPath), 'utf8');
-      const restored = await core.importBackup(JSON.parse(raw) as BackupBundle, passphrase, ownerAuth);
+      const parsedBackup = await readJsonFileBounded(inPath, 'ملف النسخة الاحتياطية');
+      const restored = await core.importBackup(parsedBackup as BackupBundle, passphrase, ownerAuth);
       printOut({ ok: true, vaultId: restored.vaultId, accounts: Object.keys(restored.accounts).length }, asJson);
       break;
     }

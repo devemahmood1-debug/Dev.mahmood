@@ -21,6 +21,7 @@ import {
   AuditEntry,
   AuditEventType,
   AuditVerificationResult,
+  HisnError,
   SignedAuditCheckpoint,
   VaultState,
 } from '../types.ts';
@@ -249,6 +250,9 @@ export function verifyRevocationConsistency(
   state: VaultState,
   nowSec: number = Math.floor(Date.now() / 1000),
 ): { valid: boolean; reason: string | null } {
+  if (typeof nowSec !== 'number' || !Number.isSafeInteger(nowSec) || nowSec <= 0) {
+    throw new HisnError('INVALID_INPUT', 'طابع الوقت الحالي (nowSec) غير صالح للتحقق من اتساق الإلغاء.');
+  }
   const jtiExpRegex = /jti=([0-9a-f-]{36})\s+exp=(\d+)/i;
   for (const entry of state.auditLog) {
     if (entry.type !== 'TOKEN_REVOKED') continue;
@@ -353,13 +357,25 @@ export function verifyAuditLogState(
           reason: `المفاتيح العامة لموقّع السجل رقم ${i} غير موجودة.`,
         };
       }
-      const check = hybridVerify(
-        utf8ToBytes(entry.hash),
-        base64UrlToBytes(entry.ed25519Sig),
-        base64UrlToBytes(entry.mlDsa87Sig),
-        base64UrlToBytes(keys.ed25519),
-        base64UrlToBytes(keys.mlDsa87),
-      );
+      let check: { ed25519: boolean; mlDsa87: boolean };
+      try {
+        check = hybridVerify(
+          utf8ToBytes(entry.hash),
+          base64UrlToBytes(entry.ed25519Sig),
+          base64UrlToBytes(entry.mlDsa87Sig),
+          base64UrlToBytes(keys.ed25519),
+          base64UrlToBytes(keys.mlDsa87),
+        );
+      } catch {
+        return {
+          valid: false,
+          totalEntries: state.auditLog.length,
+          signedEntries,
+          checkpointVerified: false,
+          brokenAtIndex: i,
+          reason: `ترميز التوقيع أو المفاتيح العامة تالف عند السجل رقم ${i}.`,
+        };
+      }
       if (!check.ed25519 || !check.mlDsa87) {
         return {
           valid: false,
@@ -406,20 +422,32 @@ export function verifyAuditLogState(
         reason: 'مفاتيح موقّع نقطة التثبيت (Audit Checkpoint) غير موجودة.',
       };
     }
-    const cpOk = hybridVerify(
-      canonicalCheckpointContent({
-        index: cp.index,
-        length: cp.length,
-        headHash: cp.headHash,
-        signedCount: cp.signedCount,
-        signerId: cp.signerId,
-        timestamp: cp.timestamp,
-      }),
-      base64UrlToBytes(cp.ed25519Sig),
-      base64UrlToBytes(cp.mlDsa87Sig),
-      base64UrlToBytes(signerKeys.ed25519),
-      base64UrlToBytes(signerKeys.mlDsa87),
-    );
+    let cpOk: { ed25519: boolean; mlDsa87: boolean };
+    try {
+      cpOk = hybridVerify(
+        canonicalCheckpointContent({
+          index: cp.index,
+          length: cp.length,
+          headHash: cp.headHash,
+          signedCount: cp.signedCount,
+          signerId: cp.signerId,
+          timestamp: cp.timestamp,
+        }),
+        base64UrlToBytes(cp.ed25519Sig),
+        base64UrlToBytes(cp.mlDsa87Sig),
+        base64UrlToBytes(signerKeys.ed25519),
+        base64UrlToBytes(signerKeys.mlDsa87),
+      );
+    } catch {
+      return {
+        valid: false,
+        totalEntries: state.auditLog.length,
+        signedEntries,
+        checkpointVerified: false,
+        brokenAtIndex: cp.index,
+        reason: 'ترميز توقيع نقطة تثبيت سجل التدقيق أو مفاتيح الموقّع تالف.',
+      };
+    }
     if (!cpOk.ed25519 || !cpOk.mlDsa87) {
       return {
         valid: false,
