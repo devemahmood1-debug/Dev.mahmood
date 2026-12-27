@@ -2244,6 +2244,7 @@ export class HisnCore {
       const salt = base64UrlToBytes(bundle.kdf.salt);
       const derived = await derivePasswordKeys(passphrase, salt, bundle.kdf, `backup:${bundle.vaultId}`);
       let plaintext: Uint8Array | null = null;
+      let restoredToWrite: VaultState;
       try {
         plaintext = decryptEnvelope(bundle.envelope, derived, `backup:${bundle.vaultId}`);
         const restored: unknown = JSON.parse(bytesToUtf8(plaintext));
@@ -2279,8 +2280,7 @@ export class HisnCore {
             ? { ed25519Secret: actingOwner.edSecret, mlDsa87Secret: actingOwner.pqSecret }
             : undefined,
         );
-        await this.storage.write(restored);
-        return restored;
+        restoredToWrite = restored;
       } catch (err) {
         if (err instanceof HisnError) throw err;
         throw new HisnError('BACKUP_INVALID', 'عبارة المرور غير صحيحة أو النسخة الاحتياطية تالفة.');
@@ -2288,6 +2288,8 @@ export class HisnCore {
         this.disposeUnlocked(actingOwner);
         zeroize(salt, plaintext, derived.aesSivKey, derived.xchachaKey, derived.authVerifier);
       }
+      await this.storage.write(restoredToWrite);
+      return restoredToWrite;
     });
   }
 

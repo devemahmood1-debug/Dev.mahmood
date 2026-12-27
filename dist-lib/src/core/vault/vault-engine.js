@@ -5,7 +5,7 @@
  * HISN 2.0 Vault Engine:
  * Isolated encrypted KV mutations & hybrid post-quantum sealed messaging (X25519 + ML-KEM-1024).
  */
-import { base64UrlToBytes, bytesToBase64Url, bytesToUtf8, decryptEnvelope, encryptEnvelope, hybridKemDecapsulate, hybridKemEncapsulate, utf8ToBytes, zeroize, } from '../crypto.js';
+import { base64UrlToBytes, bytesToBase64Url, bytesToUtf8, decryptEnvelope, encryptEnvelope, hybridKemDecapsulate, hybridKemEncapsulate, strictBase64UrlToBytes, utf8ToBytes, zeroize, } from '../crypto.js';
 import { HisnError } from '../types.js';
 export class VaultEngine {
     sealForRecipient(recipient, plaintextMessage) {
@@ -36,15 +36,24 @@ export class VaultEngine {
         }
         const xSecret = base64UrlToBytes(payload.x25519SecretKey);
         const pqSecret = base64UrlToBytes(payload.mlKem1024SecretKey);
+        let ephPublic = null;
+        let kemCt = null;
         let plainBytes = null;
         let derived = null;
         try {
-            derived = hybridKemDecapsulate(base64UrlToBytes(bundle.ephemeralX25519Public), base64UrlToBytes(bundle.mlKem1024Ciphertext), xSecret, pqSecret);
+            ephPublic = strictBase64UrlToBytes(bundle.ephemeralX25519Public);
+            kemCt = strictBase64UrlToBytes(bundle.mlKem1024Ciphertext);
+            derived = hybridKemDecapsulate(ephPublic, kemCt, xSecret, pqSecret);
             plainBytes = decryptEnvelope(bundle.envelope, derived, `pq-seal:${record.id}`);
             return bytesToUtf8(plainBytes);
         }
+        catch (err) {
+            if (err instanceof HisnError)
+                throw err;
+            throw new HisnError('CRYPTO_INTEGRITY', 'تعذر فك ختم الرسالة المشفّرة.');
+        }
         finally {
-            zeroize(xSecret, pqSecret, plainBytes, derived?.aesSivKey, derived?.xchachaKey);
+            zeroize(xSecret, pqSecret, ephPublic, kemCt, plainBytes, derived?.aesSivKey, derived?.xchachaKey);
         }
     }
 }

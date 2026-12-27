@@ -168,6 +168,9 @@ export function base64UrlToBytes(input: string): Uint8Array {
   if (typeof input !== 'string' || !/^[A-Za-z0-9_-]*$/.test(input)) {
     throw new HisnError('CRYPTO_INTEGRITY', 'ترميز Base64URL غير صالح.');
   }
+  if (input.length % 4 === 1) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'طول ترميز Base64URL غير صالح.');
+  }
   const padded = input.replace(/-/g, '+').replace(/_/g, '/');
   const padLen = (4 - (padded.length % 4)) % 4;
   const binary = atob(padded + '='.repeat(padLen));

@@ -57,6 +57,7 @@ npm run test:integration
 npm run test:adversarial
 npm run test:fuzz
 npm run test:bench
+npm run test:coverage
 npm run verify:supply-chain
 
 npm run -s hisn -- init --kdf standard --suite cascade --json
@@ -150,7 +151,7 @@ class CustomAtomicChallengeStore implements ChallengeStore {
 
 - **البدء والتثبيت:** `docs/INSTALLATION.md` · `docs/QUICK_START.md` · `examples/`
 - **المعمارية والمرجع:** `docs/ARCHITECTURE.md` · `docs/API_REFERENCE.md` · `docs/KEY_MANAGEMENT.md` · `docs/STORAGE_SECURITY.md` · `docs/BACKUP_AND_RECOVERY.md`
-- **الأمن والمعايير والحدود:** `SECURITY.md` · `docs/THREAT_MODEL.md` · `docs/CRYPTOGRAPHY.md` · `docs/STANDARDS_MAPPING.md` · `docs/SECURITY_LIMITATIONS.md` · `docs/EXTERNAL_AUDIT_PLAN.md`
+- **الأمن والمعايير والحدود:** `SECURITY.md` · `SECURITY_AUDIT_READINESS.md` · `docs/THREAT_MODEL.md` · `docs/CRYPTOGRAPHY.md` · `docs/STANDARDS_MAPPING.md` · `docs/SECURITY_LIMITATIONS.md`
 - **التوافق والترحيل والإصدارات:** `docs/PLATFORM_COMPATIBILITY.md` · `docs/MIGRATION_GUIDE.md` · `docs/API_AND_MIGRATION.md` · `docs/RELEASE_PROCESS.md` · `CHANGELOG.md`
 - **الحوكمة والمساهمة:** `LICENSE` · `CONTRIBUTING.md` · `CODE_OF_CONDUCT.md` · `SUPPORT.md` · `GOVERNANCE.md`
 

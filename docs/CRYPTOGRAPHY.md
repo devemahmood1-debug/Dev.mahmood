@@ -46,6 +46,10 @@
 
 Both classical and post-quantum signatures must verify for any session token (`hisn1.*`), `SignedVaultManifest`, `AccountSelfCertificate`, `OwnerApprovalToken`, `SignedAuditCheckpoint`, or signed `AuditEntry`.
 
+### Hybrid KEM Combiner Note (`hisn-pq-sealed/v1` vs Planned `v2`)
+
+In `hisn-pq-sealed/v1` (`src/core/crypto.ts`), `hybridKemEncapsulate()` / `hybridKemDecapsulate()` compute `salt = SHA-512(ephemeralX25519Public)` and derive AEAD subkeys via `HKDF-SHA512(x25519Shared || mlKem1024Shared, salt, info)`. The outer AEAD binds `pq-seal:<recipientId>` via AAD. However, `v1` does **not** bind `mlKem1024Ciphertext` or the recipient's static public keys into the KDF transcript itself. To preserve backward compatibility with existing sealed bundles, `v1` is unchanged in `0.4.0`; a planned `hisn-pq-sealed/v2` format should bind the full transcript (`ephX || ctKEM || pkX || pkKEM`) following modern hybrid KEM combiner guidance.
+
 ## 5. Randomness, Canonical Encoding & Zeroization
 
 - **CSPRNG:** `globalThis.crypto.getRandomValues` (fails closed with `CRYPTO_INTEGRITY` if unavailable).
@@ -64,7 +68,10 @@ Both classical and post-quantum signatures must verify for any session token (`h
 
 Run `npm run test:vectors` (`tests/vectors.mjs`) to verify:
 - **RFC 6238** Appendix B SHA-1 TOTP vectors (all 6 timestamps).
+- **RFC 7748** §5.2 & §6.1 X25519 key-exchange test vectors.
 - **RFC 8032** §7.1 Ed25519 Test Vector 1.
 - **RFC 8452** AES-256-GCM-SIV deterministic vector.
+- **RFC 9106** §5.3 Argon2id v1.3 vector + HISN minimum memory/iteration floor enforcement.
+- **`draft-irtf-cfrg-xchacha` Appendix A.3.1** AEAD_XChaCha20_Poly1305 vector (114B plaintext, 24B nonce, 12B AAD, ciphertext, 16B tag) + tamper checks.
 - **RFC 5869** HKDF-SHA512 differential match & domain separation invariants.
-- **FIPS 203 / FIPS 204** parameter sizes, hybrid verify rejection on single-byte PQ tampering, and ML-KEM implicit rejection on tampered ciphertext.
+- **FIPS 203 / FIPS 204** parameter sizes, hybrid verify rejection on single-byte PQ tampering, ML-KEM implicit rejection on tampered ciphertext, and deterministic seed-based keygen consistency *(note: external NIST ACVP golden hex vector files are not bundled in this repo yet)*.

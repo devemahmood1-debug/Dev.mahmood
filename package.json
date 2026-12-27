@@ -41,6 +41,7 @@
     "test:adversarial": "node tests/adversarial.mjs",
     "test:fuzz": "node tests/fuzz.mjs",
     "test:bench": "node tests/benchmark.mjs",
+    "test:coverage": "node scripts/coverage.mjs",
     "verify:supply-chain": "node scripts/verify-supply-chain.mjs",
     "test": "npm run build:lib && npm run test:selftest && npm run test:vectors && npm run test:integration && npm run test:adversarial && npm run test:fuzz",
     "hisn": "tsx cli.ts"

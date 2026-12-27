@@ -14,6 +14,7 @@ import {
   encryptEnvelope,
   hybridKemDecapsulate,
   hybridKemEncapsulate,
+  strictBase64UrlToBytes,
   utf8ToBytes,
   zeroize,
 } from '../crypto.ts';
@@ -56,19 +57,21 @@ export class VaultEngine {
     }
     const xSecret = base64UrlToBytes(payload.x25519SecretKey);
     const pqSecret = base64UrlToBytes(payload.mlKem1024SecretKey);
+    let ephPublic: Uint8Array | null = null;
+    let kemCt: Uint8Array | null = null;
     let plainBytes: Uint8Array | null = null;
     let derived: { aesSivKey: Uint8Array; xchachaKey: Uint8Array } | null = null;
     try {
-      derived = hybridKemDecapsulate(
-        base64UrlToBytes(bundle.ephemeralX25519Public),
-        base64UrlToBytes(bundle.mlKem1024Ciphertext),
-        xSecret,
-        pqSecret,
-      );
+      ephPublic = strictBase64UrlToBytes(bundle.ephemeralX25519Public);
+      kemCt = strictBase64UrlToBytes(bundle.mlKem1024Ciphertext);
+      derived = hybridKemDecapsulate(ephPublic, kemCt, xSecret, pqSecret);
       plainBytes = decryptEnvelope(bundle.envelope, derived, `pq-seal:${record.id}`);
       return bytesToUtf8(plainBytes);
+    } catch (err) {
+      if (err instanceof HisnError) throw err;
+      throw new HisnError('CRYPTO_INTEGRITY', 'تعذر فك ختم الرسالة المشفّرة.');
     } finally {
-      zeroize(xSecret, pqSecret, plainBytes, derived?.aesSivKey, derived?.xchachaKey);
+      zeroize(xSecret, pqSecret, ephPublic, kemCt, plainBytes, derived?.aesSivKey, derived?.xchachaKey);
     }
   }
 }

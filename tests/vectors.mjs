@@ -18,6 +18,7 @@ import { argon2idAsync } from '@noble/hashes/argon2.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha512 } from '@noble/hashes/sha2.js';
 import { gcmsiv } from '@noble/ciphers/aes.js';
+import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 
 const coreUrl = pathToFileURL(path.resolve('dist-lib/src/core/index.js')).href;
 const nodeUrl = pathToFileURL(path.resolve('dist-lib/src/core/node-storage.js')).href;
@@ -283,6 +284,66 @@ await check('kat-rfc9106-argon2id-v13-vector-and-hisn-floor', async () => {
   assert.throws(() => assertValidKdfParams({ m: 65536, t: 3, p: 1 }), (e) => e instanceof HisnError);
   assert.throws(() => assertValidKdfParams({ alg: 'argon2id', m: 65535, t: 3, p: 1 }), (e) => e instanceof HisnError);
   assert.throws(() => assertValidKdfParams({ alg: 'argon2id', m: 262144, t: 8, p: 1 }), (e) => e instanceof HisnError);
+});
+
+// 9. draft-irtf-cfrg-xchacha Appendix A.3.1 official AEAD_XChaCha20_Poly1305 test vector
+await check('kat-draft-irtf-cfrg-xchacha20-poly1305-a31', () => {
+  const key = hexToBytes('808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f');
+  const nonce = hexToBytes('404142434445464748494a4b4c4d4e4f5051525354555657');
+  const aad = hexToBytes('50515253c0c1c2c3c4c5c6c7');
+  const pt = utf8ToBytes(
+    "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.",
+  );
+  const expectedCt =
+    'bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb' +
+    '731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b452' +
+    '2f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff9' +
+    '21f9664c97637da9768812f615c68b13b52e';
+  const expectedTag = 'c0875924c1c7987947deafd8780acf49';
+
+  const cipher = xchacha20poly1305(key, nonce, aad);
+  const sealed = cipher.encrypt(pt);
+  assert.equal(bytesToHex(sealed.subarray(0, pt.length)), expectedCt);
+  assert.equal(bytesToHex(sealed.subarray(pt.length)), expectedTag);
+  assert.deepEqual(cipher.decrypt(sealed), pt);
+
+  // Tamper checks: ciphertext, tag, and AAD flips must fail authentication
+  const badCt = new Uint8Array(sealed);
+  badCt[0] ^= 0x01;
+  assert.throws(() => cipher.decrypt(badCt));
+  const badTag = new Uint8Array(sealed);
+  badTag[badTag.length - 1] ^= 0x01;
+  assert.throws(() => cipher.decrypt(badTag));
+  assert.throws(() => xchacha20poly1305(key, nonce, hexToBytes('50515253c0c1c2c3c4c5c6c6')).decrypt(sealed));
+});
+
+// 10. FIPS 203 (ML-KEM-1024) & FIPS 204 (ML-DSA-87) deterministic seed keygen consistency
+// Note: verifies deterministic seed expansion & public key derivation consistency (not external NIST ACVP golden hex files).
+await check('fips203-fips204-deterministic-seed-keygen-consistency', () => {
+  const kemSeedA = new Uint8Array(64).fill(0x11);
+  const kemSeedB = new Uint8Array(64).fill(0x22);
+  const kA1 = ml_kem1024.keygen(kemSeedA);
+  const kA2 = ml_kem1024.keygen(kemSeedA);
+  const kB = ml_kem1024.keygen(kemSeedB);
+  assert.deepEqual(kA1.publicKey, kA2.publicKey);
+  assert.deepEqual(kA1.secretKey, kA2.secretKey);
+  assert.equal(constantTimeEqual(kA1.publicKey, kB.publicKey), false);
+  assert.deepEqual(ml_kem1024.getPublicKey(kA1.secretKey), kA1.publicKey);
+
+  const dsaSeedA = new Uint8Array(32).fill(0x33);
+  const dsaSeedB = new Uint8Array(32).fill(0x44);
+  const dA1 = ml_dsa87.keygen(dsaSeedA);
+  const dA2 = ml_dsa87.keygen(dsaSeedA);
+  const dB = ml_dsa87.keygen(dsaSeedB);
+  assert.deepEqual(dA1.publicKey, dA2.publicKey);
+  assert.deepEqual(dA1.secretKey, dA2.secretKey);
+  assert.equal(constantTimeEqual(dA1.publicKey, dB.publicKey), false);
+  assert.deepEqual(ml_dsa87.getPublicKey(dA1.secretKey), dA1.publicKey);
+
+  const msg = utf8ToBytes('deterministic-pq-check');
+  const sig = ml_dsa87.sign(msg, dA1.secretKey);
+  assert.equal(ml_dsa87.verify(sig, msg, dA1.publicKey), true);
+  assert.equal(ml_dsa87.verify(sig, msg, dB.publicKey), false);
 });
 
 console.log(`\nVectors & KAT suite PASSED: ${results.length}/${results.length}`);

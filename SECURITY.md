@@ -64,5 +64,6 @@
 - التصميم التشفيري والمعاملات الفعلية: `docs/CRYPTOGRAPHY.md`
 - مطابقة المعايير والفجوات بصدق: `docs/STANDARDS_MAPPING.md`
 - مرجع الواجهات ودليل الترحيل ومصفوفة التوافق: `docs/API_AND_MIGRATION.md`
+- جاهزية التدقيق الأمني وسجل النتائج (Security Findings Register): `SECURITY_AUDIT_READINESS.md`
 - سجل التغييرات وإرشادات المساهمة: `CHANGELOG.md` و`CONTRIBUTING.md`
 

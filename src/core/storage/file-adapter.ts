@@ -36,6 +36,80 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+/**
+ * Strips Windows extended-length prefixes (`\\?\` and `\\?\UNC\`) so paths returned by
+ * `fs.realpath()` can be compared reliably against resolved Win32 paths.
+ * On non-Windows platforms this is a no-op.
+ */
+export function normalizeExtendedPathPrefix(filePath: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform !== 'win32') return filePath;
+  if (filePath.startsWith('\\\\?\\UNC\\') || filePath.startsWith('//?/UNC/')) {
+    return '\\\\' + filePath.slice(8);
+  }
+  if (filePath.startsWith('\\\\?\\') || filePath.startsWith('//?/')) {
+    return filePath.slice(4);
+  }
+  return filePath;
+}
+
+/**
+ * Checks whether `candidate` is equal to `base` or strictly nested inside it using
+ * platform-appropriate path semantics (case-insensitive drive/path comparison,
+ * extended-length prefix stripping, cross-drive and UNC root rejection on `win32`).
+ */
+export function isPathWithinBase(
+  base: string,
+  candidate: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  let normBase = pathMod.resolve(normalizeExtendedPathPrefix(base, platform));
+  let normCandidate = pathMod.resolve(normalizeExtendedPathPrefix(candidate, platform));
+  if (platform === 'win32') {
+    normBase = normBase.toLowerCase();
+    normCandidate = normCandidate.toLowerCase();
+  }
+  const rel = pathMod.relative(normBase, normCandidate);
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith('..' + pathMod.sep)) return false;
+  return !pathMod.isAbsolute(rel);
+}
+
+/**
+ * Resolves the canonical filesystem path for `targetPath` even when leaf directories
+ * or the file itself do not exist yet, by walking up to the nearest existing ancestor
+ * and calling `fs.realpath()` before rejoining the remaining path segments.
+ *
+ * This avoids mismatches on Windows when `os.tmpdir()` returns an 8.3 short path
+ * (e.g. `RUNNER~1`) while `fs.realpath()` expands an existing parent to `runneradmin`,
+ * and on Unix/macOS when `/var` or `/tmp` resolves through a system symlink.
+ */
+export async function resolveNearestRealPath(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string> {
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  let current = pathMod.resolve(normalizeExtendedPathPrefix(targetPath, platform));
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const realCurrent = normalizeExtendedPathPrefix(await fs.realpath(current), platform);
+      return tail.length > 0 ? pathMod.join(realCurrent, ...tail.reverse()) : realCurrent;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw new HisnError('INVALID_INPUT', 'تعذر التحقق من أمان مسار ملف الخزنة.');
+      }
+      const parent = pathMod.dirname(current);
+      if (parent === current) {
+        throw new HisnError('INVALID_INPUT', 'تعذر التحقق من أمان مسار ملف الخزنة.');
+      }
+      tail.push(pathMod.basename(current));
+      current = parent;
+    }
+  }
+}
+
 export class FileStorageAdapter implements StorageAdapter {
   public readonly filePath: string;
   public readonly lockPath: string;
@@ -52,9 +126,13 @@ export class FileStorageAdapter implements StorageAdapter {
     if (typeof targetPath !== 'string' || targetPath.includes('\0') || targetPath.trim() === '') {
       throw new HisnError('INVALID_INPUT', 'مسار ملف الخزنة غير صالح.');
     }
-    const base = path.resolve(opts.allowedBaseDir ?? process.cwd());
-    const resolved = path.resolve(base, targetPath);
-    if (resolved !== base && !resolved.startsWith(base + path.sep)) {
+    const rawBase = opts.allowedBaseDir ?? process.cwd();
+    if (typeof rawBase !== 'string' || rawBase.includes('\0') || rawBase.trim() === '') {
+      throw new HisnError('INVALID_INPUT', 'مسار المجلد المسموح للخزنة غير صالح.');
+    }
+    const base = path.resolve(normalizeExtendedPathPrefix(rawBase));
+    const resolved = path.resolve(base, normalizeExtendedPathPrefix(targetPath));
+    if (!isPathWithinBase(base, resolved)) {
       throw new HisnError('INVALID_INPUT', 'مسار ملف الخزنة يجب أن يبقى داخل المجلد المسموح به.');
     }
     const lockTimeoutMs = opts.lockTimeoutMs ?? 15_000;
@@ -82,32 +160,10 @@ export class FileStorageAdapter implements StorageAdapter {
   }
 
   private async assertRealPathConfined(targetPath: string): Promise<void> {
-    let realBase: string;
-    try {
-      realBase = await fs.realpath(this.baseDir);
-    } catch {
-      realBase = this.baseDir;
-    }
-
-    let current = path.resolve(targetPath);
-    const tail: string[] = [];
-    while (true) {
-      try {
-        const realCurrent = await fs.realpath(current);
-        const reconstructed = tail.length > 0 ? path.join(realCurrent, ...tail.reverse()) : realCurrent;
-        if (reconstructed !== realBase && !reconstructed.startsWith(realBase + path.sep)) {
-          throw new HisnError('INVALID_INPUT', 'تم رفض المسار لأنه يخرج خارج المجلد المسموح عبر رابط رمزي (symlink).');
-        }
-        return;
-      } catch (err) {
-        if (err instanceof HisnError) throw err;
-        const parent = path.dirname(current);
-        if (parent === current) {
-          throw new HisnError('INVALID_INPUT', 'تعذر التحقق من أمان مسار ملف الخزنة.');
-        }
-        tail.push(path.basename(current));
-        current = parent;
-      }
+    const realBase = await resolveNearestRealPath(this.baseDir);
+    const realTarget = await resolveNearestRealPath(targetPath);
+    if (!isPathWithinBase(realBase, realTarget)) {
+      throw new HisnError('INVALID_INPUT', 'تم رفض المسار لأنه يخرج خارج المجلد المسموح عبر رابط رمزي (symlink).');
     }
   }
 
@@ -346,6 +402,16 @@ export class FileStorageAdapter implements StorageAdapter {
       }
 
       await this.assertRealPathConfined(this.filePath);
+      try {
+        const targetStat = await fs.lstat(this.filePath);
+        if (targetStat.isSymbolicLink()) {
+          throw new HisnError('INVALID_INPUT', 'تم رفض الكتابة إلى ملف الخزنة لأنه رابط رمزي (symlink).');
+        }
+      } catch (statErr) {
+        if (statErr instanceof HisnError) throw statErr;
+        const nodeErr = statErr as NodeJS.ErrnoException;
+        if (!nodeErr || nodeErr.code !== 'ENOENT') throw statErr;
+      }
       await fs.rename(tmpPath, this.filePath);
       try {
         await fs.chmod(this.filePath, 0o600);

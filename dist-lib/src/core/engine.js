@@ -1553,6 +1553,7 @@ export class HisnCore {
             const salt = base64UrlToBytes(bundle.kdf.salt);
             const derived = await derivePasswordKeys(passphrase, salt, bundle.kdf, `backup:${bundle.vaultId}`);
             let plaintext = null;
+            let restoredToWrite;
             try {
                 plaintext = decryptEnvelope(bundle.envelope, derived, `backup:${bundle.vaultId}`);
                 const restored = JSON.parse(bytesToUtf8(plaintext));
@@ -1577,8 +1578,7 @@ export class HisnCore {
                 this.appendAudit(restored, 'BACKUP_IMPORTED', canSignInRestored ? actingOwner.record.id : null, `sourceVault=${bundle.vaultId}${!canSignInRestored && actingOwner ? ` importedBy=${actingOwner.record.id}` : ''}`, canSignInRestored && actingOwner
                     ? { ed25519Secret: actingOwner.edSecret, mlDsa87Secret: actingOwner.pqSecret }
                     : undefined);
-                await this.storage.write(restored);
-                return restored;
+                restoredToWrite = restored;
             }
             catch (err) {
                 if (err instanceof HisnError)
@@ -1589,6 +1589,8 @@ export class HisnCore {
                 this.disposeUnlocked(actingOwner);
                 zeroize(salt, plaintext, derived.aesSivKey, derived.xchachaKey, derived.authVerifier);
             }
+            await this.storage.write(restoredToWrite);
+            return restoredToWrite;
         });
     }
     /**

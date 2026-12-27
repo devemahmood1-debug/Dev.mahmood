@@ -11,7 +11,8 @@
   - Crypto & validation helpers: `strictBase64UrlToBytes`, `constantTimeEqual`, `assertValidKdfParams`, `validateVaultStateSchema`, `validateSessionClaims`, `validateTokenFormat`, `validateBackupBundleSchema`, `redactAuditDetail`, `verifyAuditLogState`, `verifyRevocationConsistency`, `buildSecurityHealthReport`.
   - `HisnError` — structured error class with safe codes (`INVALID_INPUT`, `AUTH_FAILED`, `FORBIDDEN`, `APPROVAL_REQUIRED`, `TOTP_REQUIRED`, `TOTP_INVALID`, `ACCOUNT_LOCKED`, `TOKEN_INVALID`, `CRYPTO_INTEGRITY`, `CAPACITY_EXCEEDED`, `LOCK_TIMEOUT`, `BACKUP_INVALID`, `RECOVERY_FAILED`, `NOT_FOUND`).
 - **`hisn-auth/node`** (`dist-lib/src/core/node-storage.js`):
-  - `FileStorageAdapter(filePath, options?)` — atomic temp+rename writes, `0o600` mode, `realpath`/symlink rejection, `16 MiB` limit, PID lockfile with stale-lock recovery.
+  - `FileStorageAdapter(filePath, options?)` — atomic temp+rename writes, `0o600` mode, symlink rejection on read/write/clear, `16 MiB` limit, PID lockfile with stale-lock recovery.
+  - Cross-platform path helpers: `normalizeExtendedPathPrefix(filePath, platform?)`, `isPathWithinBase(base, candidate, platform?)`, `resolveNearestRealPath(targetPath, platform?)`.
 - **CLI (`hisn-auth`)**:
   - `init`, `register`, `login`, `verify`, `revoke`, `verify-vault`, `list`, `data set|get|del`, `seal`, `unseal`, `totp enable|disable`, `role set`, `endorse`, `passwd`, `recover`, `export`, `import`, `audit`, `health`, `selftest`.
   - Strict validation: unknown `--kdf`, `--suite`, invalid `--ttl`, `--min-manifest-version`, prototype keys, and malformed JSON fail closed.

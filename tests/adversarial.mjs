@@ -39,6 +39,15 @@ const {
   SessionEngine,
   MemoryChallengeStore,
   MAX_USED_DEVICE_CHALLENGES,
+  KeyManager,
+  VaultEngine,
+  generateHybridIdentityKeys,
+  generateRecoveryKey,
+  parseRecoveryKey,
+  normalizeUsername,
+  normalizeDeviceId,
+  assertSafeKey,
+  publicKeysEqual,
 } = await import(distCoreUrl);
 const { FileStorageAdapter } = await import(distNodeUrl);
 const { ed25519 } = await import('@noble/curves/ed25519.js');
@@ -965,6 +974,233 @@ try {
     assert.equal(settled[2].value.valid, true);
     assert.equal(await core.getSecret('bkp_owner', pw, 'snap'), 'v1');
     assert.equal((await core.verifyVaultIntegrity()).valid, true);
+  });
+
+  // 21. KeyManager full wrap/recovery/payload tamper suite + VaultEngine strict Base64URL check
+  await check('key-manager-wrap-recovery-payload-tamper-and-vault-strict-b64', async () => {
+    const km = new KeyManager();
+    const ve = new VaultEngine();
+    const suite = 'cascade-aes256gcmsiv-xchacha20poly1305';
+    const vaultId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const accountId = '11111111-2222-4333-8444-555555555555';
+    const dek = randomBytes(32);
+    const ids = generateHybridIdentityKeys();
+    const publicKeys = {
+      ed25519: bytesToBase64Url(ids.ed25519Public),
+      mlDsa87: bytesToBase64Url(ids.mlDsa87Public),
+      x25519: bytesToBase64Url(ids.x25519Public),
+      mlKem1024: bytesToBase64Url(ids.mlKem1024Public),
+    };
+    const pwWrap = await km.buildPasswordWrap(dek, 'KM!Strong#Pass2026', accountId, 'interactive', suite);
+    const rec = generateRecoveryKey();
+    const recWrap = km.buildRecoveryWrap(dek, rec.rawBytes, accountId, suite);
+    assert.ok(recWrap.salt && recWrap.verifier && recWrap.wrappedDek);
+    assert.deepEqual(parseRecoveryKey(rec.formatted), rec.rawBytes);
+
+    const payload = {
+      accountId,
+      username: 'km_user',
+      vaultId,
+      publicKeys,
+      ed25519SecretKey: bytesToBase64Url(ids.ed25519Secret),
+      mlDsa87SecretKey: bytesToBase64Url(ids.mlDsa87Secret),
+      x25519SecretKey: bytesToBase64Url(ids.x25519Secret),
+      mlKem1024SecretKey: bytesToBase64Url(ids.mlKem1024Secret),
+      secrets: { note: 'top-secret' },
+      trustedDevices: {},
+    };
+    const encryptedPayload = km.encryptPayload(dek, payload, accountId, suite);
+    const record = {
+      id: accountId,
+      username: 'km_user',
+      role: 'owner',
+      publicKeys,
+      passwordWrap: pwWrap,
+      recoveryWrap: recWrap,
+      encryptedPayload,
+    };
+    const state = { vaultId };
+
+    // Valid unwrap & decrypt
+    const unwrapped = await km.unwrapDekWithPassword(record, 'KM!Strong#Pass2026');
+    assert.deepEqual(unwrapped, dek);
+    const decoded = km.decryptAndVerifyPayload(state, unwrapped, record);
+    assert.equal(decoded.secrets.note, 'top-secret');
+
+    // Wrong password returns null
+    assert.equal(await km.unwrapDekWithPassword(record, 'Wrong!Password#2026'), null);
+
+    // Tampered authVerifier returns null
+    const badVerifierRecord = { ...record, passwordWrap: { ...pwWrap, authVerifier: bytesToBase64Url(randomBytes(32)) } };
+    assert.equal(await km.unwrapDekWithPassword(badVerifierRecord, 'KM!Strong#Pass2026'), null);
+
+    // Tampered encryptedPayload ciphertext fails closed
+    const badCt = Buffer.from(encryptedPayload.ct, 'base64url');
+    badCt[0] ^= 0x01;
+    assert.throws(
+      () => km.decryptAndVerifyPayload(state, dek, { ...record, encryptedPayload: { ...encryptedPayload, ct: badCt.toString('base64url') } }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+
+    // Metadata mismatch (vaultId / username / publicKeys) fails closed
+    assert.throws(
+      () => km.decryptAndVerifyPayload({ vaultId: '99999999-9999-4999-8999-999999999999' }, dek, record),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    assert.throws(
+      () => km.decryptAndVerifyPayload(state, dek, { ...record, username: 'other_user' }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    assert.throws(
+      () => km.decryptAndVerifyPayload(state, dek, { ...record, publicKeys: { ...publicKeys, x25519: bytesToBase64Url(randomBytes(32)) } }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+
+    // VaultEngine seal/unseal roundtrip + non-canonical Base64URL rejection
+    const sealed = ve.sealForRecipient(record, 'pq-sealed-hello');
+    assert.equal(ve.unsealForAccount(record, payload, sealed), 'pq-sealed-hello');
+    const b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const last = b64.indexOf(sealed.ephemeralX25519Public[42]);
+    const nonCanonEph = sealed.ephemeralX25519Public.slice(0, 42) + b64[last ^ 1];
+    assert.throws(
+      () => ve.unsealForAccount(record, payload, { ...sealed, ephemeralX25519Public: nonCanonEph }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    // Wrong recipient rejected
+    assert.throws(
+      () => ve.unsealForAccount({ ...record, id: 'other-id' }, payload, sealed),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Bad sealed schema rejected
+    assert.throws(
+      () => ve.unsealForAccount(record, payload, { ...sealed, schema: 'hisn-pq-sealed/v99' }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+  });
+
+  // 22. IdentityValidator normalization, forbidden keys & publicKeysEqual
+  await check('identity-validator-normalization-and-forbidden-keys', async () => {
+    assert.equal(normalizeUsername('  Alice_01.Test  '), 'alice_01.test');
+    assert.equal(normalizeUsername('a'.repeat(32)), 'a'.repeat(32));
+    for (const bad of ['ab', 'a'.repeat(33), 'bad user', 'user@home', '__proto__', 'constructor', 'prototype', 123, null]) {
+      assert.throws(() => normalizeUsername(bad), (err) => err instanceof HisnError && err.code === 'INVALID_INPUT');
+    }
+
+    assert.equal(normalizeDeviceId('  Work-Laptop_01.a  '), 'Work-Laptop_01.a');
+    for (const bad of ['ab', 'x'.repeat(65), 'bad device', '__proto__', 'constructor', 'prototype', null]) {
+      assert.throws(() => normalizeDeviceId(bad), (err) => err instanceof HisnError && err.code === 'INVALID_INPUT');
+    }
+
+    assert.equal(assertSafeKey('  api_key  ', 'المفتاح'), 'api_key');
+    for (const bad of ['', '   ', '__proto__', 'constructor', 'prototype', 42]) {
+      assert.throws(() => assertSafeKey(bad, 'المفتاح'), (err) => err instanceof HisnError && err.code === 'INVALID_INPUT');
+    }
+
+    const baseKeys = { ed25519: 'AAAA', mlDsa87: 'BBBB', x25519: 'CCCC', mlKem1024: 'DDDD' };
+    assert.equal(publicKeysEqual(baseKeys, { ...baseKeys }), true);
+    assert.equal(publicKeysEqual(baseKeys, { ...baseKeys, ed25519: 'AAAB' }), false);
+    assert.equal(publicKeysEqual(baseKeys, { ...baseKeys, mlDsa87: 'BBBC' }), false);
+    assert.equal(publicKeysEqual(baseKeys, { ...baseKeys, x25519: 'CCCD' }), false);
+    assert.equal(publicKeysEqual(baseKeys, { ...baseKeys, mlKem1024: 'DDDE' }), false);
+  });
+
+  // 23. Backup & Recovery negative matrix (wrong pw, corruption, version mismatch, rollback, recovery replay, interrupted write)
+  await check('backup-and-recovery-negative-matrix', async () => {
+    const inner = new MemoryStorageAdapter();
+    let failNextWrite = false;
+    const storage = {
+      read: () => inner.read(),
+      write: async (s) => {
+        if (failNextWrite) {
+          failNextWrite = false;
+          throw new Error('SIMULATED_INTERRUPTED_RESTORE');
+        }
+        return inner.write(s);
+      },
+      clear: () => inner.clear(),
+      withLock: (fn) => inner.withLock(fn),
+      getExternalAnchor: () => inner.getExternalAnchor(),
+      setExternalAnchor: (a) => inner.setExternalAnchor(a),
+    };
+    const core = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    const ownerPw = '0wner!BkpNeg#2026';
+    const bkpPw = 'Bkp!Secret#Pass2026';
+    const reg = await core.register({ username: 'neg_owner', password: ownerPw });
+    const memberPw = 'M3mber!BkpNeg#2026';
+    await core.register({ username: 'neg_member', password: memberPw, role: 'member' });
+    await core.setSecret('neg_owner', ownerPw, 'k', 'v1');
+    const oldBackup = await core.exportBackup(bkpPw, 'interactive');
+    await core.setSecret('neg_owner', ownerPw, 'k', 'v2');
+
+    // (a) Wrong backup passphrase
+    await assert.rejects(
+      () => core.importBackup(oldBackup, 'Wrong!Backup#Pass2026', { username: 'neg_owner', password: ownerPw }),
+      (err) => err instanceof HisnError,
+    );
+
+    // (b) Non-owner caller attempting restore into initialized vault
+    await assert.rejects(
+      () => core.importBackup(oldBackup, bkpPw, { username: 'neg_member', password: memberPw }),
+      (err) => err instanceof HisnError && (err.code === 'FORBIDDEN' || err.code === 'AUTH_FAILED'),
+    );
+
+    // (c) Partial ciphertext corruption in backup envelope
+    const ctBuf = Buffer.from(oldBackup.envelope.ct, 'base64url');
+    ctBuf[Math.floor(ctBuf.length / 2)] ^= 0x5a;
+    const corruptBackup = { ...oldBackup, envelope: { ...oldBackup.envelope, ct: ctBuf.toString('base64url') } };
+    await assert.rejects(
+      () => core.importBackup(corruptBackup, bkpPw, { username: 'neg_owner', password: ownerPw }),
+      (err) => err instanceof HisnError,
+    );
+
+    // (d) Backup schema version mismatch
+    await assert.rejects(
+      () => core.importBackup({ ...oldBackup, schema: 'hisn-backup/v999' }, bkpPw, { username: 'neg_owner', password: ownerPw }),
+      (err) => err instanceof HisnError,
+    );
+
+    // (e) Invalid backup bundle (extra unexpected property)
+    await assert.rejects(
+      () => core.importBackup({ ...oldBackup, injected: true }, bkpPw, { username: 'neg_owner', password: ownerPw }),
+      (err) => err instanceof HisnError,
+    );
+
+    // (f) Interrupted write during valid restore preserves previous valid vault state!
+    failNextWrite = true;
+    await assert.rejects(
+      () => core.importBackup(oldBackup, bkpPw, { username: 'neg_owner', password: ownerPw }),
+      /SIMULATED_INTERRUPTED_RESTORE/,
+    );
+    assert.equal(await core.getSecret('neg_owner', ownerPw, 'k'), 'v2');
+    assert.equal((await core.verifyVaultIntegrity()).valid, true);
+
+    // (g) Recovery key negative checks: bad checksum, rotate & replay old recovery key
+    const badRec = reg.recoveryKey.slice(0, -1) + (reg.recoveryKey.endsWith('0') ? '1' : '0');
+    assert.throws(() => parseRecoveryKey(badRec), (err) => err instanceof HisnError && err.code === 'RECOVERY_FAILED');
+    assert.throws(() => parseRecoveryKey('HISN-INVALID'), (err) => err instanceof HisnError && err.code === 'RECOVERY_FAILED');
+
+    const newOwnerPw = '0wner!Recovered#2026';
+    const recovered = await core.recoverAccount('neg_owner', reg.recoveryKey, newOwnerPw);
+    assert.ok(recovered.newRecoveryKey && recovered.newRecoveryKey !== reg.recoveryKey);
+    // Replaying the OLD recovery key after rotation MUST fail closed!
+    await assert.rejects(
+      () => core.recoverAccount('neg_owner', reg.recoveryKey, 'Another!Pass#2026'),
+      (err) => err instanceof HisnError && err.code === 'RECOVERY_FAILED',
+    );
+    // Vault integrity stays valid
+    assert.equal((await core.verifyVaultIntegrity()).valid, true);
+
+    // (h) Rollback protection: importing older backup into a fresh instance pinned with higher minManifestVersion MUST fail!
+    const currentState = await inner.read();
+    const pinnedCore = new HisnCore({
+      storage: new MemoryStorageAdapter(),
+      defaultKdfProfile: 'interactive',
+      minManifestVersion: currentState.manifest.version + 1,
+    });
+    await assert.rejects(
+      () => pinnedCore.importBackup(oldBackup, bkpPw),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);

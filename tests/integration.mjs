@@ -15,6 +15,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   Hisn,
   HisnCore,
@@ -22,7 +23,12 @@ import {
   MAX_VAULT_FILE_BYTES,
   PolicyEngine,
 } from '../dist-lib/src/core/index.js';
-import { FileStorageAdapter } from '../dist-lib/src/core/node-storage.js';
+import {
+  FileStorageAdapter,
+  isPathWithinBase,
+  normalizeExtendedPathPrefix,
+  resolveNearestRealPath,
+} from '../dist-lib/src/core/node-storage.js';
 
 const results = [];
 
@@ -230,13 +236,13 @@ async function main() {
       await core.register({ username: 'worker', password: pw });
 
       const workerScript = path.join(tmpDir, 'writer-worker.mjs');
-      const distCoreUrl = path.resolve('dist-lib/src/core/index.js');
-      const distNodeUrl = path.resolve('dist-lib/src/core/node-storage.js');
+      const distCoreUrl = pathToFileURL(path.resolve('dist-lib/src/core/index.js')).href;
+      const distNodeUrl = pathToFileURL(path.resolve('dist-lib/src/core/node-storage.js')).href;
       await fs.writeFile(
         workerScript,
         `
-        import { HisnCore } from ${JSON.stringify('file://' + distCoreUrl)};
-        import { FileStorageAdapter } from ${JSON.stringify('file://' + distNodeUrl)};
+        import { HisnCore } from ${JSON.stringify(distCoreUrl)};
+        import { FileStorageAdapter } from ${JSON.stringify(distNodeUrl)};
         const [vaultPath, baseDir, pw, key, val] = process.argv.slice(2);
         const core = new HisnCore({ storage: new FileStorageAdapter(vaultPath, baseDir), defaultKdfProfile: 'interactive' });
         await core.setSecret('worker', pw, key, val);
@@ -337,6 +343,66 @@ async function main() {
           assert.equal(decision.allowed, expected, `Unexpected decision for mfa=${mfa}, dev=${dev}`);
         }
       }
+    });
+
+    // 8. Cross-platform Windows & POSIX path confinement regression tests
+    await test('FileStorageAdapter: cross-platform Windows & POSIX path confinement + symlinked parent', async () => {
+      // Extended-length prefix normalization on win32 vs POSIX no-op
+      assert.equal(normalizeExtendedPathPrefix('\\\\?\\C:\\Users\\runneradmin\\vault', 'win32'), 'C:\\Users\\runneradmin\\vault');
+      assert.equal(normalizeExtendedPathPrefix('\\\\?\\UNC\\srv\\share\\vault', 'win32'), '\\\\srv\\share\\vault');
+      assert.equal(normalizeExtendedPathPrefix('/tmp/vault', 'linux'), '/tmp/vault');
+
+      // Win32: drive letters, case insensitivity, spaces, \\?\ prefix, UNC shares, cross-drive, traversal
+      assert.equal(isPathWithinBase('C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\v', 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\v\\vault.json', 'win32'), true);
+      assert.equal(isPathWithinBase('c:\\users\\runneradmin\\temp\\mp-vault', 'C:\\Users\\RUNNERADMIN\\Temp\\mp-vault\\vault.json', 'win32'), true);
+      assert.equal(isPathWithinBase('\\\\?\\C:\\Users\\runneradmin\\My App Vault', 'C:\\Users\\runneradmin\\My App Vault\\sub\\vault.json', 'win32'), true);
+      assert.equal(isPathWithinBase('C:\\Users\\runneradmin\\vault', 'C:\\Users\\runneradmin\\vault', 'win32'), true);
+      assert.equal(isPathWithinBase('C:\\', 'C:\\vault.json', 'win32'), true);
+      assert.equal(isPathWithinBase('\\\\srv1\\share\\hisn', '\\\\srv1\\share\\hisn\\vault.json', 'win32'), true);
+      assert.equal(isPathWithinBase('\\\\?\\UNC\\srv1\\share\\hisn', '\\\\srv1\\share\\hisn\\vault.json', 'win32'), true);
+
+      // Win32 MUST reject cross-drive, sibling prefix, traversal, and different UNC server/share
+      assert.equal(isPathWithinBase('C:\\vault', 'D:\\vault\\vault.json', 'win32'), false);
+      assert.equal(isPathWithinBase('C:\\tmp\\vault', 'C:\\tmp\\vault2\\vault.json', 'win32'), false);
+      assert.equal(isPathWithinBase('C:\\tmp\\vault', 'C:\\tmp\\vault\\..\\other\\vault.json', 'win32'), false);
+      assert.equal(isPathWithinBase('\\\\srv1\\share\\hisn', '\\\\srv2\\share\\hisn\\vault.json', 'win32'), false);
+      assert.equal(isPathWithinBase('\\\\srv1\\share\\hisn', '\\\\srv1\\other\\hisn\\vault.json', 'win32'), false);
+
+      // POSIX MUST reject sibling prefix, traversal, and case mismatch
+      assert.equal(isPathWithinBase('/tmp/vault', '/tmp/vault/data.json', 'linux'), true);
+      assert.equal(isPathWithinBase('/tmp/vault', '/tmp/vault-evil/data.json', 'linux'), false);
+      assert.equal(isPathWithinBase('/tmp/vault', '/tmp/vault/../etc/passwd', 'linux'), false);
+      assert.equal(isPathWithinBase('/tmp/Vault', '/tmp/vault/data.json', 'linux'), false);
+
+      // Real filesystem analog of GitHub Actions Windows runner (parent alias symlink resolves
+      // to canonical directory while non-existent child `mp-vault/` does not exist yet!)
+      const realParent = path.join(tmpDir, 'real-runneradmin-temp');
+      const aliasParent = path.join(tmpDir, 'ALIAS~1');
+      await fs.mkdir(realParent, { recursive: true });
+      await fs.symlink(realParent, aliasParent);
+      const nonExistentBase = path.join(aliasParent, 'mp-vault');
+      const nonExistentVault = path.join(nonExistentBase, 'vault.json');
+
+      const resolvedBase = await resolveNearestRealPath(nonExistentBase);
+      assert.equal(resolvedBase, path.join(await fs.realpath(realParent), 'mp-vault'));
+
+      const aliasAdapter = new FileStorageAdapter(nonExistentVault, nonExistentBase);
+      const aliasCore = new HisnCore({ storage: aliasAdapter, defaultKdfProfile: 'interactive' });
+      await aliasCore.init();
+      assert.equal((await aliasCore.verifyVaultIntegrity()).valid, true);
+
+      // Symlinked target inside allowed dir MUST be rejected on write() too
+      const outsideWrite = path.join(tmpDir, 'outside-write-target.json');
+      await fs.writeFile(outsideWrite, '{"safe":true}', 'utf8');
+      const writeVaultDir = path.join(tmpDir, 'write-symlink-vault');
+      await fs.mkdir(writeVaultDir, { recursive: true });
+      await fs.symlink(outsideWrite, path.join(writeVaultDir, 'vault.json'));
+      const writeLinkAdapter = new FileStorageAdapter('vault.json', writeVaultDir);
+      await assert.rejects(
+        () => writeLinkAdapter.write({}),
+        (err) => err && err.code === 'INVALID_INPUT',
+      );
+      assert.equal(await fs.readFile(outsideWrite, 'utf8'), '{"safe":true}');
     });
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
