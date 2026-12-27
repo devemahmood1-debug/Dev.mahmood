@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-release:
+    name: Validate & Draft Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Verify tag matches package.json version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "Tag version ($TAG_VER) does not match package.json ($PKG_VER)" >&2
+            exit 1
+          fi
+
+      - name: Typecheck & build
+        run: |
+          bun run lint
+          bun run build:lib
+          bun run build
+
+      - name: Run all test suites
+        run: |
+          bun run test:selftest
+          bun run test:vectors
+          bun run test:integration
+          bun run test:adversarial
+
+      - name: Audit dependencies
+        run: bun audit
+
+      - name: Supply chain checks & SBOM
+        run: node scripts/verify-supply-chain.mjs --sbom hisn-auth.cdx.json
+
+      - name: Pack tarball and generate SHA-256 checksums
+        run: |
+          TARBALL="$(npm pack --silent)"
+          sha256sum "$TARBALL" hisn-auth.cdx.json > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --draft \
+            --verify-tag \
+            --title "hisn-auth $GITHUB_REF_NAME" \
+            --generate-notes \
+            hisn-auth-*.tgz hisn-auth.cdx.json SHA256SUMS.txt

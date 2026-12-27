@@ -94,6 +94,9 @@ export function randomBytes(length) {
     if (!Number.isInteger(length) || length <= 0 || length > 1024 * 1024) {
         throw new HisnError('INVALID_INPUT', 'طول البايتات العشوائية غير صالح.');
     }
+    if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function') {
+        throw new HisnError('CRYPTO_INTEGRITY', 'مصدر العشوائية الآمنة (CSPRNG) غير متوفر في هذه البيئة.');
+    }
     const out = new Uint8Array(length);
     globalThis.crypto.getRandomValues(out);
     return out;
@@ -106,6 +109,9 @@ export function zeroize(...buffers) {
     }
 }
 export function constantTimeEqual(a, b) {
+    if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) {
+        return false;
+    }
     const maxLen = Math.max(a.length, b.length);
     let diff = a.length ^ b.length;
     for (let i = 0; i < maxLen; i++) {
@@ -178,6 +184,15 @@ export function rootOwnerFingerprint(ed25519PublicB64, mlDsa87PublicB64) {
     return bytesToBase64Url(sha512(combined));
 }
 export function expandDomainKeys(masterKey, salt, context) {
+    if (!(masterKey instanceof Uint8Array) || masterKey.length < 32) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول المفتاح الرئيسي غير صالح لاشتقاق المفاتيح الفرعية.');
+    }
+    if (!(salt instanceof Uint8Array) || salt.length < KDF_LIMITS.minSaltBytes) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول قيمة salt غير صالح لاشتقاق المفاتيح الفرعية.');
+    }
+    if (typeof context !== 'string' || context.length === 0) {
+        throw new HisnError('INVALID_INPUT', 'سياق فصل المفاتيح (context) مطلوب.');
+    }
     const infoBase = `hisn/v1/${context}`;
     const aesSivKey = hkdf(sha512, masterKey, salt, utf8ToBytes(`${infoBase}/aes-256-gcm-siv`), 32);
     const xchachaKey = hkdf(sha512, masterKey, salt, utf8ToBytes(`${infoBase}/xchacha20-poly1305`), 32);
@@ -185,6 +200,9 @@ export function expandDomainKeys(masterKey, salt, context) {
     return { aesSivKey, xchachaKey, authVerifier };
 }
 export async function derivePasswordKeys(password, salt, kdf, context) {
+    if (typeof password !== 'string') {
+        throw new HisnError('INVALID_INPUT', 'كلمة المرور يجب أن تكون نصاً صالحاً.');
+    }
     assertValidKdfParams(kdf);
     if (!(salt instanceof Uint8Array) || salt.length < KDF_LIMITS.minSaltBytes || salt.length > KDF_LIMITS.maxSaltBytes) {
         throw new HisnError('CRYPTO_INTEGRITY', `طول الـ salt غير صالح (${salt?.length ?? 0} بايت). المسموح ${KDF_LIMITS.minSaltBytes}..${KDF_LIMITS.maxSaltBytes} بايت.`);
@@ -205,6 +223,12 @@ export async function derivePasswordKeys(password, salt, kdf, context) {
     }
 }
 export function deriveDekSubkeys(dek, purpose) {
+    if (!(dek instanceof Uint8Array) || dek.length !== 32) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح تشفير البيانات (DEK) غير صالح.');
+    }
+    if (typeof purpose !== 'string' || purpose.length === 0) {
+        throw new HisnError('INVALID_INPUT', 'غرض اشتقاق مفاتيح DEK مطلوب.');
+    }
     const salt = utf8ToBytes(`hisn/v1/dek-salt/${purpose}`);
     const aesSivKey = hkdf(sha512, dek, salt, utf8ToBytes('hisn/v1/dek/aes-256-gcm-siv'), 32);
     const xchachaKey = hkdf(sha512, dek, salt, utf8ToBytes('hisn/v1/dek/xchacha20-poly1305'), 32);
@@ -322,6 +346,15 @@ export function generateHybridIdentityKeys() {
     };
 }
 export function hybridSign(message, ed25519Secret, mlDsa87Secret) {
+    if (!(message instanceof Uint8Array)) {
+        throw new HisnError('INVALID_INPUT', 'الرسالة المطلوب توقيعها يجب أن تكون Uint8Array.');
+    }
+    if (!(ed25519Secret instanceof Uint8Array) || ed25519Secret.length !== 32) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح Ed25519 السري غير صالح.');
+    }
+    if (!(mlDsa87Secret instanceof Uint8Array) || mlDsa87Secret.length !== 4896) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح ML-DSA-87 السري غير صالح.');
+    }
     const ed25519Sig = ed25519.sign(message, ed25519Secret);
     const mlDsa87Sig = ml_dsa87.sign(message, mlDsa87Secret);
     return { ed25519Sig, mlDsa87Sig };
@@ -347,37 +380,72 @@ export function hybridVerify(message, ed25519Sig, mlDsa87Sig, ed25519Public, mlD
  * Hybrid Post-Quantum KEM (X25519 + ML-KEM-1024) combined through HKDF-SHA512.
  */
 export function hybridKemEncapsulate(recipientX25519Public, recipientMlKem1024Public) {
+    if (!(recipientX25519Public instanceof Uint8Array) || recipientX25519Public.length !== 32) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح X25519 العام للمستقبِل غير صالح.');
+    }
+    if (!(recipientMlKem1024Public instanceof Uint8Array) || recipientMlKem1024Public.length !== 1568) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح ML-KEM-1024 العام للمستقبِل غير صالح.');
+    }
     const eph = x25519.keygen();
-    const xShared = x25519.getSharedSecret(eph.secretKey, recipientX25519Public);
-    const { cipherText, sharedSecret: pqShared } = ml_kem1024.encapsulate(recipientMlKem1024Public);
-    const combined = new Uint8Array(xShared.length + pqShared.length);
-    combined.set(xShared, 0);
-    combined.set(pqShared, xShared.length);
-    const salt = sha512(eph.publicKey);
+    let xShared = null;
+    let pqShared = null;
+    let combined = null;
     try {
+        xShared = x25519.getSharedSecret(eph.secretKey, recipientX25519Public);
+        const enc = ml_kem1024.encapsulate(recipientMlKem1024Public);
+        pqShared = enc.sharedSecret;
+        combined = new Uint8Array(xShared.length + pqShared.length);
+        combined.set(xShared, 0);
+        combined.set(pqShared, xShared.length);
+        const salt = sha512(eph.publicKey);
         const aesSivKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v1/hybrid-kem/aes-siv'), 32);
         const xchachaKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v1/hybrid-kem/xchacha'), 32);
         return {
             ephemeralX25519Public: eph.publicKey,
-            mlKem1024Ciphertext: cipherText,
+            mlKem1024Ciphertext: enc.cipherText,
             keys: { aesSivKey, xchachaKey },
         };
+    }
+    catch (err) {
+        if (err instanceof HisnError)
+            throw err;
+        throw new HisnError('CRYPTO_INTEGRITY', 'فشل تغليف المفتاح الهجين (X25519 + ML-KEM-1024).');
     }
     finally {
         zeroize(eph.secretKey, xShared, pqShared, combined);
     }
 }
 export function hybridKemDecapsulate(ephemeralX25519Public, mlKem1024Ciphertext, recipientX25519Secret, recipientMlKem1024Secret) {
-    const xShared = x25519.getSharedSecret(recipientX25519Secret, ephemeralX25519Public);
-    const pqShared = ml_kem1024.decapsulate(mlKem1024Ciphertext, recipientMlKem1024Secret);
-    const combined = new Uint8Array(xShared.length + pqShared.length);
-    combined.set(xShared, 0);
-    combined.set(pqShared, xShared.length);
-    const salt = sha512(ephemeralX25519Public);
+    if (!(ephemeralX25519Public instanceof Uint8Array) || ephemeralX25519Public.length !== 32) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح X25519 المؤقت غير صالح.');
+    }
+    if (!(mlKem1024Ciphertext instanceof Uint8Array) || mlKem1024Ciphertext.length !== 1568) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول النص المشفّر لمفتاح ML-KEM-1024 غير صالح.');
+    }
+    if (!(recipientX25519Secret instanceof Uint8Array) || recipientX25519Secret.length !== 32) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح X25519 السري غير صالح.');
+    }
+    if (!(recipientMlKem1024Secret instanceof Uint8Array) || recipientMlKem1024Secret.length !== 3168) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح ML-KEM-1024 السري غير صالح.');
+    }
+    let xShared = null;
+    let pqShared = null;
+    let combined = null;
     try {
+        xShared = x25519.getSharedSecret(recipientX25519Secret, ephemeralX25519Public);
+        pqShared = ml_kem1024.decapsulate(mlKem1024Ciphertext, recipientMlKem1024Secret);
+        combined = new Uint8Array(xShared.length + pqShared.length);
+        combined.set(xShared, 0);
+        combined.set(pqShared, xShared.length);
+        const salt = sha512(ephemeralX25519Public);
         const aesSivKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v1/hybrid-kem/aes-siv'), 32);
         const xchachaKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v1/hybrid-kem/xchacha'), 32);
         return { aesSivKey, xchachaKey };
+    }
+    catch (err) {
+        if (err instanceof HisnError)
+            throw err;
+        throw new HisnError('CRYPTO_INTEGRITY', 'فشل فك تغليف المفتاح الهجين (X25519 + ML-KEM-1024).');
     }
     finally {
         zeroize(xShared, pqShared, combined);
@@ -542,6 +610,12 @@ export function computeTotpCode(secretBase32, step) {
     }
 }
 export function verifyTotpCode(secretBase32, code, lastStepUsed, nowMs = Date.now()) {
+    if (typeof code !== 'string') {
+        return { valid: false, matchedStep: -1 };
+    }
+    if (typeof nowMs !== 'number' || !Number.isFinite(nowMs) || nowMs < 0) {
+        throw new HisnError('INVALID_INPUT', 'طابع الوقت الحالي (nowMs) للتحقق من TOTP غير صالح.');
+    }
     const cleanCode = code.trim();
     if (!/^\d{6}$/.test(cleanCode)) {
         return { valid: false, matchedStep: -1 };

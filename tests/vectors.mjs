@@ -1,0 +1,233 @@
+/**
+ * @license
+ * SPDX-License-Identifier: MIT
+ *
+ * HISN — Standards Known Answer Tests (KATs), Test Vectors & Differential Crypto Verification.
+ * Runs against the compiled `dist-lib` artifacts + authoritative `@noble/*` primitives.
+ */
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { ed25519 } from '@noble/curves/ed25519.js';
+import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
+import { hkdf } from '@noble/hashes/hkdf.js';
+import { sha512 } from '@noble/hashes/sha2.js';
+import { gcmsiv } from '@noble/ciphers/aes.js';
+
+const coreUrl = pathToFileURL(path.resolve('dist-lib/src/core/index.js')).href;
+const nodeUrl = pathToFileURL(path.resolve('dist-lib/src/core/node-storage.js')).href;
+
+const {
+  HisnError,
+  KDF_PROFILES,
+  bytesToBase32,
+  bytesToBase64Url,
+  bytesToHex,
+  strictBase64UrlToBytes,
+  constantTimeEqual,
+  computeTotpCode,
+  verifyTotpCode,
+  expandDomainKeys,
+  deriveDekSubkeys,
+  encryptEnvelope,
+  decryptEnvelope,
+  generateHybridIdentityKeys,
+  hybridSign,
+  hybridVerify,
+  hybridKemEncapsulate,
+  hybridKemDecapsulate,
+  randomBytes,
+  utf8ToBytes,
+} = await import(coreUrl);
+const { FileStorageAdapter } = await import(nodeUrl);
+
+function hexToBytes(hex) {
+  const clean = hex.replace(/\s+/g, '');
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+const results = [];
+async function check(name, fn) {
+  const start = performance.now();
+  await fn();
+  const ms = Math.round(performance.now() - start);
+  results.push({ name, ms });
+  console.log(`[PASS] (${ms}ms) ${name}`);
+}
+
+// 1. RFC 6238 Appendix B (SHA-1) official 6-digit TOTP test vectors
+await check('kat-rfc6238-totp-sha1-all-vectors', () => {
+  const secretBase32 = bytesToBase32(utf8ToBytes('12345678901234567890'));
+  const vectors = [
+    [59, '287082'],
+    [1111111109, '081804'],
+    [1111111111, '050471'],
+    [1234567890, '005924'],
+    [2000000000, '279037'],
+    [20000000000, '353130'],
+  ];
+  for (const [epochSec, expected6] of vectors) {
+    const step = Math.floor(epochSec / 30);
+    assert.equal(computeTotpCode(secretBase32, step), expected6, `Mismatch at epoch=${epochSec}`);
+  }
+  // Negative tests: non-finite / negative nowMs & non-string code
+  assert.throws(() => verifyTotpCode(secretBase32, '287082', -1, NaN), (e) => e instanceof HisnError && e.code === 'INVALID_INPUT');
+  assert.throws(() => verifyTotpCode(secretBase32, '287082', -1, -1000), (e) => e instanceof HisnError && e.code === 'INVALID_INPUT');
+  assert.equal(verifyTotpCode(secretBase32, 123456, -1, 59_000).valid, false);
+});
+
+// 2. RFC 8032 Section 7.1 Test Vector 1 (Ed25519 empty message)
+await check('kat-rfc8032-ed25519-vector-1', () => {
+  const sk = hexToBytes('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60');
+  const expectedPk = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a';
+  const expectedSig =
+    'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155' +
+    '5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b';
+  const pk = ed25519.getPublicKey(sk);
+  assert.equal(bytesToHex(pk), expectedPk);
+  const sig = ed25519.sign(new Uint8Array(0), sk);
+  assert.equal(bytesToHex(sig), expectedSig);
+  assert.equal(ed25519.verify(sig, new Uint8Array(0), pk), true);
+  assert.equal(ed25519.verify(sig, new Uint8Array([1]), pk), false);
+});
+
+// 3. RFC 8452 AES-256-GCM-SIV official deterministic encryption vector (zero nonce/key/empty pt)
+await check('kat-rfc8452-aes256-gcm-siv-vector', () => {
+  const key = hexToBytes('0100000000000000000000000000000000000000000000000000000000000000');
+  const nonce = hexToBytes('030000000000000000000000');
+  const expectedCt = '07f5f4169bbf55a8400cd47ea6fd400f'; // 16-byte tag for empty plaintext & empty AAD
+  const ct = gcmsiv(key, nonce).encrypt(new Uint8Array(0));
+  assert.equal(bytesToHex(ct), expectedCt);
+  const pt = gcmsiv(key, nonce).decrypt(ct);
+  assert.equal(pt.length, 0);
+});
+
+// 4. RFC 5869 HKDF-SHA512 differential check & HISN domain separation invariant
+await check('differential-hkdf-sha512-domain-separation', () => {
+  const master = randomBytes(32);
+  const salt = randomBytes(32);
+  const dA = expandDomainKeys(master, salt, 'pw:acct-a');
+  const dB = expandDomainKeys(master, salt, 'pw:acct-b');
+
+  // Differential match against direct RFC 5869 hkdf(sha512, ...)
+  const expectedAes = hkdf(sha512, master, salt, utf8ToBytes('hisn/v1/pw:acct-a/aes-256-gcm-siv'), 32);
+  assert.deepEqual(dA.aesSivKey, expectedAes);
+
+  // Strict key separation across purposes and accounts
+  assert.equal(constantTimeEqual(dA.aesSivKey, dA.xchachaKey), false);
+  assert.equal(constantTimeEqual(dA.aesSivKey, dA.authVerifier), false);
+  assert.equal(constantTimeEqual(dA.xchachaKey, dA.authVerifier), false);
+  assert.equal(constantTimeEqual(dA.aesSivKey, dB.aesSivKey), false);
+
+  const sub1 = deriveDekSubkeys(master, 'acct-a');
+  const sub2 = deriveDekSubkeys(master, 'acct-b');
+  assert.equal(constantTimeEqual(sub1.aesSivKey, sub1.xchachaKey), false);
+  assert.equal(constantTimeEqual(sub1.aesSivKey, sub2.aesSivKey), false);
+
+  // Guard checks
+  assert.throws(() => expandDomainKeys(randomBytes(16), salt, 'x'), (e) => e instanceof HisnError);
+  assert.throws(() => expandDomainKeys(master, randomBytes(8), 'x'), (e) => e instanceof HisnError);
+  assert.throws(() => expandDomainKeys(master, salt, ''), (e) => e instanceof HisnError);
+  assert.throws(() => deriveDekSubkeys(randomBytes(16), 'x'), (e) => e instanceof HisnError);
+  assert.throws(() => deriveDekSubkeys(master, ''), (e) => e instanceof HisnError);
+});
+
+// 5. FIPS 203 (ML-KEM-1024) & FIPS 204 (ML-DSA-87) parameter sizes + implicit rejection & hybrid length guards
+await check('fips203-fips204-sizes-implicit-rejection-and-guards', () => {
+  const id = generateHybridIdentityKeys();
+  assert.equal(id.ed25519Public.length, 32);
+  assert.equal(id.ed25519Secret.length, 32);
+  assert.equal(id.mlDsa87Public.length, 2592);
+  assert.equal(id.mlDsa87Secret.length, 4896);
+  assert.equal(id.x25519Public.length, 32);
+  assert.equal(id.x25519Secret.length, 32);
+  assert.equal(id.mlKem1024Public.length, 1568);
+  assert.equal(id.mlKem1024Secret.length, 3168);
+
+  const msg = utf8ToBytes('hisn-hybrid-kat-message');
+  const sigs = hybridSign(msg, id.ed25519Secret, id.mlDsa87Secret);
+  assert.equal(sigs.ed25519Sig.length, 64);
+  assert.equal(sigs.mlDsa87Sig.length, 4627);
+  const vOk = hybridVerify(msg, sigs.ed25519Sig, sigs.mlDsa87Sig, id.ed25519Public, id.mlDsa87Public);
+  assert.deepEqual(vOk, { ed25519: true, mlDsa87: true });
+
+  // Flip 1 byte in ML-DSA-87 signature — classical stays true, PQ MUST fail
+  const badPq = new Uint8Array(sigs.mlDsa87Sig);
+  badPq[10] ^= 0xff;
+  const vBadPq = hybridVerify(msg, sigs.ed25519Sig, badPq, id.ed25519Public, id.mlDsa87Public);
+  assert.deepEqual(vBadPq, { ed25519: true, mlDsa87: false });
+
+  // Hybrid KEM encapsulation + implicit rejection on tampered ciphertext
+  const enc = hybridKemEncapsulate(id.x25519Public, id.mlKem1024Public);
+  assert.equal(enc.mlKem1024Ciphertext.length, 1568);
+  const decOk = hybridKemDecapsulate(enc.ephemeralX25519Public, enc.mlKem1024Ciphertext, id.x25519Secret, id.mlKem1024Secret);
+  assert.deepEqual(decOk, enc.keys);
+
+  const tamperedCt = new Uint8Array(enc.mlKem1024Ciphertext);
+  tamperedCt[0] ^= 0x01;
+  const decTampered = hybridKemDecapsulate(enc.ephemeralX25519Public, tamperedCt, id.x25519Secret, id.mlKem1024Secret);
+  assert.equal(constantTimeEqual(decTampered.aesSivKey, enc.keys.aesSivKey), false);
+  assert.equal(constantTimeEqual(decTampered.xchachaKey, enc.keys.xchachaKey), false);
+
+  // Length guards fail closed with HisnError
+  assert.throws(() => hybridSign(msg, randomBytes(16), id.mlDsa87Secret), (e) => e instanceof HisnError && e.code === 'CRYPTO_INTEGRITY');
+  assert.throws(() => hybridSign(msg, id.ed25519Secret, randomBytes(32)), (e) => e instanceof HisnError && e.code === 'CRYPTO_INTEGRITY');
+  assert.throws(() => hybridKemEncapsulate(randomBytes(16), id.mlKem1024Public), (e) => e instanceof HisnError && e.code === 'CRYPTO_INTEGRITY');
+  assert.throws(() => hybridKemEncapsulate(id.x25519Public, randomBytes(32)), (e) => e instanceof HisnError && e.code === 'CRYPTO_INTEGRITY');
+  assert.throws(() => hybridKemDecapsulate(enc.ephemeralX25519Public, randomBytes(32), id.x25519Secret, id.mlKem1024Secret), (e) => e instanceof HisnError && e.code === 'CRYPTO_INTEGRITY');
+
+  // Verify KDF profiles meet RFC 9106 baseline minimums
+  assert.ok(KDF_PROFILES.standard.m >= 65536 && KDF_PROFILES.standard.t >= 3);
+  assert.ok(ml_dsa87.verify && ml_kem1024.encapsulate);
+});
+
+// 6. constantTimeEqual, canonical Base64URL & AEAD negative checks
+await check('constant-time-guards-and-file-lock-symlink-defense', async () => {
+  assert.equal(constantTimeEqual(new Uint8Array([1, 2]), new Uint8Array([1, 2])), true);
+  assert.equal(constantTimeEqual(new Uint8Array([1, 2]), new Uint8Array([1, 3])), false);
+  assert.equal(constantTimeEqual(new Uint8Array([1, 2]), new Uint8Array([1, 2, 0])), false);
+  assert.equal(constantTimeEqual('abc', 'abc'), false);
+  assert.equal(constantTimeEqual(null, new Uint8Array(0)), false);
+
+  // Non-canonical Base64URL edge lengths
+  assert.throws(() => strictBase64UrlToBytes('a'), (e) => e instanceof HisnError);
+  assert.throws(() => strictBase64UrlToBytes('AB'), (e) => e instanceof HisnError); // 2 chars = 1 byte, low 4 bits of 'B' must be 0
+  assert.deepEqual(strictBase64UrlToBytes('AA'), new Uint8Array([0]));
+
+  // Envelope rejects non-unique/bad-length keys
+  const pt = utf8ToBytes('hello');
+  const keys = { aesSivKey: randomBytes(32), xchachaKey: randomBytes(32) };
+  const env = encryptEnvelope(pt, keys, 'ctx', 'cascade-aes256gcmsiv-xchacha20poly1305');
+  assert.deepEqual(decryptEnvelope(env, keys, 'ctx'), pt);
+  assert.throws(() => encryptEnvelope(pt, { aesSivKey: randomBytes(16), xchachaKey: keys.xchachaKey }, 'ctx', 'cascade-aes256gcmsiv-xchacha20poly1305'), (e) => e instanceof HisnError);
+
+  // FileStorageAdapter rejects invalid lock timeout options and symlinked lockfile
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hisn-vec-'));
+  try {
+    assert.throws(() => new FileStorageAdapter('v.json', { allowedBaseDir: tmpDir, lockTimeoutMs: -1 }), (e) => e instanceof HisnError && e.code === 'INVALID_INPUT');
+    assert.throws(() => new FileStorageAdapter('v.json', { allowedBaseDir: tmpDir, corruptLockGraceMs: NaN }), (e) => e instanceof HisnError && e.code === 'INVALID_INPUT');
+
+    const outside = path.join(tmpDir, 'outside.txt');
+    await fs.writeFile(outside, 'x', 'utf8');
+    const vaultDir = path.join(tmpDir, 'inner');
+    await fs.mkdir(vaultDir, { recursive: true });
+    await fs.symlink(outside, path.join(vaultDir, 'v.json.lock'));
+    const adapter = new FileStorageAdapter('v.json', { allowedBaseDir: vaultDir, lockTimeoutMs: 250, corruptLockGraceMs: 10 });
+    await assert.rejects(
+      () => adapter.withLock(async () => 'should-not-run'),
+      (e) => e instanceof HisnError && e.code === 'INVALID_INPUT',
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+console.log(`\nVectors & KAT suite PASSED: ${results.length}/${results.length}`);

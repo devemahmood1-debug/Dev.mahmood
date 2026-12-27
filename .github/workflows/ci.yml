@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Typecheck, Security Tests & Supply Chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Type check (tsc --noEmit)
+        run: bun run lint
+
+      - name: Build library (dist-lib)
+        run: bun run build:lib
+
+      - name: Build web demo (vite build)
+        run: bun run build
+
+      - name: Run self-test suite (46 security tests)
+        run: bun run test:selftest
+
+      - name: Run standards KAT & test vectors
+        run: bun run test:vectors
+
+      - name: Run integration tests
+        run: bun run test:integration
+
+      - name: Run adversarial tests
+        run: bun run test:adversarial
+
+      - name: Audit dependencies
+        run: bun audit
+
+      - name: Supply chain checks & SBOM generation
+        run: node scripts/verify-supply-chain.mjs --sbom sbom.cdx.json
+
+      - name: Dry-run package archive validation
+        run: npm pack --dry-run
+
+      - name: Upload CycloneDX SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hisn-auth-sbom
+          path: sbom.cdx.json
+          retention-days: 30

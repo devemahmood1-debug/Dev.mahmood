@@ -40,12 +40,22 @@ export class FileStorageAdapter {
         if (resolved !== base && !resolved.startsWith(base + path.sep)) {
             throw new HisnError('INVALID_INPUT', 'مسار ملف الخزنة يجب أن يبقى داخل المجلد المسموح به.');
         }
+        const lockTimeoutMs = opts.lockTimeoutMs ?? 15_000;
+        const corruptLockGraceMs = opts.corruptLockGraceMs ?? 10_000;
+        if (typeof lockTimeoutMs !== 'number' ||
+            !Number.isSafeInteger(lockTimeoutMs) ||
+            lockTimeoutMs <= 0 ||
+            typeof corruptLockGraceMs !== 'number' ||
+            !Number.isSafeInteger(corruptLockGraceMs) ||
+            corruptLockGraceMs <= 0) {
+            throw new HisnError('INVALID_INPUT', 'مهل قفل الملفات (lockTimeoutMs / corruptLockGraceMs) يجب أن تكون أعداداً صحيحة موجبة.');
+        }
         this.baseDir = base;
         this.filePath = resolved;
         this.lockPath = `${resolved}.lock`;
         this.breakerPath = `${resolved}.lock.breaking`;
-        this.lockTimeoutMs = opts.lockTimeoutMs ?? 15_000;
-        this.corruptLockGraceMs = opts.corruptLockGraceMs ?? 10_000;
+        this.lockTimeoutMs = lockTimeoutMs;
+        this.corruptLockGraceMs = corruptLockGraceMs;
     }
     getAllowedBaseDir() {
         return this.baseDir;
@@ -142,13 +152,18 @@ export class FileStorageAdapter {
         }
         else {
             try {
-                const stat = await fs.stat(this.lockPath);
+                const stat = await fs.lstat(this.lockPath);
+                if (stat.isSymbolicLink()) {
+                    throw new HisnError('INVALID_INPUT', 'تم رفض ملف القفل لأنه رابط رمزي (symlink).');
+                }
                 if (Date.now() - stat.mtimeMs < this.corruptLockGraceMs) {
                     return;
                 }
                 candidateIsCorruptOld = true;
             }
-            catch {
+            catch (err) {
+                if (err instanceof HisnError)
+                    throw err;
                 return;
             }
         }
@@ -172,6 +187,17 @@ export class FileStorageAdapter {
                 if (gMeta && !isProcessAlive(gMeta.pid)) {
                     await fs.unlink(this.breakerPath).catch(() => undefined);
                 }
+                else if (!gMeta) {
+                    try {
+                        const gStat = await fs.lstat(this.breakerPath);
+                        if (!gStat.isSymbolicLink() && Date.now() - gStat.mtimeMs >= this.corruptLockGraceMs) {
+                            await fs.unlink(this.breakerPath).catch(() => undefined);
+                        }
+                    }
+                    catch {
+                        // Breaker removed concurrently
+                    }
+                }
             }
             return;
         }
@@ -183,8 +209,8 @@ export class FileStorageAdapter {
                 }
             }
             else if (candidateIsCorruptOld && current === null) {
-                const stat = await fs.stat(this.lockPath);
-                if (Date.now() - stat.mtimeMs >= this.corruptLockGraceMs) {
+                const stat = await fs.lstat(this.lockPath);
+                if (!stat.isSymbolicLink() && Date.now() - stat.mtimeMs >= this.corruptLockGraceMs) {
                     await fs.unlink(this.lockPath);
                 }
             }

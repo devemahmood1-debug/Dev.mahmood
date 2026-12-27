@@ -46,15 +46,17 @@ node dist-lib/cli.js selftest
 - **تنقيح سجل التدقيق المتقدم:** تنقيح متكرر لكائنات JSON وحقول الأسرار و`Bearer` ومفاتيح `PEM` و`hisn1.*` و`eyJ*` و`HISN-*`، مع إعادة التنقيح عند تصدير تقرير التدقيق (`buildAuditExportReport()`).
 - **تخزين IndexedDB وFileStorageAdapter:** ينتظر `IndexedDbStorageAdapter` اكتمال المعاملة (`tx.oncomplete`) ويدعم Web Locks API عند توفرها؛ ويفرض `FileStorageAdapter` احتواء `realpath`، وحدّ `16 MiB`، وقفل PID حي مع `fsync()` للمجلد الأب.
 
-## أمثلة CLI والاختبارات (46 اختباراً أمنياً + اختبارات تكامل وعدائية وقياس أداء)
+## أمثلة CLI والاختبارات (46 اختباراً أمنياً + متجهات معيارية + تكامل + عدائية + أداء)
 
 ```bash
-npm test                     # يبني dist-lib ويشغّل selftest + integration + adversarial
+npm test                     # يبني dist-lib ويشغّل selftest + vectors + integration + adversarial
 npm run build:lib
 npm run test:selftest
+npm run test:vectors
 npm run test:integration
 npm run test:adversarial
-node tests/benchmark.mjs
+npm run test:bench
+npm run verify:supply-chain
 
 npm run -s hisn -- init --kdf standard --suite cascade --json
 HISN_PW='Str0ng!Vault#Passphrase2026' npm run -s hisn -- register --user admin --password-env HISN_PW --json
