@@ -581,7 +581,8 @@ export function validateVaultStateSchema(raw: unknown): asserts raw is VaultStat
         digest.length < 40 ||
         digest.length > 128 ||
         typeof exp !== 'number' ||
-        !Number.isFinite(exp)
+        !Number.isSafeInteger(exp) ||
+        exp <= 0
       ) {
         throw new HisnError('CRYPTO_INTEGRITY', 'عنصر غير صالح في سجل تحديات الأجهزة.');
       }
@@ -678,8 +679,11 @@ export function pruneUsedApprovals(used: Record<string, number>, nowSec: number)
 }
 
 export function pruneUsedDeviceChallenges(used: Record<string, number>, nowSec: number): void {
+  if (typeof nowSec !== 'number' || !Number.isSafeInteger(nowSec) || nowSec <= 0) {
+    throw new HisnError('INVALID_INPUT', 'طابع الوقت الحالي (nowSec) غير صالح.');
+  }
   for (const [digest, exp] of Object.entries(used)) {
-    if (!Number.isFinite(exp) || exp <= nowSec) {
+    if (!Number.isSafeInteger(exp) || exp <= nowSec) {
       delete used[digest];
     }
   }

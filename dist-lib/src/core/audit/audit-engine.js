@@ -37,7 +37,12 @@ const SENSITIVE_FIELD_NAMES = new Set([
     'masterkey',
     'totp',
     'totpsecret',
+    'totpcode',
     'otp',
+    'otpcode',
+    'passcode',
+    'recoverycode',
+    'backupcode',
     'privatekey',
     'ed25519secretkey',
     'mldsa87secretkey',
@@ -50,9 +55,16 @@ const SENSITIVE_FIELD_NAMES = new Set([
     'xapikey',
     'token',
     'sessiontoken',
+    'sessionid',
     'accesstoken',
     'refreshtoken',
     'idtoken',
+    'csrftoken',
+    'xcsrftoken',
+    'xsrftoken',
+    'xauthtoken',
+    'cookie',
+    'setcookie',
     'bearer',
     'authorization',
     'dek',
@@ -60,6 +72,11 @@ const SENSITIVE_FIELD_NAMES = new Set([
     'verifier',
     'seed',
     'mnemonic',
+    'devicechallenge',
+    'challenge',
+    'deviceproof',
+    'ed25519sig',
+    'mldsa87sig',
 ]);
 function normalizeFieldName(key) {
     return key.toLowerCase().replace(/[-_]/g, '');
@@ -94,7 +111,7 @@ function scrubFreeText(text) {
         .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+/g, '[REDACTED_TOKEN]')
         .replace(/HISN-[0-9A-F-]{20,}/gi, '[REDACTED_RECOVERY_KEY]')
         .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED_TOKEN]')
-        .replace(/(["']?(?:password|passwd|pwd|passphrase|secret|client[-_]?secret|master[-_]?key|totp[-_]?secret|totp|otp|private[-_]?key|ed25519[-_]?secret[-_]?key|mldsa87[-_]?secret[-_]?key|x25519[-_]?secret[-_]?key|mlkem1024[-_]?secret[-_]?key|recovery[-_]?key|x[-_]?api[-_]?key|api[-_]?key|session[-_]?token|access[-_]?token|refresh[-_]?token|id[-_]?token|token|bearer|authorization|dek|auth[-_]?verifier|verifier|seed|mnemonic)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi, '$1[REDACTED]');
+        .replace(/(["']?(?:password|passwd|pwd|passphrase|passcode|secret|client[-_]?secret|master[-_]?key|totp[-_]?secret|totp[-_]?code|totp|otp[-_]?code|otp|recovery[-_]?code|backup[-_]?code|private[-_]?key|ed25519[-_]?secret[-_]?key|mldsa87[-_]?secret[-_]?key|x25519[-_]?secret[-_]?key|mlkem1024[-_]?secret[-_]?key|recovery[-_]?key|x[-_]?api[-_]?key|api[-_]?key|x[-_]?csrf[-_]?token|csrf[-_]?token|xsrf[-_]?token|x[-_]?auth[-_]?token|session[-_]?token|session[-_]?id|access[-_]?token|refresh[-_]?token|id[-_]?token|set[-_]?cookie|cookie|token|bearer|authorization|dek|auth[-_]?verifier|verifier|seed|mnemonic|device[-_]?challenge|challenge|device[-_]?proof|ed25519[-_]?sig|mldsa87[-_]?sig)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)/gi, '$1[REDACTED]');
 }
 /**
  * Structure-aware + free-text audit detail scrubber.

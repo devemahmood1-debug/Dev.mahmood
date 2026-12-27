@@ -172,6 +172,25 @@ export function base64UrlToBytes(input: string): Uint8Array {
   return out;
 }
 
+/**
+ * Strict canonical Base64URL decoder:
+ * rejects whitespace, padding characters, invalid lengths (`len % 4 === 1`),
+ * and non-canonical trailing bits where re-encoding differs from the input string.
+ */
+export function strictBase64UrlToBytes(input: string): Uint8Array {
+  if (typeof input !== 'string' || !/^[A-Za-z0-9_-]*$/.test(input)) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'ترميز Base64URL غير صالح.');
+  }
+  if (input.length % 4 === 1) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'طول ترميز Base64URL غير صالح.');
+  }
+  const out = base64UrlToBytes(input);
+  if (bytesToBase64Url(out) !== input) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'ترميز Base64URL غير قياسي (تحتوي البتات الزائدة على قيم غير صفرية).');
+  }
+  return out;
+}
+
 export function bytesToHex(bytes: Uint8Array): string {
   let out = '';
   for (let i = 0; i < bytes.length; i++) {

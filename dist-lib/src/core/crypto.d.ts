@@ -33,6 +33,12 @@ export declare function zeroize(...buffers: Array<Uint8Array | null | undefined>
 export declare function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean;
 export declare function bytesToBase64Url(bytes: Uint8Array): string;
 export declare function base64UrlToBytes(input: string): Uint8Array;
+/**
+ * Strict canonical Base64URL decoder:
+ * rejects whitespace, padding characters, invalid lengths (`len % 4 === 1`),
+ * and non-canonical trailing bits where re-encoding differs from the input string.
+ */
+export declare function strictBase64UrlToBytes(input: string): Uint8Array;
 export declare function bytesToHex(bytes: Uint8Array): string;
 export declare function sha512Base64Url(data: Uint8Array): string;
 export declare function keyFingerprint(publicKeyBase64Url: string): string;

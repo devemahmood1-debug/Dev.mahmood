@@ -32,8 +32,13 @@ const {
   randomBytes,
   utf8ToBytes,
   bytesToBase64Url,
+  strictBase64UrlToBytes,
   canonicalDeviceProofMessage,
+  computeDeviceChallengeDigest,
   computeTotpCode,
+  SessionEngine,
+  MemoryChallengeStore,
+  MAX_USED_DEVICE_CHALLENGES,
 } = await import(distCoreUrl);
 const { FileStorageAdapter } = await import(distNodeUrl);
 const { ed25519 } = await import('@noble/curves/ed25519.js');
@@ -306,6 +311,414 @@ try {
     assert.deepEqual(all, { a: '1', b: '2', c: '3' });
     const checkInt = await core.verifyVaultIntegrity();
     assert.equal(checkInt.valid, true);
+  });
+
+  // 9. DeviceProof challenge validation: 31B, 33B, non-canonical Base64URL, TTL NaN/±Infinity, invalid nowSec, expiry
+  await check('device-proof-lengths-canonical-base64url-ttl-nowsec', async () => {
+    const store = new MemoryChallengeStore();
+    const se = new SessionEngine(store);
+    const devPriv = randomBytes(32);
+    const devPubB64 = bytesToBase64Url(ed25519.getPublicKey(devPriv));
+    const vaultId = '11111111-1111-4111-8111-111111111111';
+    const accountId = '22222222-2222-4222-8222-222222222222';
+    const nowSec = 1_750_000_000;
+    const state = { vaultId, usedDeviceChallenges: {} };
+    const record = { id: accountId };
+    const payload = { trustedDevices: { dev1: devPubB64 } };
+
+    // Reject non-finite / non-positive TTL
+    for (const badTtl of [NaN, Infinity, -Infinity, 0, -30]) {
+      assert.throws(
+        () => se.issueDeviceChallenge(vaultId, accountId, 'dev1', badTtl, nowSec),
+        (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+        `Expected INVALID_INPUT for ttl=${String(badTtl)}`,
+      );
+    }
+
+    // Reject invalid nowSec on issue & verify
+    for (const badNow of [NaN, Infinity, -Infinity, 0, -10, 1234.5, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.throws(
+        () => se.issueDeviceChallenge(vaultId, accountId, 'dev1', 60, badNow),
+        (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+        `Expected INVALID_INPUT for issue nowSec=${String(badNow)}`,
+      );
+      assert.throws(
+        () =>
+          se.verifyDeviceProof(
+            state,
+            record,
+            payload,
+            { deviceId: 'dev1', challenge: bytesToBase64Url(randomBytes(32)), expiresAt: nowSec + 60, signature: bytesToBase64Url(randomBytes(64)) },
+            badNow,
+          ),
+        (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+        `Expected INVALID_INPUT for verify nowSec=${String(badNow)}`,
+      );
+    }
+
+    // Finite TTL bounds preserved (clamped to [15, 300])
+    const shortCh = se.issueDeviceChallenge(vaultId, accountId, 'dev1', 1, nowSec);
+    assert.equal(shortCh.expiresAt - shortCh.issuedAt, 15);
+    const longCh = se.issueDeviceChallenge(vaultId, accountId, 'dev1', 9999, nowSec);
+    assert.equal(longCh.expiresAt - longCh.issuedAt, 300);
+
+    // Reject 31-byte and 33-byte challenges
+    for (const badLen of [31, 33]) {
+      const badChallenge = bytesToBase64Url(randomBytes(badLen));
+      const expiresAt = nowSec + 60;
+      const digest = computeDeviceChallengeDigest(vaultId, accountId, 'dev1', badChallenge, expiresAt);
+      store.save(digest, { vaultId, accountId, deviceId: 'dev1', challenge: badChallenge, issuedAt: nowSec, expiresAt });
+      const msg = canonicalDeviceProofMessage(vaultId, accountId, 'dev1', badChallenge, expiresAt);
+      const sig = bytesToBase64Url(ed25519.sign(msg, devPriv));
+      assert.throws(
+        () => se.verifyDeviceProof(state, record, payload, { deviceId: 'dev1', challenge: badChallenge, expiresAt, signature: sig }, nowSec),
+        (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+        `Expected AUTH_FAILED for ${badLen}-byte challenge`,
+      );
+    }
+
+    // Reject non-canonical Base64URL (non-zero trailing bits in 43rd char of 32-byte value, padding, whitespace)
+    const ch = se.issueDeviceChallenge(vaultId, accountId, 'dev1', 60, nowSec);
+    const b64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const lastIdx = b64Alphabet.indexOf(ch.challenge[42]);
+    // Toggle lowest unused trailing bit (bit 0 -> non-canonical encoding of identical 32 bytes!)
+    const nonCanonicalChallenge = ch.challenge.slice(0, 42) + b64Alphabet[lastIdx ^ 1];
+    assert.throws(() => strictBase64UrlToBytes(nonCanonicalChallenge), (err) => err instanceof HisnError);
+    assert.throws(() => strictBase64UrlToBytes(`${ch.challenge}=`), (err) => err instanceof HisnError);
+    assert.throws(() => strictBase64UrlToBytes(` ${ch.challenge}`), (err) => err instanceof HisnError);
+    const msgValid = canonicalDeviceProofMessage(vaultId, accountId, 'dev1', ch.challenge, ch.expiresAt);
+    const validSig = bytesToBase64Url(ed25519.sign(msgValid, devPriv));
+    assert.throws(
+      () =>
+        se.verifyDeviceProof(
+          state,
+          record,
+          payload,
+          { deviceId: 'dev1', challenge: nonCanonicalChallenge, expiresAt: ch.expiresAt, signature: validSig },
+          nowSec,
+        ),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Reject non-canonical Base64URL signature
+    const sigLastIdx = b64Alphabet.indexOf(validSig[85]);
+    const nonCanonicalSig = validSig.slice(0, 85) + b64Alphabet[sigLastIdx ^ 1];
+    assert.throws(
+      () =>
+        se.verifyDeviceProof(
+          state,
+          record,
+          payload,
+          { deviceId: 'dev1', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: nonCanonicalSig },
+          nowSec,
+        ),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+
+    // Reject expired challenge
+    const expCh = se.issueDeviceChallenge(vaultId, accountId, 'dev1', 15, nowSec);
+    const expMsg = canonicalDeviceProofMessage(vaultId, accountId, 'dev1', expCh.challenge, expCh.expiresAt);
+    const expSig = bytesToBase64Url(ed25519.sign(expMsg, devPriv));
+    assert.throws(
+      () =>
+        se.verifyDeviceProof(
+          state,
+          record,
+          payload,
+          { deviceId: 'dev1', challenge: expCh.challenge, expiresAt: expCh.expiresAt, signature: expSig },
+          expCh.expiresAt,
+        ),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+  });
+
+  // 10. Invalid signature MUST NOT consume a valid challenge + subsequent valid proof succeeds + replay blocked
+  await check('device-proof-invalid-sig-does-not-burn-challenge-and-replay-blocked', async () => {
+    const se = new SessionEngine();
+    const devPriv = randomBytes(32);
+    const devPubB64 = bytesToBase64Url(ed25519.getPublicKey(devPriv));
+    const wrongPriv = randomBytes(32);
+    const vaultId = '33333333-3333-4333-8333-333333333333';
+    const accountId = '44444444-4444-4444-8444-444444444444';
+    const nowSec = 1_750_000_000;
+    const state = { vaultId, usedDeviceChallenges: {} };
+    const record = { id: accountId };
+    const payload = { trustedDevices: { laptop: devPubB64 } };
+
+    const ch = se.issueDeviceChallenge(vaultId, accountId, 'laptop', 120, nowSec);
+    const msg = canonicalDeviceProofMessage(vaultId, accountId, 'laptop', ch.challenge, ch.expiresAt);
+    const forgedSig = bytesToBase64Url(ed25519.sign(msg, wrongPriv));
+    const realSig = bytesToBase64Url(ed25519.sign(msg, devPriv));
+
+    // Attempt with invalid signature — MUST fail
+    assert.throws(
+      () => se.verifyDeviceProof(state, record, payload, { deviceId: 'laptop', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: forgedSig }, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Legitimate user using the SAME challenge with valid signature — MUST succeed!
+    const okDev = se.verifyDeviceProof(state, record, payload, { deviceId: 'laptop', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: realSig }, nowSec);
+    assert.equal(okDev, 'laptop');
+    // Replaying the now-consumed valid proof — MUST fail!
+    assert.throws(
+      () => se.verifyDeviceProof(state, record, payload, { deviceId: 'laptop', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: realSig }, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+  });
+
+  // 11. Two concurrent login attempts with the same DeviceProof: exactly 1 succeeds, 1 fails
+  await check('device-proof-concurrent-consumption-exactly-one-succeeds', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const pw = 'C0ncur!DevProof#2026';
+    await core.register({ username: 'bob_dp', password: pw });
+    const devPriv = randomBytes(32);
+    await core.registerDevice('bob_dp', pw, 'phone', bytesToBase64Url(ed25519.getPublicKey(devPriv)));
+    const ch = await core.issueDeviceChallenge('bob_dp', 'phone');
+    const msg = canonicalDeviceProofMessage(ch.vaultId, ch.accountId, ch.deviceId, ch.challenge, ch.expiresAt);
+    const proof = {
+      deviceId: 'phone',
+      challenge: ch.challenge,
+      expiresAt: ch.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(msg, devPriv)),
+    };
+
+    const settled = await Promise.allSettled([
+      core.login({ username: 'bob_dp', password: pw, deviceProof: proof }),
+      core.login({ username: 'bob_dp', password: pw, deviceProof: proof }),
+    ]);
+    const okCount = settled.filter((r) => r.status === 'fulfilled').length;
+    const failCount = settled.filter((r) => r.status === 'rejected').length;
+    assert.equal(okCount, 1, 'Exactly one concurrent attempt must succeed');
+    assert.equal(failCount, 1, 'Exactly one concurrent attempt must fail');
+    const rejected = settled.find((r) => r.status === 'rejected');
+    assert.ok(rejected.reason instanceof HisnError && rejected.reason.code === 'AUTH_FAILED');
+  });
+
+  // 12. Restart behavior: MemoryChallengeStore drops unconsumed challenge (fail-closed) + persisted usedDeviceChallenges blocks replay
+  await check('device-proof-restart-memory-loss-and-persisted-replay-block', async () => {
+    const baseDir = path.join(tmpRoot, 'restart-dir');
+    await fs.mkdir(baseDir, { recursive: true });
+    const pw = 'R3start!Test#2026';
+    const core1 = new HisnCore({ storage: new FileStorageAdapter('v.json', { allowedBaseDir: baseDir }), defaultKdfProfile: 'interactive' });
+    await core1.register({ username: 'carol', password: pw });
+    const devPriv = randomBytes(32);
+    await core1.registerDevice('carol', pw, 'key1', bytesToBase64Url(ed25519.getPublicKey(devPriv)));
+
+    // (a) Unconsumed challenge issued on core1 MUST fail on core2 (MemoryChallengeStore is non-persistent)
+    const chPending = await core1.issueDeviceChallenge('carol', 'key1');
+    const msgPending = canonicalDeviceProofMessage(chPending.vaultId, chPending.accountId, chPending.deviceId, chPending.challenge, chPending.expiresAt);
+    const proofPending = {
+      deviceId: 'key1',
+      challenge: chPending.challenge,
+      expiresAt: chPending.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(msgPending, devPriv)),
+    };
+    const core2 = new HisnCore({ storage: new FileStorageAdapter('v.json', { allowedBaseDir: baseDir }), defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => core2.login({ username: 'carol', password: pw, deviceProof: proofPending }),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+
+    // (b) Already-consumed challenge MUST still be rejected even with a custom persistent store re-supplying it
+    const chUsed = await core1.issueDeviceChallenge('carol', 'key1');
+    const msgUsed = canonicalDeviceProofMessage(chUsed.vaultId, chUsed.accountId, chUsed.deviceId, chUsed.challenge, chUsed.expiresAt);
+    const proofUsed = {
+      deviceId: 'key1',
+      challenge: chUsed.challenge,
+      expiresAt: chUsed.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(msgUsed, devPriv)),
+    };
+    await core1.login({ username: 'carol', password: pw, deviceProof: proofUsed });
+
+    const replayStore = {
+      save() {},
+      peek() { return chUsed; },
+      consume() { return chUsed; },
+    };
+    const diskState = await new FileStorageAdapter('v.json', { allowedBaseDir: baseDir }).read();
+    const acc = Object.values(diskState.accounts)[0];
+    const seReplay = new SessionEngine(replayStore);
+    assert.throws(
+      () =>
+        seReplay.verifyDeviceProof(
+          diskState,
+          acc,
+          { trustedDevices: { key1: bytesToBase64Url(ed25519.getPublicKey(devPriv)) } },
+          proofUsed,
+          Math.floor(Date.now() / 1000),
+        ),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+  });
+
+  // 13. ChallengeStore & usedDeviceChallenges capacity limits fail closed (no eviction of unexpired entries)
+  await check('device-proof-capacity-limit-fails-closed', async () => {
+    const store = new MemoryChallengeStore();
+    const se = new SessionEngine(store);
+    const vaultId = '55555555-5555-4555-8555-555555555555';
+    const accountId = '66666666-6666-4666-8666-666666666666';
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (let i = 0; i < MAX_USED_DEVICE_CHALLENGES; i++) {
+      se.issueDeviceChallenge(vaultId, accountId, 'dev1', 120, nowSec);
+    }
+    assert.throws(
+      () => se.issueDeviceChallenge(vaultId, accountId, 'dev1', 120, nowSec),
+      (err) => err instanceof HisnError && err.code === 'CAPACITY_EXCEEDED',
+    );
+
+    // Also verify usedDeviceChallenges full fails closed WITHOUT consuming active challenge
+    const devPriv = randomBytes(32);
+    const devPubB64 = bytesToBase64Url(ed25519.getPublicKey(devPriv));
+    const se2 = new SessionEngine();
+    const ch = se2.issueDeviceChallenge(vaultId, accountId, 'dev1', 120, nowSec);
+    const fullUsed = {};
+    for (let i = 0; i < MAX_USED_DEVICE_CHALLENGES; i++) {
+      fullUsed[`d${String(i).padStart(42, '0')}`] = nowSec + 120;
+    }
+    const msg = canonicalDeviceProofMessage(vaultId, accountId, 'dev1', ch.challenge, ch.expiresAt);
+    const sig = bytesToBase64Url(ed25519.sign(msg, devPriv));
+    assert.throws(
+      () =>
+        se2.verifyDeviceProof(
+          { vaultId, usedDeviceChallenges: fullUsed },
+          { id: accountId },
+          { trustedDevices: { dev1: devPubB64 } },
+          { deviceId: 'dev1', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: sig },
+          nowSec,
+        ),
+      (err) => err instanceof HisnError && err.code === 'CAPACITY_EXCEEDED',
+    );
+    // Challenge MUST remain unconsumed after CAPACITY_EXCEEDED
+    const recoveredDev = se2.verifyDeviceProof(
+      { vaultId, usedDeviceChallenges: {} },
+      { id: accountId },
+      { trustedDevices: { dev1: devPubB64 } },
+      { deviceId: 'dev1', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: sig },
+      nowSec,
+    );
+    assert.equal(recoveredDev, 'dev1');
+  });
+
+  // 14. Storage write failure MUST fail closed (no sessionToken returned!)
+  await check('device-proof-storage-write-failure-fails-closed', async () => {
+    const inner = new MemoryStorageAdapter();
+    let failWrites = false;
+    const flakyStorage = {
+      read: () => inner.read(),
+      write: async (s) => {
+        if (failWrites) throw new Error('DISK_FULL_SIMULATED');
+        return inner.write(s);
+      },
+      clear: () => inner.clear(),
+      withLock: (fn) => inner.withLock(fn),
+      getExternalAnchor: () => inner.getExternalAnchor(),
+      setExternalAnchor: (a) => inner.setExternalAnchor(a),
+    };
+    const core = new HisnCore({ storage: flakyStorage, defaultKdfProfile: 'interactive' });
+    const pw = 'Flaky!Write#2026';
+    await core.register({ username: 'dave', password: pw });
+    const devPriv = randomBytes(32);
+    await core.registerDevice('dave', pw, 'work', bytesToBase64Url(ed25519.getPublicKey(devPriv)));
+    const ch = await core.issueDeviceChallenge('dave', 'work');
+    const msg = canonicalDeviceProofMessage(ch.vaultId, ch.accountId, ch.deviceId, ch.challenge, ch.expiresAt);
+    const proof = {
+      deviceId: 'work',
+      challenge: ch.challenge,
+      expiresAt: ch.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(msg, devPriv)),
+    };
+    failWrites = true;
+    await assert.rejects(
+      () => core.login({ username: 'dave', password: pw, deviceProof: proof }),
+      /DISK_FULL_SIMULATED/,
+    );
+  });
+
+  // 15. Challenge binding mismatch (wrong vault, wrong account, wrong device)
+  await check('device-proof-binding-mismatch-rejected', async () => {
+    const se = new SessionEngine();
+    const devPriv = randomBytes(32);
+    const devPubB64 = bytesToBase64Url(ed25519.getPublicKey(devPriv));
+    const vA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const vB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const a1 = '11111111-1111-4111-8111-111111111111';
+    const a2 = '22222222-2222-4222-8222-222222222222';
+    const nowSec = 1_750_000_000;
+    const ch = se.issueDeviceChallenge(vA, a1, 'devA', 120, nowSec);
+    const payload = { trustedDevices: { devA: devPubB64, devB: devPubB64 } };
+
+    // Wrong account
+    const msgA2 = canonicalDeviceProofMessage(vA, a2, 'devA', ch.challenge, ch.expiresAt);
+    assert.throws(
+      () => se.verifyDeviceProof({ vaultId: vA, usedDeviceChallenges: {} }, { id: a2 }, payload, { deviceId: 'devA', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgA2, devPriv)) }, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Wrong device
+    const msgDevB = canonicalDeviceProofMessage(vA, a1, 'devB', ch.challenge, ch.expiresAt);
+    assert.throws(
+      () => se.verifyDeviceProof({ vaultId: vA, usedDeviceChallenges: {} }, { id: a1 }, payload, { deviceId: 'devB', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgDevB, devPriv)) }, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Wrong vault
+    const msgVB = canonicalDeviceProofMessage(vB, a1, 'devA', ch.challenge, ch.expiresAt);
+    assert.throws(
+      () => se.verifyDeviceProof({ vaultId: vB, usedDeviceChallenges: {} }, { id: a1 }, payload, { deviceId: 'devA', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgVB, devPriv)) }, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Original legitimate binding MUST still succeed (none of the mismatches consumed it!)
+    const msgOk = canonicalDeviceProofMessage(vA, a1, 'devA', ch.challenge, ch.expiresAt);
+    const verified = se.verifyDeviceProof({ vaultId: vA, usedDeviceChallenges: {} }, { id: a1 }, payload, { deviceId: 'devA', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgOk, devPriv)) }, nowSec);
+    assert.equal(verified, 'devA');
+  });
+
+  // 16. Session invalidation via tokenVersion: target invalidated, unrelated account stays valid + deep audit redaction
+  await check('session-invalidation-scoped-and-nested-audit-redaction', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const ownerPw = '0wner!SessInv#2026';
+    const userPw = 'M3mber!SessInv#2026';
+    const ownerReg = await core.register({ username: 'owner_s', password: ownerPw });
+    const memberReg = await core.register({ username: 'member_s', password: userPw, role: 'member' });
+
+    const devPriv = randomBytes(32);
+    await core.registerDevice('member_s', userPw, 'tablet', bytesToBase64Url(ed25519.getPublicKey(devPriv)));
+    const memberLoginBefore = await core.login({ username: 'member_s', password: userPw });
+
+    // Revoking member's device MUST invalidate member's old session token
+    await core.revokeDevice('member_s', userPw, 'tablet');
+    await assert.rejects(
+      () => core.verifyToken(memberLoginBefore.sessionToken),
+      (err) => err instanceof HisnError && err.code === 'TOKEN_INVALID',
+    );
+    await assert.rejects(
+      () => core.verifyToken(memberReg.sessionToken),
+      (err) => err instanceof HisnError && err.code === 'TOKEN_INVALID',
+    );
+    // Unrelated account (owner) MUST remain valid!
+    const ownerSession = await core.verifyToken(ownerReg.sessionToken);
+    assert.equal(ownerSession.account.username, 'owner_s');
+
+    // Deep nested audit redaction across objects, arrays, mixed casing & new secret headers
+    const rawNested = JSON.stringify({
+      user: 'alice',
+      nested: {
+        client_secret: 'TOP_SECRET_1',
+        'Set-Cookie': 'sid=SECRET_COOKIE_2',
+        sessionId: 'SESS_SECRET_3',
+        csrf_token: 'CSRF_SECRET_4',
+        items: [{ device_challenge: 'CHAL_SECRET_5', totpCode: '123456', note: 'keep-me' }],
+      },
+      deviceProof: { sig: 'SIG_SECRET_6' },
+    });
+    const scrubbed = redactAuditDetail(rawNested);
+    for (const leaked of ['TOP_SECRET_1', 'SECRET_COOKIE_2', 'SESS_SECRET_3', 'CSRF_SECRET_4', 'CHAL_SECRET_5', '123456', 'SIG_SECRET_6']) {
+      assert.equal(scrubbed.includes(leaked), false, `Secret leaked in scrubbed JSON: ${leaked}`);
+    }
+    assert.equal(scrubbed.includes('keep-me'), true);
+
+    const freeText = 'hdr cookie="MY_COOKIE_7" password="esc\\"quote\\"pw" challenge=RAW_CHAL_8 key=my_entry';
+    const scrubbedFree = redactAuditDetail(freeText);
+    for (const leaked of ['MY_COOKIE_7', 'esc\\"quote\\"pw', 'RAW_CHAL_8']) {
+      assert.equal(scrubbedFree.includes(leaked), false, `Secret leaked in scrubbed text: ${leaked}`);
+    }
+    assert.equal(scrubbedFree.includes('key=my_entry'), true);
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);

@@ -29,6 +29,7 @@ import {
   randomBytes,
   rootOwnerFingerprint,
   sha512Base64Url,
+  strictBase64UrlToBytes,
   utf8ToBytes,
   uuidV4,
   verifyTotpCode,
@@ -1203,7 +1204,12 @@ export class HisnCore {
     totpCode?: string,
   ): Promise<{ deviceId: string }> {
     const safeDeviceId = normalizeDeviceId(deviceId);
-    const pubBytes = base64UrlToBytes(deviceEd25519PublicBase64Url);
+    let pubBytes: Uint8Array;
+    try {
+      pubBytes = strictBase64UrlToBytes(deviceEd25519PublicBase64Url);
+    } catch {
+      throw new HisnError('INVALID_INPUT', 'ترميز مفتاح الجهاز العام (Ed25519) غير صالح أو غير قياسي.');
+    }
     if (pubBytes.length !== CRYPTO_KEY_LENGTHS.ed25519Public) {
       throw new HisnError('INVALID_INPUT', 'طول مفتاح الجهاز العام (Ed25519) غير صالح.');
     }

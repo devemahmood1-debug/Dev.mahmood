@@ -522,7 +522,8 @@ export function validateVaultStateSchema(raw) {
                 digest.length < 40 ||
                 digest.length > 128 ||
                 typeof exp !== 'number' ||
-                !Number.isFinite(exp)) {
+                !Number.isSafeInteger(exp) ||
+                exp <= 0) {
                 throw new HisnError('CRYPTO_INTEGRITY', 'عنصر غير صالح في سجل تحديات الأجهزة.');
             }
         }
@@ -604,8 +605,11 @@ export function pruneUsedApprovals(used, nowSec) {
     }
 }
 export function pruneUsedDeviceChallenges(used, nowSec) {
+    if (typeof nowSec !== 'number' || !Number.isSafeInteger(nowSec) || nowSec <= 0) {
+        throw new HisnError('INVALID_INPUT', 'طابع الوقت الحالي (nowSec) غير صالح.');
+    }
     for (const [digest, exp] of Object.entries(used)) {
-        if (!Number.isFinite(exp) || exp <= nowSec) {
+        if (!Number.isSafeInteger(exp) || exp <= nowSec) {
             delete used[digest];
         }
     }

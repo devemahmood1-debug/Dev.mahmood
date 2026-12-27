@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: MIT
  */
-import { KDF_PROFILES, assessPassword, assertValidKdfParams, base64UrlToBytes, buildOtpAuthUri, bytesToBase64Url, bytesToUtf8, constantTimeEqual, decryptEnvelope, deriveDekSubkeys, derivePasswordKeys, encryptEnvelope, expandDomainKeys, generateHybridIdentityKeys, generateRecoveryKey, generateTotpSecret, hybridSign, hybridVerify, keyFingerprint, parseRecoveryKey, randomBytes, rootOwnerFingerprint, sha512Base64Url, utf8ToBytes, uuidV4, zeroize, } from './crypto.js';
+import { KDF_PROFILES, assessPassword, assertValidKdfParams, base64UrlToBytes, buildOtpAuthUri, bytesToBase64Url, bytesToUtf8, constantTimeEqual, decryptEnvelope, deriveDekSubkeys, derivePasswordKeys, encryptEnvelope, expandDomainKeys, generateHybridIdentityKeys, generateRecoveryKey, generateTotpSecret, hybridSign, hybridVerify, keyFingerprint, parseRecoveryKey, randomBytes, rootOwnerFingerprint, sha512Base64Url, strictBase64UrlToBytes, utf8ToBytes, uuidV4, zeroize, } from './crypto.js';
 import { HisnError, ROLE_PERMISSIONS, } from './types.js';
 import { appendAuditEntry, buildAuditExportReport, verifyAuditLogState, } from './audit/audit-engine.js';
 import { SessionEngine } from './authentication/session-engine.js';
@@ -806,7 +806,13 @@ export class HisnCore {
      */
     async registerDevice(username, password, deviceId, deviceEd25519PublicBase64Url, totpCode) {
         const safeDeviceId = normalizeDeviceId(deviceId);
-        const pubBytes = base64UrlToBytes(deviceEd25519PublicBase64Url);
+        let pubBytes;
+        try {
+            pubBytes = strictBase64UrlToBytes(deviceEd25519PublicBase64Url);
+        }
+        catch {
+            throw new HisnError('INVALID_INPUT', 'ترميز مفتاح الجهاز العام (Ed25519) غير صالح أو غير قياسي.');
+        }
         if (pubBytes.length !== CRYPTO_KEY_LENGTHS.ed25519Public) {
             throw new HisnError('INVALID_INPUT', 'طول مفتاح الجهاز العام (Ed25519) غير صالح.');
         }
