@@ -530,8 +530,9 @@ try {
 
     const replayStore = {
       save() {},
-      peek() { return chUsed; },
-      consume() { return chUsed; },
+      consumeIf(_digest, _nowSec, predicate) {
+        return predicate({ ...chUsed }) ? { ...chUsed } : null;
+      },
     };
     const diskState = await new FileStorageAdapter('v.json', { allowedBaseDir: baseDir }).read();
     const acc = Object.values(diskState.accounts)[0];
@@ -719,6 +720,183 @@ try {
       assert.equal(scrubbedFree.includes(leaked), false, `Secret leaked in scrubbed text: ${leaked}`);
     }
     assert.equal(scrubbedFree.includes('key=my_entry'), true);
+  });
+
+  // 17. Custom ChallengeStore security contract enforcement (reject legacy stores + fail closed on misbehavior)
+  await check('custom-challenge-store-contract-and-atomicity', async () => {
+    const devPriv = randomBytes(32);
+    const devPubB64 = bytesToBase64Url(ed25519.getPublicKey(devPriv));
+    const wrongPriv = randomBytes(32);
+    const vaultId = '77777777-7777-4777-8777-777777777777';
+    const accountId = '88888888-8888-4888-8888-888888888888';
+    const nowSec = 1_750_000_000;
+
+    // (a) Legacy consume()-only store, peek()+consume() store, missing save(), and primitives MUST be rejected
+    const invalidStores = [
+      null,
+      'invalid',
+      42,
+      {},
+      { save() {} },
+      { consumeIf() { return null; } },
+      { save() {}, consume() { return null; } },
+      { save() {}, peek() { return null; }, consume() { return null; } },
+    ];
+    for (const badStore of invalidStores) {
+      assert.throws(
+        () => new SessionEngine(badStore),
+        (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+        'SessionEngine MUST reject non-compliant ChallengeStore',
+      );
+      assert.throws(
+        () => new HisnCore({ storage: new MemoryStorageAdapter(), challengeStore: badStore }),
+        (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+        'HisnCore MUST reject non-compliant ChallengeStore',
+      );
+    }
+
+    // (b) Compliant custom atomic ChallengeStore: bad sig MUST NOT consume; valid sig MUST succeed once; replay rejected
+    const map = new Map();
+    const customStore = {
+      save(digest, meta) {
+        if (map.has(digest)) throw new HisnError('AUTH_FAILED', 'duplicate');
+        map.set(digest, { ...meta });
+      },
+      consumeIf(digest, ts, predicate) {
+        const entry = map.get(digest);
+        if (!entry || entry.expiresAt <= ts) return null;
+        const snap = { ...entry };
+        if (predicate(snap) !== true) return null;
+        if (map.get(digest) !== entry) return null;
+        map.delete(digest);
+        return snap;
+      },
+    };
+    const customSe = new SessionEngine(customStore);
+    const ch = customSe.issueDeviceChallenge(vaultId, accountId, 'custom-dev', 120, nowSec);
+    const msg = canonicalDeviceProofMessage(vaultId, accountId, 'custom-dev', ch.challenge, ch.expiresAt);
+    const badProof = {
+      deviceId: 'custom-dev',
+      challenge: ch.challenge,
+      expiresAt: ch.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(msg, wrongPriv)),
+    };
+    const goodProof = {
+      deviceId: 'custom-dev',
+      challenge: ch.challenge,
+      expiresAt: ch.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(msg, devPriv)),
+    };
+    const state = { vaultId, usedDeviceChallenges: {} };
+    const record = { id: accountId };
+    const payload = { trustedDevices: { 'custom-dev': devPubB64 } };
+
+    assert.throws(
+      () => customSe.verifyDeviceProof(state, record, payload, badProof, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    assert.equal(map.size, 1, 'Custom store MUST keep challenge unconsumed after invalid signature');
+    assert.equal(customSe.verifyDeviceProof(state, record, payload, goodProof, nowSec), 'custom-dev');
+    assert.equal(map.size, 0, 'Custom store MUST delete challenge after valid verification');
+    assert.throws(
+      () => customSe.verifyDeviceProof(state, record, payload, goodProof, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+
+    // (c) Misbehaving custom stores MUST fail closed in SessionEngine.verifyDeviceProof
+    const makeProofWithStore = (consumeIfImpl) => {
+      let saved;
+      const se = new SessionEngine({
+        save(_d, m) { saved = { ...m }; },
+        consumeIf(d, ts, pred) { return consumeIfImpl(saved, d, ts, pred); },
+      });
+      const issued = se.issueDeviceChallenge(vaultId, accountId, 'custom-dev', 120, nowSec);
+      const m = canonicalDeviceProofMessage(vaultId, accountId, 'custom-dev', issued.challenge, issued.expiresAt);
+      return {
+        se,
+        issued,
+        good: {
+          deviceId: 'custom-dev',
+          challenge: issued.challenge,
+          expiresAt: issued.expiresAt,
+          signature: bytesToBase64Url(ed25519.sign(m, devPriv)),
+        },
+        bad: {
+          deviceId: 'custom-dev',
+          challenge: issued.challenge,
+          expiresAt: issued.expiresAt,
+          signature: bytesToBase64Url(ed25519.sign(m, wrongPriv)),
+        },
+      };
+    };
+
+    // Skips predicate entirely
+    const skipPred = makeProofWithStore((saved) => saved);
+    assert.throws(
+      () => skipPred.se.verifyDeviceProof({ vaultId, usedDeviceChallenges: {} }, record, payload, skipPred.good, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Ignores predicate returning false
+    const ignoreFalse = makeProofWithStore((saved, _d, _ts, pred) => { pred(saved); return saved; });
+    assert.throws(
+      () => ignoreFalse.se.verifyDeviceProof({ vaultId, usedDeviceChallenges: {} }, record, payload, ignoreFalse.bad, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Invokes predicate twice
+    const doublePred = makeProofWithStore((saved, _d, _ts, pred) => {
+      const a = pred(saved);
+      const b = pred(saved);
+      return a && b ? saved : null;
+    });
+    assert.throws(
+      () => doublePred.se.verifyDeviceProof({ vaultId, usedDeviceChallenges: {} }, record, payload, doublePred.good, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Returns mismatched metadata after predicate passes
+    const mismatchReturn = makeProofWithStore((saved, _d, _ts, pred) => {
+      return pred(saved) ? { ...saved, deviceId: 'evil-dev' } : null;
+    });
+    assert.throws(
+      () => mismatchReturn.se.verifyDeviceProof({ vaultId, usedDeviceChallenges: {} }, record, payload, mismatchReturn.good, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Returns a Promise instead of synchronous DeviceChallenge | null
+    const asyncReturn = makeProofWithStore((saved, _d, _ts, pred) => {
+      pred(saved);
+      return Promise.resolve(saved);
+    });
+    assert.throws(
+      () => asyncReturn.se.verifyDeviceProof({ vaultId, usedDeviceChallenges: {} }, record, payload, asyncReturn.good, nowSec),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+  });
+
+  // 18. MemoryChallengeStore consumeIf: throwing predicate, truthy non-boolean predicate, and re-entrant predicate
+  await check('memory-challenge-store-atomic-edge-cases', async () => {
+    const store = new MemoryChallengeStore();
+    const se = new SessionEngine(store);
+    const vaultId = '99999999-9999-4999-8999-999999999999';
+    const accountId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ch = se.issueDeviceChallenge(vaultId, accountId, 'edge-dev', 120, nowSec);
+    const digest = computeDeviceChallengeDigest(vaultId, accountId, 'edge-dev', ch.challenge, ch.expiresAt);
+
+    // Throwing predicate MUST leave challenge unconsumed
+    assert.throws(
+      () => store.consumeIf(digest, nowSec, () => { throw new Error('PRED_BOOM'); }),
+      /PRED_BOOM/,
+    );
+    // Truthy non-boolean return MUST NOT consume challenge
+    assert.equal(store.consumeIf(digest, nowSec, () => 'yes'), null);
+
+    // Re-entrant double-consume: inner succeeds, outer sees entry changed and returns null
+    let innerResult = null;
+    const outerResult = store.consumeIf(digest, nowSec, () => {
+      innerResult = store.consumeIf(digest, nowSec, () => true);
+      return true;
+    });
+    assert.ok(innerResult && innerResult.challenge === ch.challenge, 'Inner re-entrant call consumes once');
+    assert.equal(outerResult, null, 'Outer call MUST NOT succeed after inner already consumed');
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);

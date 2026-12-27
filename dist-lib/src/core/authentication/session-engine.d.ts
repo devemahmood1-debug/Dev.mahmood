@@ -23,20 +23,37 @@ export interface DeviceProof {
 /**
  * Storage contract for active (unconsumed) single-use device challenges.
  *
- * Security note:
- * - Implementing the optional `peek()` method enables `SessionEngine.verifyDeviceProof()`
- *   to verify bindings and the Ed25519 signature BEFORE consuming the challenge,
- *   preventing an invalid signature from burning a legitimate user's active challenge.
- * - Custom stores without `peek()` remain supported for backward compatibility,
- *   falling back to consume-before-verify.
- * - For `MemoryChallengeStore`, challenges exist in memory only and do NOT persist across restarts.
+ * BREAKING CHANGE (v0.4.0):
+ * - The legacy `consume()`-before-verify path and two-step `peek()` + `consume()` pattern
+ *   have been removed to eliminate Challenge DoS and read-then-delete race conditions.
+ * - Custom stores MUST implement BOTH `save()` and atomic `consumeIf()`.
+ * - `SessionEngine` validates this contract at construction time and throws `INVALID_INPUT`
+ *   if a custom store is missing either method.
+ * - For `MemoryChallengeStore`, challenges exist in process memory ONLY and do NOT persist across restarts.
  */
 export interface ChallengeStore {
+    /**
+     * Persists a newly issued active challenge digest.
+     *
+     * Security contract:
+     * - MUST reject duplicate active digests (never silently overwrite).
+     * - MUST NOT evict unexpired entries; fail closed with `CAPACITY_EXCEEDED` when full.
+     * - MUST reject invalid or non-safe-integer `issuedAt`/`expiresAt` values.
+     */
     save(digest: string, meta: DeviceChallenge): void;
-    /** Optional non-destructive read of an unexpired challenge (enables verify-before-consume). */
-    peek?(digest: string, nowSec: number): DeviceChallenge | null;
-    /** Atomically returns and removes an unexpired challenge, or returns `null` if missing/expired/used. */
-    consume(digest: string, nowSec: number): DeviceChallenge | null;
+    /**
+     * Atomically inspects an unexpired challenge and removes it ONLY IF `predicate(meta)` returns strictly `true`.
+     *
+     * Security contract:
+     * - If missing or expired (`meta.expiresAt <= nowSec`), MUST return `null` without deleting unrelated active entries.
+     * - MUST pass a shallow copy (snapshot) of the stored metadata to `predicate(meta)` BEFORE deleting the entry.
+     * - If `predicate(meta)` returns `false`, returns a non-boolean, or throws, the challenge MUST remain stored and unconsumed.
+     * - If `predicate(meta)` returns `true`, the challenge MUST be removed atomically within the same critical section
+     *   so two concurrent callers can NEVER both succeed (and MUST guard against re-entrant modification).
+     * - Multi-process or distributed custom stores must enforce this atomicity in their backing store
+     *   (e.g., transaction, mutex, or atomic compare-and-delete).
+     */
+    consumeIf(digest: string, nowSec: number, predicate: (meta: DeviceChallenge) => boolean): DeviceChallenge | null;
 }
 /**
  * Default in-memory `ChallengeStore`.
@@ -52,8 +69,7 @@ export declare class MemoryChallengeStore implements ChallengeStore {
     private readonly entries;
     private prune;
     save(digest: string, meta: DeviceChallenge): void;
-    peek(digest: string, nowSec: number): DeviceChallenge | null;
-    consume(digest: string, nowSec: number): DeviceChallenge | null;
+    consumeIf(digest: string, nowSec: number, predicate: (meta: DeviceChallenge) => boolean): DeviceChallenge | null;
 }
 export declare function computeDeviceChallengeDigest(vaultId: string, accountId: string, deviceId: string, challenge: string, expiresAt: number): string;
 export declare function canonicalDeviceProofMessage(vaultId: string, accountId: string, deviceId: string, challenge: string, expiresAt: number): Uint8Array;
@@ -71,15 +87,17 @@ export declare class SessionEngine {
     /**
      * Verifies that a caller genuinely holds the Ed25519 private key of a previously enrolled trusted device.
      *
-     * Ordering & replay guarantees:
+     * Ordering & atomic single-use guarantees:
      * 1. Validates `nowSec`, proof structure, expiry bounds, exact 32-byte canonical Base64URL challenge,
      *    enrolled device public key, and canonical Base64URL Ed25519 signature.
-     * 2. Rejects digests already recorded in persisted `state.usedDeviceChallenges`.
-     * 3. When the configured `ChallengeStore` implements `peek()`, checks metadata binding AND verifies
-     *    the Ed25519 signature BEFORE calling `consume()`, preventing an invalid signature from burning
-     *    a legitimate user's active challenge (DoS).
-     * 4. Atomically consumes the single-use challenge from the `ChallengeStore` and records its digest
-     *    in `state.usedDeviceChallenges` (expiration-only pruning; fails closed if full).
+     * 2. Rejects digests already recorded in persisted `state.usedDeviceChallenges` and fails closed on
+     *    `CAPACITY_EXCEEDED` BEFORE touching the active challenge store.
+     * 3. Calls `challengeStore.consumeIf(digest, nowSec, predicate)` as a SINGLE atomic operation where
+     *    both metadata binding AND Ed25519 signature verification run inside `predicate` BEFORE removal.
+     *    Invalid signatures return `false`, leaving valid challenges unconsumed (no Challenge DoS).
+     * 4. Double-checks post-conditions to fail closed against misbehaving custom `ChallengeStore` implementations
+     *    (e.g., ignoring `false`, invoking `predicate` multiple times, or returning mismatched/non-object values).
+     * 5. Records the consumed digest in `state.usedDeviceChallenges` (expiration-only pruning; fails closed if full).
      *    (Note: `MemoryChallengeStore` itself is in-memory only; cross-restart replay protection of
      *    consumed challenges relies on persisting `state.usedDeviceChallenges` via the `StorageAdapter`.)
      */

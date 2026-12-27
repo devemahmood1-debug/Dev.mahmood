@@ -1,4 +1,4 @@
-# السياسة الأمنية ونموذج التهديد — hisn-auth v0.3.0
+# السياسة الأمنية ونموذج التهديد — hisn-auth v0.4.0
 
 ## حالة تدقيق التبعيات التشفيرية (بشفافية)
 
@@ -10,7 +10,7 @@
 
 > **تنبيه مهني:** استخدام خوارزميات ما بعد الكم والتشفير المزدوج يرفع كلفة الهجوم التشفيري المستقبلي، لكنه لا يعالج أخطاء المنطق أو الصلاحيات أو اختراق نظام التشغيل؛ لذا تُختبر الضمانات المنطقية والتشغيلية مباشرة عبر 46 اختباراً أمنياً آلياً (`selftest`) واختبارات تكامل Node (`tests/integration.mjs`) ومجموعة الاختبارات العدائية وفحص المستهلك الخارجي (`tests/adversarial.mjs`) تشمل الروابط الرمزية وحدّ `16 MiB` والتزامن متعدد العمليات و`IndexedDB` ومنع Replay وConfused Deputy. لا تغني الاختبارات الداخلية عن مراجعة أمنية مستقلة (third-party audit).
 
-## الضمانات المنفّذة في `v0.3.0` (`hisn-vault/v3`)
+## الضمانات المنفّذة في `v0.4.0` (`hisn-vault/v3`)
 
 1. **بوابة مصادقة موحّدة (`authenticateAndUnlock`):** لا توجد عملية حساسة تتجاوز القفل التصاعدي أو TOTP أو مطابقة `accountId`/`username`/`vaultId`/`publicKeys` المشفرة داخل payload.
 2. **فرض TOTP ومنع إعادة الإرسال من داخل الحمولة المشفرة وحدها:** يُقرأ سر TOTP وعدّاد آخر خطوة مستخدمة (`totpLastStepUsed`) من داخل `payload` المشفر بـ DEK حصرياً دون أي مزج مع `record.totp.enabled` أو `record.totp.lastStepUsed` (لا يُخزَّن فيهما قرار أمني ولا آخر خطوة دخول، فيمتنع تعطيل الدخول عبر تعديلهما).
@@ -40,7 +40,7 @@
     - **تنقيح JSON وإعادة التنقيح عند التصدير:** ينقّح `redactAuditDetail()` كائنات JSON المتداخلة وحقول الأسرار و`Bearer` و`PEM` و`hisn1.*` و`eyJ*` و`HISN-*`، ويعيد `buildAuditExportReport()` تنقيح كل إدخال عند التصدير.
     - `assertValidKdfParams()` يُلزم بوجود `alg === 'argon2id'` صراحةً، وتُنفَّذ `getVaultSummary()` داخل `withLock()`.
   - **حماية Confused Deputy وعزل `getSecret()`:** لا تقبل عمليات الخزنة (`getSecret`, `getSecrets`, `setSecret`, `deleteSecret`, `unsealMessage`) تجاوز `resource` أو `action` من المستدعي؛ وتُشتق داخلياً من المورد الفعلي (`secret:<key>`). كما تفشل `getSecrets()` بشكل آمن (`FORBIDDEN`) إذا استهدف منع صريح أي مفتاح داخل الخزنة.
-  - **مقاومة إعادة التشغيل (`DeviceProof` Replay Defense):** يتطلب إثبات الجهاز تحدي CSPRNG أحادي الاستخدام يصدر عبر `issueDeviceChallenge()` (`hisn-device-auth/v2:...`) ويُستهلك ذرياً داخل الذاكرة (`ChallengeStore`) وبشكل دائم داخل `state.usedDeviceChallenges`، مع رفض الإثباتات القديمة المعتمدة على طابع الزمن وحده.
+  - **مقاومة إعادة التشغيل ومنع إتلاف التحدي (`DeviceProof`):** يتطلب إثبات الجهاز تحدي CSPRNG بطول **32 بايت بالضبط** وبترميز `Base64URL` قياسي يصدر عبر `issueDeviceChallenge()` (`hisn-device-auth/v2:...`). أُزيل مسار `consume()` قبل التحقق ونمط `peek()` ثم `consume()` المنفصل، وأصبحت واجهة `ChallengeStore` تُلزم بتنفيذ `save()` و`consumeIf(digest, nowSec, predicate)` الذرّيتين (ويرفض مُنشئ `SessionEngine` أي تخزين مخصّص لا يحقق هذا العقد فوراً بـ `INVALID_INPUT`). يُفحص التوقيع وارتباط التحدي داخل `predicate` قبل الحذف، مع التحقق من عدم إهمال نتيجة `false` أو تكرار استدعاء `predicate`، ثم يُسجَّل التحدي المستهلَك بشكل دائم داخل `state.usedDeviceChallenges`. (`MemoryChallengeStore` يعمل في الذاكرة فقط؛ حماية إعادة التشغيل عبر إعادة التشغيل تعتمد على استمرارية `state.usedDeviceChallenges` في `StorageAdapter`.)
   - **إبطال الجلسات الفوري وتوثيق MFA:** ترفع `revokeDevice()` و`enableTotp()` و`disableTotp()` قيمة `tokenVersion` فوراً لإبطال جميع الجلسات السابقة، وتختم الجلسات الموثقة فعلياً بـ `mfaAt` و`mfaMethod: 'totp'`.
   - **فحص النزاهة الشامل للاستعادة والتشفير والملفات:** ينفّذ `importBackup()` فحص `validateBackupBundleSchema()` وتطابق `vaultId` و`IntegrityEngine.verify()` (مانيفست، إصدار rollback، بصمة الجذر، التدقيق، نقطة التثبيت، واتساق الإبطال). وترفض `encryptEnvelope()`/`decryptEnvelope()` أطوال المفاتيح والـ nonces الخاطئة والنص المبتور و`nInner` في النمط المفرد. ويُبلغ `verifyAuditLog()` عن `latestCheckpointIndex` و`unanchoredTailCount`، كما يُطابق `redactAuditDetail()` صيغ `snake_case` و`kebab-case` و`camelCase`.
 

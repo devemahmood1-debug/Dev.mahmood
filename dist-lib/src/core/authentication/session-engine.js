@@ -20,6 +20,15 @@ function assertValidNowSec(nowSec) {
     }
     return nowSec;
 }
+function assertValidChallengeStore(store) {
+    if (!store ||
+        typeof store !== 'object' ||
+        typeof store.save !== 'function' ||
+        typeof store.consumeIf !== 'function') {
+        throw new HisnError('INVALID_INPUT', 'تطبيق ChallengeStore المخصص غير متوافق أمنياً: يجب توفير الدالتين save() وconsumeIf() الذرّيتين (تمت إزالة مسار consume()/peek() القديم لمنع إتلاف التحدي والسباق).');
+    }
+    return store;
+}
 /**
  * Default in-memory `ChallengeStore`.
  *
@@ -70,24 +79,28 @@ export class MemoryChallengeStore {
         }
         this.entries.set(digest, { ...meta });
     }
-    peek(digest, nowSec) {
+    consumeIf(digest, nowSec, predicate) {
         assertValidNowSec(nowSec);
+        if (typeof digest !== 'string' || digest.length === 0) {
+            return null;
+        }
+        if (typeof predicate !== 'function') {
+            throw new HisnError('INVALID_INPUT', 'دالة التحقق (predicate) مطلوبة لعملية consumeIf.');
+        }
         this.prune(nowSec);
         const meta = this.entries.get(digest);
         if (!meta || meta.expiresAt <= nowSec)
             return null;
-        return { ...meta };
-    }
-    consume(digest, nowSec) {
-        assertValidNowSec(nowSec);
-        this.prune(nowSec);
-        const meta = this.entries.get(digest);
-        if (!meta)
+        const snapshot = { ...meta };
+        if (predicate(snapshot) !== true) {
             return null;
+        }
+        // Re-check reference equality in case a re-entrant predicate deleted/replaced this entry.
+        if (this.entries.get(digest) !== meta) {
+            return null;
+        }
         this.entries.delete(digest);
-        if (meta.expiresAt <= nowSec)
-            return null;
-        return { ...meta };
+        return snapshot;
     }
 }
 export function computeDeviceChallengeDigest(vaultId, accountId, deviceId, challenge, expiresAt) {
@@ -99,7 +112,8 @@ export function canonicalDeviceProofMessage(vaultId, accountId, deviceId, challe
 export class SessionEngine {
     challengeStore;
     constructor(challengeStore) {
-        this.challengeStore = challengeStore ?? new MemoryChallengeStore();
+        this.challengeStore =
+            challengeStore === undefined ? new MemoryChallengeStore() : assertValidChallengeStore(challengeStore);
     }
     /**
      * Issues a short-lived, single-use 32-byte CSPRNG challenge bound to `(vaultId, accountId, deviceId, expiresAt)`.
@@ -142,15 +156,17 @@ export class SessionEngine {
     /**
      * Verifies that a caller genuinely holds the Ed25519 private key of a previously enrolled trusted device.
      *
-     * Ordering & replay guarantees:
+     * Ordering & atomic single-use guarantees:
      * 1. Validates `nowSec`, proof structure, expiry bounds, exact 32-byte canonical Base64URL challenge,
      *    enrolled device public key, and canonical Base64URL Ed25519 signature.
-     * 2. Rejects digests already recorded in persisted `state.usedDeviceChallenges`.
-     * 3. When the configured `ChallengeStore` implements `peek()`, checks metadata binding AND verifies
-     *    the Ed25519 signature BEFORE calling `consume()`, preventing an invalid signature from burning
-     *    a legitimate user's active challenge (DoS).
-     * 4. Atomically consumes the single-use challenge from the `ChallengeStore` and records its digest
-     *    in `state.usedDeviceChallenges` (expiration-only pruning; fails closed if full).
+     * 2. Rejects digests already recorded in persisted `state.usedDeviceChallenges` and fails closed on
+     *    `CAPACITY_EXCEEDED` BEFORE touching the active challenge store.
+     * 3. Calls `challengeStore.consumeIf(digest, nowSec, predicate)` as a SINGLE atomic operation where
+     *    both metadata binding AND Ed25519 signature verification run inside `predicate` BEFORE removal.
+     *    Invalid signatures return `false`, leaving valid challenges unconsumed (no Challenge DoS).
+     * 4. Double-checks post-conditions to fail closed against misbehaving custom `ChallengeStore` implementations
+     *    (e.g., ignoring `false`, invoking `predicate` multiple times, or returning mismatched/non-object values).
+     * 5. Records the consumed digest in `state.usedDeviceChallenges` (expiration-only pruning; fails closed if full).
      *    (Note: `MemoryChallengeStore` itself is in-memory only; cross-restart replay protection of
      *    consumed challenges relies on persisting `state.usedDeviceChallenges` via the `StorageAdapter`.)
      */
@@ -203,13 +219,23 @@ export class SessionEngine {
         if (state.usedDeviceChallenges && Object.hasOwn(state.usedDeviceChallenges, digest)) {
             throw new HisnError('AUTH_FAILED', 'تم استخدام تحدي الجهاز هذا مسبقاً (حماية ضد إعادة التشغيل Replay).');
         }
-        const matchesIssued = (issued) => Boolean(issued &&
-            issued.vaultId === state.vaultId &&
-            issued.accountId === record.id &&
-            issued.deviceId === proof.deviceId &&
-            issued.challenge === proof.challenge &&
-            issued.expiresAt === proof.expiresAt &&
-            issued.expiresAt > nowSec);
+        // Fail closed on full persisted replay log BEFORE attempting to consume the active challenge.
+        if (state.usedDeviceChallenges) {
+            pruneUsedDeviceChallenges(state.usedDeviceChallenges, nowSec);
+        }
+        const matchesIssued = (issued) => {
+            if (!issued || typeof issued !== 'object')
+                return false;
+            const meta = issued;
+            return (meta.vaultId === state.vaultId &&
+                meta.accountId === record.id &&
+                meta.deviceId === proof.deviceId &&
+                meta.challenge === proof.challenge &&
+                typeof meta.expiresAt === 'number' &&
+                Number.isSafeInteger(meta.expiresAt) &&
+                meta.expiresAt === proof.expiresAt &&
+                meta.expiresAt > nowSec);
+        };
         const message = canonicalDeviceProofMessage(state.vaultId, record.id, proof.deviceId, proof.challenge, proof.expiresAt);
         const verifySig = () => {
             try {
@@ -219,32 +245,47 @@ export class SessionEngine {
                 return false;
             }
         };
-        if (typeof this.challengeStore.peek === 'function') {
-            const candidate = this.challengeStore.peek(digest, nowSec);
+        let predicateInvoked = false;
+        let predicateAccepted = false;
+        let sigFailed = false;
+        let acceptedSnapshot = null;
+        const consumed = this.challengeStore.consumeIf(digest, nowSec, (candidate) => {
+            if (predicateInvoked) {
+                return false;
+            }
+            predicateInvoked = true;
             if (!matchesIssued(candidate)) {
-                throw new HisnError('AUTH_FAILED', 'تحدي إثبات ملكية الجهاز غير معروف أو مستخدم مسبقاً أو لا يطابق هذا الحساب/الجهاز.');
+                return false;
             }
             if (!verifySig()) {
-                throw new HisnError('AUTH_FAILED', 'فشل التحقق من توقيع إثبات ملكية الجهاز.');
+                sigFailed = true;
+                return false;
             }
-            // Fail closed on full persisted replay log before consuming the active challenge
-            if (state.usedDeviceChallenges) {
-                pruneUsedDeviceChallenges(state.usedDeviceChallenges, nowSec);
-            }
-            const consumed = this.challengeStore.consume(digest, nowSec);
-            if (!matchesIssued(consumed)) {
-                throw new HisnError('AUTH_FAILED', 'تحدي إثبات ملكية الجهاز غير معروف أو مستخدم مسبقاً أو لا يطابق هذا الحساب/الجهاز.');
-            }
+            predicateAccepted = true;
+            acceptedSnapshot = {
+                vaultId: candidate.vaultId,
+                accountId: candidate.accountId,
+                deviceId: candidate.deviceId,
+                challenge: candidate.challenge,
+                issuedAt: candidate.issuedAt,
+                expiresAt: candidate.expiresAt,
+            };
+            return true;
+        });
+        if (sigFailed) {
+            throw new HisnError('AUTH_FAILED', 'فشل التحقق من توقيع إثبات ملكية الجهاز.');
         }
-        else {
-            // Backward-compatibility path for legacy custom ChallengeStore implementations lacking peek().
-            const issued = this.challengeStore.consume(digest, nowSec);
-            if (!matchesIssued(issued)) {
-                throw new HisnError('AUTH_FAILED', 'تحدي إثبات ملكية الجهاز غير معروف أو مستخدم مسبقاً أو لا يطابق هذا الحساب/الجهاز.');
-            }
-            if (!verifySig()) {
-                throw new HisnError('AUTH_FAILED', 'فشل التحقق من توقيع إثبات ملكية الجهاز.');
-            }
+        const verifiedSnapshot = acceptedSnapshot;
+        if (!predicateInvoked ||
+            !predicateAccepted ||
+            !verifiedSnapshot ||
+            !matchesIssued(consumed) ||
+            consumed.vaultId !== verifiedSnapshot.vaultId ||
+            consumed.accountId !== verifiedSnapshot.accountId ||
+            consumed.deviceId !== verifiedSnapshot.deviceId ||
+            consumed.challenge !== verifiedSnapshot.challenge ||
+            consumed.expiresAt !== verifiedSnapshot.expiresAt) {
+            throw new HisnError('AUTH_FAILED', 'تحدي إثبات ملكية الجهاز غير معروف أو مستخدم مسبقاً أو لا يطابق هذا الحساب/الجهاز.');
         }
         if (!state.usedDeviceChallenges) {
             state.usedDeviceChallenges = {};

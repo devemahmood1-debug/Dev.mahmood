@@ -21,9 +21,9 @@ node dist-lib/cli.js selftest
 - **تبادل المفاتيح الهجين:** `X25519` + `ML-KEM-1024` (FIPS 203) لختم الأسرار بين الحسابات دون معرفة كلمة مرور المستقبِل.
 - **الصدق الهندسي بشأن حالة التدقيق:** الحزم الكلاسيكية (`@noble/hashes`، `@noble/ciphers`، `@noble/curves`) ناضجة ومدقَّقة مستقلّاً تاريخياً ضمن منظومة Noble، بينما حزمة `@noble/post-quantum` أحدث عمراً ويجب مراجعة إصدارها وملاحظاتها الأمنية قبل اعتمادها في أنظمة شديدة الحساسية.
 
-## المعمارية المعيارية لمنصة `HISN 2.0` (إصدار الحزمة `0.3.0` — متوافق مع `HisnCore` و`hisn-vault/v3`)
+## المعمارية المعيارية لمنصة `HISN 2.0` (إصدار الحزمة `0.4.0` — متوافق مع `HisnCore` و`hisn-vault/v3`)
 
-> **ملاحظة الإصدار والهيكلة:** رقم الحزمة في `package.json` هو `0.3.0`، بينما يشير `HISN 2.0` إلى مرحلة المعمارية المعيارية الجديدة داخل `src/core/`. تبقى حزم React/Vite/Tailwind في نفس `package.json` لتشغيل العرض التفاعلي في بيئة المعاينة الموحّدة؛ ويمكن فصل المكتبة لاحقاً إلى monorepo مستقل (`packages/core`, `packages/cli`, `apps/demo`) عند النشر التجاري.
+> **ملاحظة الإصدار والهيكلة:** رقم الحزمة في `package.json` هو `0.4.0`، بينما يشير `HISN 2.0` إلى مرحلة المعمارية المعيارية الجديدة داخل `src/core/`. تبقى حزم React/Vite/Tailwind في نفس `package.json` لتشغيل العرض التفاعلي في بيئة المعاينة الموحّدة؛ ويمكن فصل المكتبة لاحقاً إلى monorepo مستقل (`packages/core`, `packages/cli`, `apps/demo`) عند النشر التجاري.
 
 أُعيد تنظيم النواة إلى وحدات مجال مستقلة مع إبقاء `HisnCore` كواجهة متوافقة عكسياً:
 
@@ -35,7 +35,7 @@ node dist-lib/cli.js selftest
 - **`src/core/storage/{storage-interface,indexeddb-adapter,file-adapter}.ts`:** محوّلات التخزين مع حد أقصى `16 MiB` (`MAX_VAULT_FILE_BYTES`) قبل القراءة، مع بقاء re-exports متوافقة في `policy.ts` و`audit.ts` و`storage.ts` و`node-storage.ts`.
 - **`src/core/sdk.ts` (`Hisn.create()`):** واجهة SDK موحّدة: `accounts`، `sessions`، `devices`، `approvals`، `permissions`، `totp`، `vault`، `recovery`، `backup`، `audit`، و`integrity`.
 
-## الحمايات المطبّقة في `0.3.0` (`hisn-vault/v3` + تصلّب P0/P1)
+## الحمايات المطبّقة في `0.4.0` (`hisn-vault/v3` + تصلّب P0/P1)
 
 - **منع تزوير `MFA` و`deviceId`:** تُوقَّع `claims.mfa` و`claims.deviceId` داخل رمز الجلسة الهجين فقط (`claims.mfa === true` عند نجاح `TOTP` فعلياً، و`deviceId` بعد تحقق توقيع `Ed25519` لجهاز مسجّل داخل `payload.trustedDevices`). لا يقبل `checkPermission()` أي قيمة `mfaAuthenticated` أو `deviceId` من المستدعي.
 - **فرض الصلاحيات داخل النواة:** تطبق `getSecrets()` و`setSecret()` و`deleteSecret()` و`unsealMessage()` و`verifyToken(token, perm, ctx)` محرك `PermissionEngine` مباشرة (فلا يستطيع `viewer` الكتابة أو الحذف حتى بكلمة مروره الصحيحة).
@@ -49,10 +49,11 @@ node dist-lib/cli.js selftest
 ## أمثلة CLI والاختبارات (46 اختباراً أمنياً + اختبارات تكامل وعدائية وقياس أداء)
 
 ```bash
+npm test                     # يبني dist-lib ويشغّل selftest + integration + adversarial
 npm run build:lib
-node dist-lib/cli.js selftest
-node tests/integration.mjs
-node tests/adversarial.mjs
+npm run test:selftest
+npm run test:integration
+npm run test:adversarial
 node tests/benchmark.mjs
 
 npm run -s hisn -- init --kdf standard --suite cascade --json
@@ -111,3 +112,33 @@ const health = await hisn.integrity.healthReport();
 2. **تحديات CSPRNG أحادية الاستخدام لإثبات الجهاز (`DeviceProof`):** لم يعد يُقبل إثبات الجهاز المبني على طابع الزمن وحده. يجب أولاً طلب تحدٍ عبر `core.issueDeviceChallenge(username, deviceId)` أو `hisn.devices.challenge(username, deviceId)`، ثم توقيع رسالة `hisn-device-auth/v2:...` بمفتاح Ed25519 الخاص بالجهاز. تُرفَض إعادة استخدام أي تحدٍ داخل الذاكرة وعبر إعادة التشغيل (`usedDeviceChallenges`).
 3. **إبطال الجلسات فوراً عند إلغاء الجهاز أو تغيير MFA:** تقوم `revokeDevice()` و`enableTotp()` و`disableTotp()` الآن برفع `tokenVersion` فوراً، فتُبطَل جميع الرموز الصادرة مسبقاً تلقائياً.
 4. **قراءة سر واحد معزول:** أُضيفت `getSecret(username, password, key, totpCode?, options?)` و`data get --key <name>` لتطبيق سياسات القراءة على `secret:<key>` منفرداً، كما تفشل `getSecrets()` بشكل آمن (`FORBIDDEN`) إذا وُجد منع صريح على أي مفتاح داخل الخزنة.
+5. **إلزامية `ChallengeStore.consumeIf()` الذرّية (`0.4.0`):** تمت إزالة مسار التوافق القديم الذي كان يستهلك التحدي عبر `consume()` قبل التحقق من توقيع `Ed25519` وكذلك نمط `peek()` ثم `consume()` المنفصل. يجب على أي تنفيذ مخصّص لواجهة `ChallengeStore` توفير الدالتين `save(digest, meta)` و`consumeIf(digest, nowSec, predicate)` بحيث يُقيَّم `predicate` (المتضمن مطابقة البيانات والتوقيع) ويُحذَف التحدي **ذرّياً** فقط إذا عادت `predicate` بـ `true`. يرفض `SessionEngine` أي تخزين مخصّص لا يحقق هذا العقد فوراً بـ `INVALID_INPUT`.
+
+### مثال تنفيذ `ChallengeStore` مخصّص متوافق مع `0.4.0`
+
+```ts
+import type { ChallengeStore, DeviceChallenge } from 'hisn-auth';
+
+class CustomAtomicChallengeStore implements ChallengeStore {
+  private readonly map = new Map<string, DeviceChallenge>();
+
+  save(digest: string, meta: DeviceChallenge): void {
+    if (this.map.has(digest)) throw new Error('Duplicate active challenge');
+    this.map.set(digest, { ...meta });
+  }
+
+  consumeIf(
+    digest: string,
+    nowSec: number,
+    predicate: (meta: DeviceChallenge) => boolean,
+  ): DeviceChallenge | null {
+    const entry = this.map.get(digest);
+    if (!entry || entry.expiresAt <= nowSec) return null;
+    const snapshot = { ...entry };
+    if (predicate(snapshot) !== true) return null;
+    if (this.map.get(digest) !== entry) return null;
+    this.map.delete(digest);
+    return snapshot;
+  }
+}
+```
