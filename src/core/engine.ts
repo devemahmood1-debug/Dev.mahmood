@@ -384,23 +384,32 @@ export class HisnCore {
       const existing = await this.storage.read();
       if (existing) {
         if (options?.policies !== undefined) {
-          if (!existing.policyBootstrap) {
-            if (options.policies.length > 0) {
-              throw new HisnError(
-                'FORBIDDEN',
-                'سياسات التهيئة مسموحة فقط عند إنشاء خزنة جديدة؛ لتعديل سياسات خزنة موجودة استخدم persistPolicies() بمصادقة المالك الجذري.',
-              );
-            }
-          } else {
-            const requestedPolicies = new PolicyEngine();
-            requestedPolicies.replacePolicies(options.policies);
-            const requestedHash = computePolicyConfigHash(requestedPolicies.listPolicies());
+          const requestedPolicies = new PolicyEngine();
+          requestedPolicies.replacePolicies(options.policies);
+          const requestedHash = computePolicyConfigHash(requestedPolicies.listPolicies());
+
+          if (existing.policyBootstrap) {
+            // A pending bootstrap is unsigned; only the exact policy set originally staged may be re-supplied.
             if (!constantTimeEqual(utf8ToBytes(requestedHash), utf8ToBytes(existing.policyBootstrap.hash))) {
               throw new HisnError(
                 'FORBIDDEN',
                 'الخزنة تحتوي بيان تهيئة سياسات معلّقاً؛ يجب أن تطابق السياسات المقدمة البصمة المحفوظة أو تتركها غير محددة ليتم تحميلها تلقائياً.',
               );
             }
+          } else if (existing.policyConfig) {
+            // Idempotent reopen: accepting the exact signed policy set does not modify the vault.
+            // Any actual policy change remains restricted to root-owner-authenticated persistPolicies().
+            if (!constantTimeEqual(utf8ToBytes(requestedHash), utf8ToBytes(existing.policyConfig.hash))) {
+              throw new HisnError(
+                'FORBIDDEN',
+                'قائمة السياسات المقدمة تختلف عن لقطة ABAC الموقّعة؛ استخدم persistPolicies() بمصادقة المالك الجذري لتغييرها.',
+              );
+            }
+          } else if (options.policies.length > 0) {
+            throw new HisnError(
+              'FORBIDDEN',
+              'سياسات التهيئة مسموحة فقط عند إنشاء خزنة جديدة؛ لا يمكن حقنها في خزنة قائمة أو قديمة بلا توقيع.',
+            );
           }
         }
         this.assertPolicyConfigValid(existing, true);
