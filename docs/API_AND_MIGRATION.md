@@ -1,4 +1,4 @@
-# API Reference, Compatibility & Migration Guide — `hisn-auth` v0.4.0
+# API Reference, Compatibility & Migration Guide — `hisn-auth` v0.5.0
 
 ## 1. Public Entry Points
 
@@ -72,7 +72,7 @@ const hisn = await Hisn.create({
 
 ## 4. Migration Guide (`0.3.0` → `0.4.0`)
 
-### Upcoming security API changes (next minor release)
+### v0.5.0 security API changes
 - Standalone `HisnCore.addPolicy()` / `removePolicy()` mutators have been removed. Supply initial policies through `await core.init({ policies })`; validation, empty-storage verification, and vault creation occur atomically under the storage lock.
 - Bootstrap policies may be supplied through `Hisn.create({ policies })` or `core.init({ policies })` only for a new vault. Passing bootstrap policies when storage already contains a vault is rejected, including legacy vaults without a signed `policyConfig`.
 - To change policies on an existing vault, use `await hisn.permissions.persistPolicies(ownerAuth, policies)` (or `core.persistPolicies(ownerAuth, policies)`). This path authenticates the root owner and signs the policy snapshot.
