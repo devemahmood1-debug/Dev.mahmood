@@ -1456,6 +1456,31 @@ try {
     assert.equal(sdkPolicies.length, 1);
     assert.equal(sdkPolicies[0].id, stagedPolicy.id);
 
+    // Reopening the SDK with the exact same policy configuration is idempotent and read-only.
+    const reopenedWithSamePolicies = await Hisn.create({ storage: sdkStorage, policies: [stagedPolicy] });
+    const reopenedWithSameLogin = await reopenedWithSamePolicies.sessions.login({
+      username: 'sdk_boot_owner',
+      password: ownerPassword,
+    });
+    const samePolicies = await reopenedWithSamePolicies.permissions.listPolicies(reopenedWithSameLogin.sessionToken);
+    assert.equal(samePolicies.length, 1);
+    assert.equal(samePolicies[0].id, stagedPolicy.id);
+    const unchangedSnapshot = await sdkStorage.read();
+    assert.equal(unchangedSnapshot.policyConfig.version, sdkStoredState.policyConfig.version);
+    assert.equal(unchangedSnapshot.policyConfig.hash, sdkStoredState.policyConfig.hash);
+
+    // A different policy set cannot be smuggled through the bootstrap option on an existing vault.
+    await assert.rejects(
+      () => Hisn.create({
+        storage: sdkStorage,
+        policies: [{ ...stagedPolicy, effect: 'allow' }],
+      }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+    const stillUnchangedSnapshot = await sdkStorage.read();
+    assert.equal(stillUnchangedSnapshot.policyConfig.version, sdkStoredState.policyConfig.version);
+    assert.equal(stillUnchangedSnapshot.policyConfig.hash, sdkStoredState.policyConfig.hash);
+
     // A fresh core instance must reload the owner-signed policy snapshot from storage.
     const reopenedSdkCore = new HisnCore({ storage: sdkStorage, defaultKdfProfile: 'interactive' });
     await reopenedSdkCore.init();
