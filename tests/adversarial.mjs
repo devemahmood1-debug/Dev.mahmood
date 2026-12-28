@@ -1521,6 +1521,27 @@ try {
       (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
     );
 
+    // A configured policy list pins bootstrap intent even when storage is rewritten before a new core opens it.
+    const preopenStorage = new MemoryStorageAdapter();
+    const preopenWriter = new HisnCore({ storage: preopenStorage, defaultKdfProfile: 'interactive' });
+    await preopenWriter.init({ policies: [stagedPolicy] });
+    const preopenTampered = await preopenStorage.read();
+    assert.ok(preopenTampered?.policyBootstrap);
+    const preopenReplacementEngine = new PolicyEngine();
+    preopenReplacementEngine.replacePolicies([{ ...stagedPolicy, id: 'preopen-rewritten-policy' }]);
+    const preopenReplacementSnapshot = preopenReplacementEngine.exportPolicySnapshot(1);
+    preopenTampered.policyBootstrap = {
+      v: 1,
+      hash: preopenReplacementSnapshot.hash,
+      policies: preopenReplacementSnapshot.policies,
+    };
+    await preopenStorage.write(preopenTampered);
+    const externallyPinnedCore = new HisnCore({ storage: preopenStorage, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => externallyPinnedCore.init({ policies: [stagedPolicy] }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
     // The same live core detects deletion of the pending bootstrap descriptor before first-owner registration.
     const removalStorage = new MemoryStorageAdapter();
     const removalCore = new HisnCore({ storage: removalStorage, defaultKdfProfile: 'interactive' });
