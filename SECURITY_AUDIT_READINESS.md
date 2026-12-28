@@ -57,9 +57,9 @@ This document is the single authoritative entry point for independent auditors a
 
 ---
 
-## 3B. Comprehensive Audit Findings Mapping (`HISN-FINDING-001`–`037`)
+## 3B. Comprehensive Audit Findings Mapping (`HISN-FINDING-001`–`039`)
 
-> Note: Commit `4c4582c15d3c1d8fed0a0ace07df5c2d4da5e5d7` and CI Run `52241210058` are recorded from the user's GitHub audit report. Because this workspace has no `.git` directory and runs offline, **no `1.0.0` bump, merge, or npm publish has been performed**. Every `Fixed & Verified` entry below is backed by a passing automated regression test in this workspace.
+> Historical baseline: Commit `4c4582c15d3c1d8fed0a0ace07df5c2d4da5e5d7` and CI Run `52241210058` were recorded from the earlier audit report. This register is now maintained against live GitHub repository and workflow evidence. No `1.0.0` bump, merge to `main`, or npm publish has been performed. Each `Fixed & Verified` entry must be supported by the regression test or live CI evidence stated in its row.
 
 | Finding ID | Status | Summary & Verification Evidence |
 | --- | --- | --- |
@@ -98,10 +98,10 @@ This document is the single authoritative entry point for independent auditors a
 | `HISN-FINDING-033` | **Open — Platform Constraint** | `metadata.json` keeps `MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API` per AI Studio runtime rules; HISN library code makes zero LLM/network calls. |
 | `HISN-FINDING-034` | **Open — External** | Independent third-party cryptography & application security audit has not yet been performed. |
 | `HISN-FINDING-035` | **Open — CI/E2E** | Real multi-browser E2E (Chrome, Firefox, Safari) for `IndexedDbStorageAdapter` + Web Locks contention is pending. |
-| `HISN-FINDING-036` | **Improved & Verified** | Upgraded `scripts/coverage.mjs` to report nested V8 line (`92.8%`), function (`86.6%`), and V8 block-range (`75.5%`) coverage with explicit note distinguishing block ranges from AST conditional-edge coverage. |
+| `HISN-FINDING-036` | **Improved & Verified** | Latest Ubuntu/Node 22 coverage report: V8 line coverage `93.0%`, function coverage `88.8%`, and V8 block-range coverage `77.3%`. The report explicitly distinguishes V8 block ranges from AST conditional-edge/branch coverage. |
 | `HISN-FINDING-037` | **Open — Manual Validation** | Live Termux (Android) manual validation is pending. |
 | `HISN-FINDING-038` | **Implemented — adversarial tests and current CI pass** | Closed ABAC policy injection through bootstrap and unauthenticated policy inspection. Initial policies are validated and staged in memory atomically with empty-vault creation under the storage lock; they become durable only after root-owner-authenticated `persistPolicies()` signs and stores the snapshot. Existing and legacy vaults require the same owner-authenticated path. Policy listing requires a verified session with `audit:read`. Adversarial tests cover concurrent initialization, existing/legacy rejection, persistence across reload, and vault-switch isolation; the 49/49 adversarial suite passed on the current PR run. |
-| `HISN-FINDING-039` | **P2 (Implemented — CI parity verified)** | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify-dist-parity.mjs` | The committed `dist-lib` parity check previously ran after `build:lib`, allowing the build to overwrite tracked output before comparison and making the check ineffective against stale committed artifacts. | Compare the Git-tracked `dist-lib` to a fresh temporary TypeScript build before running `build:lib`. | A stale or manually altered published distribution could evade the intended source-to-artifact check. | Moved parity verification before the build in both CI and release workflows; release additionally requires a tag commit reachable from `main` and a full-history secret scan. | `Verify committed dist-lib parity` passed on Ubuntu/Node 22 in PR run `52321654883`; release workflow uses the same script before build. |
+| `HISN-FINDING-039` | **P2 (Implemented — CI parity verified)** | **Affected:** `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/verify-dist-parity.mjs`. **Finding:** the committed `dist-lib` parity check previously ran after `build:lib`, so a build could overwrite tracked output before comparison. **Impact:** stale or altered committed distribution files could evade the intended source-to-artifact check. **Fix:** moved parity verification before `build:lib` in both CI and release workflows; release also requires the tag commit to be reachable from `main` and runs full-history Gitleaks. **Evidence:** `Verify committed dist-lib parity` passed on Ubuntu/Node 22 in PR run `52321654883`; release uses the same script before build. |
 
 ---
 
