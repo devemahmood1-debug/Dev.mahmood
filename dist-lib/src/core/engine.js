@@ -122,6 +122,7 @@ export class HisnCore {
     loadedPolicyVaultId = null;
     activePolicyVaultId = null;
     observedPolicyVaultIds = new Set();
+    observedBootstrapPolicyVaultIds = new Set();
     policy = new PolicyEngine();
     permissionEngine = new PermissionEngine(this.policy);
     sessionEngine;
@@ -178,21 +179,46 @@ export class HisnCore {
         return this.storage.withLock(async () => {
             const existing = await this.storage.read();
             if (existing) {
-                if (options?.policies && options.policies.length > 0) {
-                    throw new HisnError('FORBIDDEN', 'سياسات التهيئة مسموحة فقط عند إنشاء خزنة جديدة؛ لتعديل سياسات خزنة موجودة استخدم persistPolicies() بمصادقة المالك الجذري.');
+                if (options?.policies !== undefined) {
+                    if (!existing.policyBootstrap) {
+                        if (options.policies.length > 0) {
+                            throw new HisnError('FORBIDDEN', 'سياسات التهيئة مسموحة فقط عند إنشاء خزنة جديدة؛ لتعديل سياسات خزنة موجودة استخدم persistPolicies() بمصادقة المالك الجذري.');
+                        }
+                    }
+                    else {
+                        const requestedPolicies = new PolicyEngine();
+                        requestedPolicies.replacePolicies(options.policies);
+                        const requestedHash = computePolicyConfigHash(requestedPolicies.listPolicies());
+                        if (!constantTimeEqual(utf8ToBytes(requestedHash), utf8ToBytes(existing.policyBootstrap.hash))) {
+                            throw new HisnError('FORBIDDEN', 'الخزنة تحتوي بيان تهيئة سياسات معلّقاً؛ يجب أن تطابق السياسات المقدمة البصمة المحفوظة أو تتركها غير محددة ليتم تحميلها تلقائياً.');
+                        }
+                    }
                 }
                 this.assertPolicyConfigValid(existing, true);
                 return existing;
             }
-            // Validate the complete bootstrap set in an isolated engine before writing any vault state.
+            // Validate the complete bootstrap set before committing it to an empty vault.
             const stagedPolicies = new PolicyEngine();
             for (const policy of options?.policies ?? []) {
                 stagedPolicies.addPolicy(policy);
             }
+            const normalizedPolicies = stagedPolicies.listPolicies();
             const state = this.createInitialState(options);
+            if (normalizedPolicies.length > 0) {
+                state.policyBootstrap = {
+                    v: 1,
+                    hash: computePolicyConfigHash(normalizedPolicies),
+                    policies: normalizedPolicies,
+                };
+            }
             await this.storage.write(state);
             this.observePolicyVault(state);
-            this.policy.replacePolicies(stagedPolicies.listPolicies());
+            this.policy.replacePolicies(normalizedPolicies);
+            if (state.policyBootstrap) {
+                this.observedBootstrapPolicyVaultIds.add(state.vaultId);
+                this.loadedPolicyVaultId = state.vaultId;
+                this.loadedPolicyFingerprint = `${state.vaultId}:bootstrap:${state.policyBootstrap.hash}`;
+            }
             return state;
         });
     }
@@ -406,10 +432,36 @@ export class HisnCore {
     }
     verifyPolicyConfigInternal(state) {
         const pc = state.policyConfig;
+        const pending = state.policyBootstrap;
         const hasAccounts = Object.keys(state.accounts).length > 0;
         const policyWasEverPersisted = this.observedPolicyVaultIds.has(state.vaultId) ||
             state.auditLog.some((e) => e.type === 'POLICY_CONFIG_UPDATED');
+        if (pending) {
+            if (pc ||
+                hasAccounts ||
+                state.rootOwnerId !== null ||
+                state.rootOwnerPublicKeys !== null ||
+                state.manifest !== null) {
+                return { valid: false, reason: 'بيانات تهيئة السياسات المعلّقة موجودة خارج مرحلة إنشاء الخزنة الفارغة.' };
+            }
+            let pendingHash;
+            try {
+                pendingHash = computePolicyConfigHash(pending.policies);
+            }
+            catch {
+                return { valid: false, reason: 'قائمة سياسات التهيئة المعلّقة تالفة.' };
+            }
+            if (!constantTimeEqual(utf8ToBytes(pendingHash), utf8ToBytes(pending.hash))) {
+                return { valid: false, reason: 'فشل التحقق من بصمة سياسات التهيئة المعلّقة.' };
+            }
+        }
         if (!pc) {
+            if (this.observedBootstrapPolicyVaultIds.has(state.vaultId) && !pending) {
+                return {
+                    valid: false,
+                    reason: 'تم حذف بيان تهيئة سياسات ABAC قبل اعتماد المالك الجذري.',
+                };
+            }
             if (policyWasEverPersisted) {
                 return {
                     valid: false,
@@ -465,6 +517,7 @@ export class HisnCore {
         this.loadedPolicyVaultId = null;
         if (clearObserved) {
             this.observedPolicyVaultIds.clear();
+            this.observedBootstrapPolicyVaultIds.clear();
             this.activePolicyVaultId = null;
         }
     }
@@ -478,13 +531,15 @@ export class HisnCore {
     }
     syncPersistedPoliciesIfPresent(state) {
         this.observePolicyVault(state);
-        // Switching to a different persisted policy snapshot must never carry over its rules.
         if (this.loadedPolicyVaultId !== null && this.loadedPolicyVaultId !== state.vaultId) {
             this.resetPolicyState(false);
         }
         const pc = state.policyConfig;
+        const pending = state.policyBootstrap;
         const mustCheck = Boolean(pc) ||
+            Boolean(pending) ||
             this.observedPolicyVaultIds.has(state.vaultId) ||
+            this.observedBootstrapPolicyVaultIds.has(state.vaultId) ||
             state.auditLog.some((e) => e.type === 'POLICY_CONFIG_UPDATED');
         if (!mustCheck)
             return;
@@ -492,7 +547,18 @@ export class HisnCore {
         if (!check.valid) {
             throw new HisnError('CRYPTO_INTEGRITY', check.reason ?? 'فشل التحقق من سلامة سياسات ABAC المحفوظة.');
         }
+        if (pending) {
+            this.observedBootstrapPolicyVaultIds.add(state.vaultId);
+            const fp = `${state.vaultId}:bootstrap:${pending.hash}`;
+            if (this.loadedPolicyFingerprint !== fp) {
+                this.policy.replacePolicies(pending.policies);
+                this.loadedPolicyFingerprint = fp;
+                this.loadedPolicyVaultId = state.vaultId;
+            }
+            return;
+        }
         if (pc) {
+            this.observedBootstrapPolicyVaultIds.delete(state.vaultId);
             this.observedPolicyVaultIds.add(state.vaultId);
             const fp = `${state.vaultId}:${pc.version}:${pc.hash}`;
             if (this.loadedPolicyFingerprint !== fp) {
@@ -511,8 +577,20 @@ export class HisnCore {
         if (!check.valid) {
             throw new HisnError('CRYPTO_INTEGRITY', check.reason ?? 'فشل التحقق من سلامة سياسات ABAC المحفوظة.');
         }
+        const pending = state.policyBootstrap;
         const pc = state.policyConfig;
+        if (pending) {
+            this.observedBootstrapPolicyVaultIds.add(state.vaultId);
+            const fp = `${state.vaultId}:bootstrap:${pending.hash}`;
+            if (forceReload || this.loadedPolicyFingerprint !== fp) {
+                this.policy.replacePolicies(pending.policies);
+                this.loadedPolicyFingerprint = fp;
+                this.loadedPolicyVaultId = state.vaultId;
+            }
+            return;
+        }
         if (pc) {
+            this.observedBootstrapPolicyVaultIds.delete(state.vaultId);
             this.observedPolicyVaultIds.add(state.vaultId);
             const fp = `${state.vaultId}:${pc.version}:${pc.hash}`;
             if (forceReload || this.loadedPolicyFingerprint !== fp) {
@@ -872,7 +950,7 @@ export class HisnCore {
                     rootFp = rootOwnerFingerprint(publicKeys.ed25519, publicKeys.mlDsa87);
                     // Persist bootstrap ABAC policies atomically with the first root-owner account.
                     // This prevents a registered vault from carrying an unsigned, memory-only policy set.
-                    const bootstrapPolicies = this.policy.listPolicies();
+                    const bootstrapPolicies = state.policyBootstrap?.policies ?? [];
                     if (bootstrapPolicies.length > 0) {
                         const bootstrapEngine = new PolicyEngine();
                         bootstrapEngine.replacePolicies(bootstrapPolicies);
@@ -891,6 +969,7 @@ export class HisnCore {
                             mlDsa87Sig: bytesToBase64Url(signatures.mlDsa87Sig),
                         };
                         state.policyConfig = snapshot;
+                        delete state.policyBootstrap;
                         bootstrapPolicySnapshot = snapshot;
                     }
                 }
@@ -913,6 +992,7 @@ export class HisnCore {
                 }
                 await this.storage.write(state);
                 if (state.policyConfig) {
+                    this.observedBootstrapPolicyVaultIds.delete(state.vaultId);
                     this.observedPolicyVaultIds.add(state.vaultId);
                     this.loadedPolicyVaultId = state.vaultId;
                     this.loadedPolicyFingerprint = `${state.vaultId}:${state.policyConfig.version}:${state.policyConfig.hash}`;
@@ -2091,6 +2171,12 @@ export class HisnCore {
                 this.observedPolicyVaultIds.add(restoredToWrite.vaultId);
                 this.loadedPolicyVaultId = restoredToWrite.vaultId;
                 this.loadedPolicyFingerprint = `${restoredToWrite.vaultId}:${restoredToWrite.policyConfig.version}:${restoredToWrite.policyConfig.hash}`;
+            }
+            else if (restoredToWrite.policyBootstrap) {
+                this.policy.replacePolicies(restoredToWrite.policyBootstrap.policies);
+                this.observedBootstrapPolicyVaultIds.add(restoredToWrite.vaultId);
+                this.loadedPolicyVaultId = restoredToWrite.vaultId;
+                this.loadedPolicyFingerprint = `${restoredToWrite.vaultId}:bootstrap:${restoredToWrite.policyBootstrap.hash}`;
             }
             else {
                 this.resetPolicyState(true);

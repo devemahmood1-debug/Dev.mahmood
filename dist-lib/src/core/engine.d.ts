@@ -84,6 +84,7 @@ export declare class HisnCore {
     private loadedPolicyVaultId;
     private activePolicyVaultId;
     private readonly observedPolicyVaultIds;
+    private readonly observedBootstrapPolicyVaultIds;
     private readonly policy;
     private readonly permissionEngine;
     private readonly sessionEngine;
