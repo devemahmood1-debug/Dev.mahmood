@@ -1369,6 +1369,12 @@ try {
     const snapshot = await core.persistPolicies({ username: 'boot_owner', password: ownerPassword });
     assert.equal(snapshot.policies.length, 1);
     assert.equal(snapshot.policies[0].id, stagedPolicy.id);
+    await assert.rejects(
+      () => core.listPolicies(''),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+    const ownerToken = (await core.login({ username: 'boot_owner', password: ownerPassword })).sessionToken;
+    assert.equal((await core.listPolicies(ownerToken))[0].id, stagedPolicy.id);
 
     // Existing legacy vault without policyConfig: bootstrap injection must be rejected.
     const legacyStorage = new MemoryStorageAdapter();
