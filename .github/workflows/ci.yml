@@ -129,7 +129,8 @@ jobs:
         shell: bash
         run: |
           set +e
-          gitleaks git --redact --gitleaks-ignore-path . --report-format=json --report-path=/tmp/gitleaks-full-history.json --log-opts="--all" .
+          go version
+          go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --gitleaks-ignore-path . --report-format=json --report-path=/tmp/gitleaks-full-history.json --log-opts="--all" .
           scan_status=$?
           set -e
           if [ -f /tmp/gitleaks-full-history.json ]; then
