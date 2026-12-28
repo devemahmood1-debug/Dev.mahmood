@@ -1395,6 +1395,15 @@ try {
       () => Hisn.create({ storage: legacyStorage, policies: [{ ...stagedPolicy, id: 'sdk-injection', effect: 'allow' }] }),
       (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
     );
+
+    // SDK bootstrap remains functional for genuinely new storage.
+    const sdkStorage = new MemoryStorageAdapter();
+    const sdk = await Hisn.create({ storage: sdkStorage, policies: [stagedPolicy] });
+    await sdk.accounts.register({ username: 'sdk_boot_owner', password: ownerPassword });
+    const sdkLogin = await sdk.sessions.login({ username: 'sdk_boot_owner', password: ownerPassword });
+    const sdkPolicies = await sdk.permissions.listPolicies(sdkLogin.sessionToken);
+    assert.equal(sdkPolicies.length, 1);
+    assert.equal(sdkPolicies[0].id, stagedPolicy.id);
   });
 
   // 26. Backup externalCheckpoint, rootPin & minManifestVersion rollback protection
