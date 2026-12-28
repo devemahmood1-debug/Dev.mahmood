@@ -21,9 +21,9 @@ node dist-lib/cli.js selftest
 - **تبادل المفاتيح الهجين:** `X25519` + `ML-KEM-1024` (FIPS 203) لختم الأسرار بين الحسابات دون معرفة كلمة مرور المستقبِل.
 - **الصدق الهندسي بشأن حالة التدقيق:** الحزم الكلاسيكية (`@noble/hashes`، `@noble/ciphers`، `@noble/curves`) ناضجة ومدقَّقة مستقلّاً تاريخياً ضمن منظومة Noble، بينما حزمة `@noble/post-quantum` أحدث عمراً ويجب مراجعة إصدارها وملاحظاتها الأمنية قبل اعتمادها في أنظمة شديدة الحساسية.
 
-## المعمارية المعيارية لمنصة `HISN 2.0` (إصدار الحزمة `0.4.0` — متوافق مع `HisnCore` و`hisn-vault/v3`)
+## المعمارية المعيارية لمنصة `HISN 2.0` (إصدار الحزمة `0.5.0` — متوافق مع `HisnCore` و`hisn-vault/v3`)
 
-> **ملاحظة الإصدار والهيكلة:** رقم الحزمة في `package.json` هو `0.4.0`، بينما يشير `HISN 2.0` إلى مرحلة المعمارية المعيارية الجديدة داخل `src/core/`. نُقلت حزم الواجهة والبناء (`react`, `react-dom`, `vite`, `tailwindcss`, `@tailwindcss/vite`, `@vitejs/plugin-react`, `lucide-react`) إلى `devDependencies` بحيث تبقى `dependencies` التشغيلية للمكتبة محصورة في حزم `@noble/*` الأربع فقط.
+> **ملاحظة الإصدار والهيكلة:** رقم الحزمة في `package.json` هو `0.5.0`، بينما يشير `HISN 2.0` إلى مرحلة المعمارية المعيارية الجديدة داخل `src/core/`. نُقلت حزم الواجهة والبناء (`react`, `react-dom`, `vite`, `tailwindcss`, `@tailwindcss/vite`, `@vitejs/plugin-react`, `lucide-react`) إلى `devDependencies` بحيث تبقى `dependencies` التشغيلية للمكتبة محصورة في حزم `@noble/*` الأربع فقط.
 
 أُعيد تنظيم النواة إلى وحدات مجال مستقلة مع إبقاء `HisnCore` كواجهة متوافقة عكسياً:
 
@@ -35,6 +35,16 @@ node dist-lib/cli.js selftest
 - **`src/core/storage/{storage-interface,indexeddb-adapter,file-adapter}.ts`:** محوّلات التخزين مع حد أقصى `16 MiB` (`MAX_VAULT_FILE_BYTES`) بقياس بايتات UTF-8، مع بقاء re-exports متوافقة في `policy.ts` و`audit.ts` و`storage.ts` و`node-storage.ts`.
 - **`src/core/sdk.ts` (`Hisn.create()`):** واجهة SDK موحّدة: `accounts`، `sessions`، `devices`، `approvals`، `permissions`، `totp`، `vault`، `recovery`، `backup`، `audit`، و`integrity`.
 
+## التحصين الأمني في `0.5.0`
+
+- **تهيئة ABAC ذرّياً:** لا تُقبل سياسات bootstrap إلا عند إنشاء خزنة فارغة عبر `HisnCore.init({ policies })`. تُرفض محاولة حقن السياسات في خزنة موجودة، حتى لو كانت قديمة ولا تحتوي `policyConfig`.
+- **استمرارية السياسات بتوقيع المالك:** سياسات bootstrap تُجهّز في الذاكرة أولاً؛ بعد تسجيل المالك الجذري يجب توقيعها وحفظها عبر `persistPolicies(ownerAuth)`. لا تُعد دائمة قبل نجاح هذه الخطوة. راجع [دليل الترحيل](docs/MIGRATION_GUIDE.md).
+- **حماية بيانات السياسات:** قراءة تعريفات ABAC تتطلب جلسة موثقة وصلاحية `audit:read`، وأزيلت واجهات التعديل المنفصلة غير المحمية.
+- **عزل حالة الخزن:** ترتبط السياسات الموجودة في الذاكرة بمعرّف الخزنة، وتُمسح عند الانتقال إلى خزنة أخرى.
+- **سلسلة توريد أكثر صرامة:** تثبيت 16 مرجع Action على SHA كامل، وفحص Gitleaks للتاريخ الكامل لجميع المراجع، مع استثناءات دقيقة لعشر مطابقات اختبارية موثّقة فقط.
+- **سلامة ملفات الإصدار:** فحص `dist-lib` الملتزم به قبل إعادة البناء في CI ومسار الإصدار، ومنع إصدار tag لا يشير إلى commit موجود على `main`.
+- **بيئة التطوير:** `npm run dev` مربوط افتراضياً بـ`127.0.0.1`، بينما `dev:studio` مخصص للمعاينة الشبكية الصريحة.
+- **التوافق:** لا يتغير تنسيق `hisn-vault/v3` أو تنسيقات التشفير أو اشتقاق المفاتيح.
 ## الحمايات المطبّقة في `0.4.0` (`hisn-vault/v3` + تصلّب P0/P1)
 
 - **منع تزوير `MFA` و`deviceId`:** تُوقَّع `claims.mfa` و`claims.deviceId` داخل رمز الجلسة الهجين فقط (`claims.mfa === true` عند نجاح `TOTP` فعلياً، و`deviceId` بعد تحقق توقيع `Ed25519` لجهاز مسجّل داخل `payload.trustedDevices`). لا يقبل `checkPermission()` أي قيمة `mfaAuthenticated` أو `deviceId` من المستدعي.
