@@ -126,7 +126,28 @@ jobs:
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
 
       - name: Scan every commit across all fetched refs
-        run: gitleaks git --redact --log-opts="--all" .
+        shell: bash
+        run: |
+          set +e
+          gitleaks git --redact --report-format=json --report-path=/tmp/gitleaks-full-history.json --log-opts="--all" .
+          scan_status=$?
+          set -e
+          if [ -f /tmp/gitleaks-full-history.json ]; then
+            node -e '
+              const fs = require("node:fs");
+              const findings = JSON.parse(fs.readFileSync("/tmp/gitleaks-full-history.json", "utf8"));
+              for (const f of findings) {
+                console.log(JSON.stringify({
+                  rule: f.RuleID,
+                  file: f.File,
+                  line: f.StartLine,
+                  commit: f.Commit,
+                  fingerprint: f.Fingerprint
+                }));
+              }
+            '
+          fi
+          exit "$scan_status"
 
   dependency-review:
     name: Dependency Review (PRs)
