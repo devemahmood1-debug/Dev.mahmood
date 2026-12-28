@@ -15,8 +15,9 @@ This project follows [Semantic Versioning](https://semver.org/) (note: in `0.x.y
 - Bound the default Vite development server to loopback (`127.0.0.1`); retained `dev:studio` as the explicit network-reachable preview mode.
 - Added adversarial regression coverage for fresh-vault bootstrap, existing-vault rejection, SDK bootstrap rejection, and authenticated policy inspection.
 - Added full-history Gitleaks scanning across fetched refs; ten reviewed `generic-api-key` false positives are allowlisted by exact fingerprint only and documented in `docs/GITLEAKS_ALLOWLIST.md`.
-- Pinned 16 third-party GitHub Actions to full commit SHAs and added CI enforcement, expanded 26 CODEOWNERS patterns, and documented the independent-review prerequisite.
+- Pinned 16 third-party GitHub Actions to full commit SHAs and added CI enforcement, expanded 27 CODEOWNERS patterns, and documented the independent-review prerequisite.
 - Moved committed `dist-lib` parity verification before the build and added release gates for main-branch ancestry, full-history secret scanning, and pre-build distribution parity.
+- Added `CHANGELOG.md`, `docs/MIGRATION_GUIDE.md`, and `docs/API_AND_MIGRATION.md` to the published npm file allowlist; CI and Release now inspect the actual `npm pack --dry-run --json` manifest and fail if required docs/artifacts are missing or forbidden files are present.
 
 ## [0.4.0] - 2026-12-26
 
