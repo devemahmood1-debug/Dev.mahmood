@@ -251,12 +251,7 @@ export const Hisn = {
       requirePolicyConfig: options.security?.requirePolicyConfig,
       challengeStore: options.challengeStore,
     });
-    if (options.policies) {
-      for (const p of options.policies) {
-        await core.addPolicy(p);
-      }
-    }
-    await core.init();
+    await core.init({ policies: options.policies });
 
     return {
       accounts: {
