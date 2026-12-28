@@ -47,12 +47,12 @@ jobs:
       - name: Type check (tsc --noEmit)
         run: bun run lint
 
-      - name: Build library (dist-lib)
-        run: bun run build:lib
-
-      - name: Verify dist-lib parity (Ubuntu / Node 22)
+      - name: Verify committed dist-lib parity (Ubuntu / Node 22)
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
         run: node scripts/verify-dist-parity.mjs
+
+      - name: Build library (dist-lib)
+        run: bun run build:lib
 
       - name: Build web demo (vite build)
         run: bun run build
