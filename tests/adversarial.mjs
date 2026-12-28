@@ -1363,8 +1363,12 @@ try {
       resources: ['secret:restricted'],
     };
 
-    // Fresh storage: staging is allowed before initialization.
+    // Fresh storage: staging is allowed before initialization, but staged policies are not readable yet.
     await core.addPolicy(stagedPolicy);
+    await assert.rejects(
+      () => core.listPolicies(''),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
     await core.register({ username: 'boot_owner', password: ownerPassword });
     const snapshot = await core.persistPolicies({ username: 'boot_owner', password: ownerPassword });
     assert.equal(snapshot.policies.length, 1);
