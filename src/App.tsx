@@ -23,7 +23,13 @@ import {
   AuditVerificationResult,
   CipherSuiteId,
   KdfProfileId,
+  SignedAuditCheckpoint,
 } from './core/types.ts';
+import {
+  ExternalTrustAnchors,
+  loadExternalAnchors,
+  saveExternalAnchors,
+} from './lib/external-anchors.ts';
 import { OverviewView } from './components/OverviewView.tsx';
 import { AccountsView } from './components/AccountsView.tsx';
 import { VaultView } from './components/VaultView.tsx';
@@ -45,19 +51,24 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard
 ];
 
 export default function App() {
+  const [anchors, setAnchors] = useState<ExternalTrustAnchors | null>(() => loadExternalAnchors());
+
   const core = useMemo(
     () =>
       new HisnCore({
         storage: new IndexedDbStorageAdapter(),
         defaultKdfProfile: 'standard',
         defaultCipherSuite: 'cascade-aes256gcmsiv-xchacha20poly1305',
+        expectedRootFingerprint: anchors?.expectedRootFingerprint,
+        minManifestVersion: anchors?.minManifestVersion,
       }),
-    [],
+    [anchors?.expectedRootFingerprint, anchors?.minManifestVersion],
   );
 
   const [tab, setTab] = useState<NavTab>('overview');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [initError, setInitError] = useState<string | null>(null);
   const [vaultId, setVaultId] = useState('');
   const [kdfProfile, setKdfProfile] = useState<KdfProfileId>('standard');
   const [cipherSuite, setCipherSuite] = useState<CipherSuiteId>('cascade-aes256gcmsiv-xchacha20poly1305');
@@ -75,25 +86,69 @@ export default function App() {
     }, 5000);
   }, []);
 
+  const persistExternalAnchorUpdate = useCallback(
+    (next: {
+      expectedRootFingerprint?: string | null;
+      minManifestVersion?: number | null;
+      externalCheckpoint?: SignedAuditCheckpoint | null;
+    }) => {
+      const hasAny =
+        Boolean(next.expectedRootFingerprint) ||
+        (typeof next.minManifestVersion === 'number' && next.minManifestVersion >= 1) ||
+        Boolean(next.externalCheckpoint);
+      if (!hasAny) return;
+      saveExternalAnchors({
+        expectedRootFingerprint: next.expectedRootFingerprint ?? undefined,
+        minManifestVersion:
+          typeof next.minManifestVersion === 'number' && next.minManifestVersion >= 1
+            ? next.minManifestVersion
+            : undefined,
+        externalCheckpoint: next.externalCheckpoint ?? undefined,
+        updatedAt: new Date().toISOString(),
+      });
+      setAnchors(loadExternalAnchors());
+    },
+    [],
+  );
+
   const refreshVault = useCallback(async () => {
-    await core.init();
-    const [summary, list, logs, verify] = await Promise.all([
-      core.getVaultSummary(),
-      core.listAccounts(),
-      core.getAuditLog(),
-      core.verifyAuditLog(),
-    ]);
-    setVaultId(summary.vaultId);
-    setKdfProfile(summary.defaultKdfProfile);
-    setCipherSuite(summary.defaultCipherSuite);
-    setRevokedCount(summary.revokedTokenCount);
-    setAccounts(list);
-    setAuditEntries(logs);
-    setAuditCheck(verify);
-  }, [core]);
+    try {
+      setInitError(null);
+      await core.init();
+      const [summary, list, logs, checkpoint, verify] = await Promise.all([
+        core.getVaultSummary(),
+        core.listAccounts(),
+        core.getAuditLog(),
+        core.getAuditCheckpoint(),
+        core.verifyAuditLog(anchors?.externalCheckpoint),
+      ]);
+      setVaultId(summary.vaultId);
+      setKdfProfile(summary.defaultKdfProfile);
+      setCipherSuite(summary.defaultCipherSuite);
+      setRevokedCount(summary.revokedTokenCount);
+      setAccounts(list);
+      setAuditEntries(logs);
+      setAuditCheck(verify);
+      if (verify.valid) {
+        persistExternalAnchorUpdate({
+          expectedRootFingerprint: summary.rootFingerprint,
+          minManifestVersion: summary.manifestVersion,
+          externalCheckpoint: checkpoint,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر تهيئة الخزنة المحلية أو التحقق من سلامتها.';
+      setInitError(msg);
+    }
+  }, [core, anchors?.externalCheckpoint, persistExternalAnchorUpdate]);
 
   useEffect(() => {
-    refreshVault().finally(() => setLoading(false));
+    setLoading(true);
+    refreshVault()
+      .catch((err) => {
+        setInitError(err instanceof Error ? err.message : 'تعذر تهيئة الخزنة المحلية.');
+      })
+      .finally(() => setLoading(false));
   }, [refreshVault]);
 
   const currentNav = NAV_ITEMS.find((n) => n.id === tab) ?? NAV_ITEMS[0];
@@ -231,6 +286,28 @@ export default function App() {
                 ))}
               </div>
             </div>
+          ) : initError ? (
+            <div className="rounded-lg border border-red-200 bg-red-50 p-6 space-y-4 max-w-2xl mx-auto">
+              <h2 className="text-base font-semibold text-red-900">تعذر فتح الخزنة المحلية أو فشل فحص السلامة</h2>
+              <p className="text-sm text-red-800 leading-relaxed">{initError}</p>
+              <p className="text-xs text-red-700">
+                توقف التطبيق عن العرض بوضع آمن (fail-closed) لتجنب العمل على بيانات غير موثقة أو تالفة. يمكنك إعادة المحاولة أو التحقق من التخزين المحلي للمتصفح.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoading(true);
+                  refreshVault()
+                    .catch((err) => {
+                      setInitError(err instanceof Error ? err.message : 'تعذر إعادة تهيئة الخزنة.');
+                    })
+                    .finally(() => setLoading(false));
+                }}
+                className="rounded-lg bg-red-800 px-4 py-2 text-xs font-semibold text-white hover:bg-red-900"
+              >
+                إعادة المحاولة بأمان
+              </button>
+            </div>
           ) : (
             <>
               {tab === 'overview' && (
@@ -275,7 +352,12 @@ export default function App() {
                 />
               )}
               {tab === 'backup' && (
-                <BackupView core={core} onVaultUpdated={refreshVault} notify={notify} />
+                <BackupView
+                  core={core}
+                  externalAnchors={anchors}
+                  onVaultUpdated={refreshVault}
+                  notify={notify}
+                />
               )}
               {tab === 'selftest' && <SelfTestView />}
               {tab === 'cli' && <CliView />}

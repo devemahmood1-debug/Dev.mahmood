@@ -48,7 +48,6 @@ export interface HisnCreateOptions {
 export type { VaultOperationOptions };
 
 export interface HisnPlatform {
-  readonly core: HisnCore;
   /** Identity Engine */
   readonly accounts: {
     register: (input: RegisterInput) => ReturnType<HisnCore['register']>;
@@ -125,8 +124,6 @@ export interface HisnPlatform {
       targetUsername: string,
       role: AccountRole,
     ) => ReturnType<HisnCore['setRole']>;
-    addPolicy: (policy: AbacPolicy) => void;
-    removePolicy: (policyId: string) => boolean;
     listPolicies: () => AbacPolicy[];
     persistPolicies: (
       ownerAuth: AuthorityCredentials,
@@ -135,6 +132,17 @@ export interface HisnPlatform {
   };
   /** Multi-Factor Authentication (TOTP RFC 6238) */
   readonly totp: {
+    beginEnrollment: (
+      username: string,
+      password: string,
+      existingTotp?: string,
+    ) => ReturnType<HisnCore['beginTotpEnrollment']>;
+    confirmEnrollment: (
+      username: string,
+      password: string,
+      confirmationCode: string,
+      existingTotp?: string,
+    ) => ReturnType<HisnCore['confirmTotpEnrollment']>;
     enable: (username: string, password: string, existingTotp?: string) => ReturnType<HisnCore['enableTotp']>;
     disable: (username: string, password: string, totpCode: string) => ReturnType<HisnCore['disableTotp']>;
   };
@@ -199,7 +207,12 @@ export interface HisnPlatform {
   };
   /** Backup Engine */
   readonly backup: {
-    export: (passphrase: string, profile?: KdfProfileId) => ReturnType<HisnCore['exportBackup']>;
+    export: (
+      passphrase: string,
+      profile?: KdfProfileId,
+      ownerAuth?: AuthorityCredentials,
+      options?: { allowWeakPassphrase?: boolean },
+    ) => ReturnType<HisnCore['exportBackup']>;
     import: (
       bundle: BackupBundle,
       passphrase: string,
@@ -245,7 +258,6 @@ export const Hisn = {
     await core.init();
 
     return {
-      core,
       accounts: {
         register: (input) => core.register(input),
         list: () => core.listAccounts(),
@@ -278,12 +290,14 @@ export const Hisn = {
             action: input.action,
           }),
         setRole: (ownerAuth, targetUsername, role) => core.setRole(ownerAuth, targetUsername, role),
-        addPolicy: (policy) => core.addPolicy(policy),
-        removePolicy: (policyId) => core.removePolicy(policyId),
-        listPolicies: () => core.policy.listPolicies(),
+        listPolicies: () => core.listPolicies(),
         persistPolicies: (ownerAuth, policies) => core.persistPolicies(ownerAuth, policies),
       },
       totp: {
+        beginEnrollment: (username, password, existingTotp) =>
+          core.beginTotpEnrollment(username, password, existingTotp),
+        confirmEnrollment: (username, password, confirmationCode, existingTotp) =>
+          core.confirmTotpEnrollment(username, password, confirmationCode, existingTotp),
         enable: (username, password, existingTotp) => core.enableTotp(username, password, existingTotp),
         disable: (username, password, totpCode) => core.disableTotp(username, password, totpCode),
       },
@@ -308,7 +322,8 @@ export const Hisn = {
           core.recoverAccount(username, recoveryKey, newPassword, allowWeak),
       },
       backup: {
-        export: (passphrase, profile) => core.exportBackup(passphrase, profile),
+        export: (passphrase, profile, ownerAuth, exportOpts) =>
+          core.exportBackup(passphrase, profile, ownerAuth, exportOpts),
         import: (bundle, passphrase, ownerAuth, optionsOrExternalCheckpoint) =>
           core.importBackup(bundle, passphrase, ownerAuth, optionsOrExternalCheckpoint),
       },

@@ -353,7 +353,7 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   data set --user <u> --key <name>            حفظ سر معزول (القيمة عبر --val-env أو --val-stdin)
   data get --user <u> [--key <name>] [--totp <6>]  قراءة سر واحد أو جميع أسرار الحساب المعزولة
   data del --user <u> --key <name>            حذف سر من خزنة الحساب
-  seal --to <u> --msg <text> [--out <file>]   ختم رسالة (X25519 + ML-KEM-1024)
+  seal --to <u> --msg <text> [--out <file>] [--seal-v1]   ختم رسالة (افتراضي v2: X25519 + ML-KEM-1024 + ربط السياق)
   unseal --user <u> --in <file> [--totp <6>]  فك ختم رسالة مشفّرة
   totp enable --user <u>                      تفعيل المصادقة الثنائية TOTP (RFC 6238)
   totp disable --user <u> --totp <6>          تعطيل المصادقة الثنائية (يتطلب الرمز الحالي)
@@ -361,7 +361,7 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   endorse --owner-user <o> --user <u>         توثيق مفاتيح عضو في المانيفست الموقّع
   passwd --user <u> [--totp <6>]              تغيير كلمة المرور (إعادة تغليف DEK)
   recover --user <u>                          استرداد الحساب (--recovery-key-env أو --recovery-key-stdin)
-  export --out <file>                         تصدير نسخة احتياطية مشفّرة
+  export --out <file> [--owner-user <o>]      تصدير نسخة احتياطية مشفّرة (الخزنة القائمة تتطلب المالك الجذري)
   import --in <file> [--owner-user <o>]       استيراد نسخة احتياطية (الخزنة القائمة تتطلب المالك الجذري)
   audit                                       فحص سلامة سلسلة التدقيق ونقطة التثبيت الموقّعة
   health                                      تقرير الصحة الأمنية للخزنة (خالي من الأسرار)
@@ -644,8 +644,8 @@ async function main(): Promise<void> {
       if (!to || msg === undefined) {
         throw new HisnError('INVALID_INPUT', 'يجب تحديد --to ورسالة عبر --msg-env أو --msg-stdin.');
       }
-      const sealV2 = flags['seal-v2'] === true;
-      const bundle = await core.sealForAccount(to, msg, sealV2 ? { version: 2 } : undefined);
+      const useV1 = flags['seal-v1'] === true;
+      const bundle = await core.sealForAccount(to, msg, useV1 ? { version: 1 } : { version: 2 });
       const outPath = strFlag(flags, 'out');
       if (outPath) {
         const resolved = await writeSafeFileAtomic(outPath, JSON.stringify(bundle, null, 2));
@@ -803,7 +803,10 @@ async function main(): Promise<void> {
         promptLabel: 'Backup passphrase: ',
         forbiddenRawFlag: 'password',
       });
-      const bundle = await core.exportBackup(passphrase, kdfProfile);
+      const ownerAuth = await getOptionalAuthority(flags);
+      const bundle = await core.exportBackup(passphrase, kdfProfile, ownerAuth, {
+        allowWeakPassphrase: flags['allow-weak'] === true,
+      });
       const resolved = await writeSafeFileAtomic(outPath, JSON.stringify(bundle, null, 2));
       printOut({ ok: true, exportedTo: resolved }, asJson);
       break;

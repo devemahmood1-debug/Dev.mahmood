@@ -21,6 +21,7 @@ jobs:
       - name: Checkout tag
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Node.js
@@ -35,6 +36,23 @@ jobs:
 
       - name: Install dependencies (frozen lockfile)
         run: bun install --frozen-lockfile
+
+      - name: Verify release tag is signed (owner-managed trust verification)
+        run: |
+          echo "::notice::Ensure repository rulesets enforce signed tags and trusted ALLOWED_SIGNERS/GPG keys before promoting draft releases to npm."
+          git cat-file -t "$GITHUB_REF_NAME" | grep -qx "tag" || {
+            echo "Release ref $GITHUB_REF_NAME must be an annotated, signed git tag." >&2
+            exit 1
+          }
+          if [ -n "${RELEASE_ALLOWED_SIGNERS:-}" ]; then
+            echo "$RELEASE_ALLOWED_SIGNERS" > /tmp/allowed_signers
+            git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=/tmp/allowed_signers tag -v "$GITHUB_REF_NAME"
+            rm -f /tmp/allowed_signers
+          else
+            git tag -v "$GITHUB_REF_NAME" || {
+              echo "::warning::git tag -v failed because no trusted GPG/SSH signer keyring is configured in CI yet (HISN-FINDING-030)."
+            }
+          fi
 
       - name: Verify tag matches package.json version
         run: |

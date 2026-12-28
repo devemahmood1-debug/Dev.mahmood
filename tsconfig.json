@@ -21,6 +21,9 @@
         "./*"
       ]
     },
+    "strict": true,
+    "noImplicitOverride": true,
+    "useUnknownInCatchVariables": true,
     "allowImportingTsExtensions": true,
     "noEmit": true
   },

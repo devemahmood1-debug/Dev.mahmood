@@ -420,13 +420,23 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
     }),
   );
 
-  // 15. Protected importBackup (rejects unauthenticated overwrite of populated vault)
+  // 15. Protected exportBackup & importBackup (rejects unauthenticated access on populated vault)
   results.push(
-    await runOne('backup-auth', 'منع استبدال خزنة قائمة عبر importBackup دون مصادقة المالك', 'النسخ الاحتياطي', async () => {
-      const bundle = await core.exportBackup('Backup#Passphrase!2026', 'interactive');
+    await runOne('backup-auth', 'منع تصدير واستبدال خزنة قائمة عبر exportBackup/importBackup دون مصادقة المالك', 'النسخ الاحتياطي', async () => {
+      const memBkp = new MemoryStorageAdapter();
+      const bkpCore = new HisnCore({ storage: memBkp, defaultKdfProfile: 'interactive' });
+      const bkpOwnerPw = 'Bkp0wner!Vault#2026';
+      const bkpMemPw = 'BkpMember!Vault#2026';
+      await bkpCore.register({ username: 'bkp_owner', password: bkpOwnerPw });
+      await bkpCore.register({ username: 'bkp_mem', password: bkpMemPw, role: 'member' });
+
+      const bundle = await bkpCore.exportBackup('Backup#Passphrase!2026', 'interactive', {
+        username: 'bkp_owner',
+        password: bkpOwnerPw,
+      });
       let blockedNoAuth = false;
       try {
-        await core.importBackup(bundle, 'Backup#Passphrase!2026');
+        await bkpCore.importBackup(bundle, 'Backup#Passphrase!2026');
       } catch (e) {
         blockedNoAuth = (e as HisnError).code === 'FORBIDDEN';
       }
@@ -434,7 +444,7 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
 
       let blockedMember = false;
       try {
-        await core.importBackup(bundle, 'Backup#Passphrase!2026', { username: 'bob', password: pwBob });
+        await bkpCore.importBackup(bundle, 'Backup#Passphrase!2026', { username: 'bkp_mem', password: bkpMemPw });
       } catch (e) {
         blockedMember = (e as HisnError).code === 'FORBIDDEN';
       }
@@ -445,8 +455,8 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         bundle,
         'Backup#Passphrase!2026',
       );
-      assert('alice' in restored.accounts && 'bob' in restored.accounts, 'لم تُستعد الحسابات');
-      return 'مُنع الاستبدال غير المصرح به ونجحت الاستعادة في خزنة فارغة.';
+      assert('bkp_owner' in restored.accounts && 'bkp_mem' in restored.accounts, 'لم تُستعد الحسابات');
+      return 'مُنع التصدير والاستبدال غير المصرح به ونجحت الاستعادة في خزنة فارغة.';
     }),
   );
 
@@ -808,7 +818,10 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
 
         // Attack B: malicious backup bundle with huge KDF memory
         await mem.write(original);
-        const bundle = await c.exportBackup('Backup#KdfGuard!2026', 'interactive');
+        const bundle = await c.exportBackup('Backup#KdfGuard!2026', 'interactive', {
+          username: 'tariq',
+          password: pw,
+        });
         const badBundle = JSON.parse(JSON.stringify(bundle));
         badBundle.kdf.m = 4_000_000;
         let backupRejected = false;
@@ -2037,13 +2050,22 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         await c.register({ username: 'tail_u', password: 'Ta1l!Anchor#Check2026' });
         const afterReg = await c.verifyAuditLog();
         assert(afterReg.valid && afterReg.unanchoredTailCount === 0, 'يجب أن يكون unanchoredTailCount=0 بعد حدث موقّع!');
-        await c.exportBackup('Backup!TailPass12', 'interactive');
+        await c.exportBackup('Backup!TailPass12', 'interactive', {
+          username: 'tail_u',
+          password: 'Ta1l!Anchor#Check2026',
+        });
+        const afterSignedExport = await c.verifyAuditLog();
+        assert(
+          afterSignedExport.valid && afterSignedExport.unanchoredTailCount === 0,
+          'تصدير النسخة الاحتياطية الموقّع من المالك يجب أن يبقى مثبّتاً!',
+        );
+        await c.sealForAccount('tail_u', 'unsigned-tail-msg');
         const afterUnsigned = await c.verifyAuditLog();
         assert(
           afterUnsigned.valid && afterUnsigned.unanchoredTailCount === 1 && afterUnsigned.latestCheckpointIndex !== null,
           'لم يُحسب الذيل غير المثبّت بعد checkpoint بدقة!',
         );
-        return 'نُقّحت كل أنماط التسمية وحُسب unanchoredTailCount=1 بعد حدث غير موقّع.';
+        return 'نُقّحت كل أنماط التسمية ووُقّع BACKUP_EXPORTED وحُسب unanchoredTailCount=1 بعد حدث غير موقّع.';
       },
     ),
   );

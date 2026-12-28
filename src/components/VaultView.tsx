@@ -6,7 +6,7 @@
 import { useState } from 'react';
 import { Trash2, Lock, Unlock } from 'lucide-react';
 import { HisnCore } from '../core/engine.ts';
-import { AccountSummary, SealedMessageBundle } from '../core/types.ts';
+import { AccountSummary, SealedMessageBundle, UnsealResult } from '../core/types.ts';
 
 interface VaultViewProps {
   core: HisnCore;
@@ -31,7 +31,7 @@ export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewP
   const [unsealUser, setUnsealUser] = useState(accounts[0]?.username ?? '');
   const [unsealPw, setUnsealPw] = useState('');
   const [unsealTotp, setUnsealTotp] = useState('');
-  const [unsealedResult, setUnsealedResult] = useState<string | null>(null);
+  const [unsealedResult, setUnsealedResult] = useState<UnsealResult | null>(null);
 
   const loadSecrets = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -101,10 +101,10 @@ export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewP
     setBusy(true);
     try {
       const parsed = JSON.parse(sealedJson) as SealedMessageBundle;
-      const text = await core.unsealMessage(unsealUser, unsealPw, parsed, unsealTotp || undefined);
-      setUnsealedResult(text);
+      const result = await core.unsealMessageWithMetadata(unsealUser, unsealPw, parsed, unsealTotp || undefined);
+      setUnsealedResult(result);
       await onVaultUpdated();
-      notify('ok', 'تم فك الختم الكمي بنجاح والتحقق من سلامة الرسالة.');
+      notify('ok', `تم فك الختم الكمي (${result.schema}) بنجاح والتحقق من سلامة الرسالة.`);
     } catch (err) {
       setUnsealedResult(null);
       notify('err', err instanceof Error ? err.message : 'فشل فك الختم (قد يكون الحساب خاطئاً أو النص معدلاً).');
@@ -324,7 +324,7 @@ export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewP
               rows={4}
               value={sealedJson}
               onChange={(e) => setSealedJson(e.target.value)}
-              placeholder='{"schema":"hisn-pq-sealed/v1", ...}'
+              placeholder='{"schema":"hisn-pq-sealed/v2", ...}'
               className="w-full rounded-lg border border-slate-300 p-2.5 font-mono text-xs focus:border-slate-900 focus:outline-none"
             />
             <button
@@ -336,9 +336,15 @@ export function VaultView({ core, accounts, onVaultUpdated, notify }: VaultViewP
               <span>فك الختم</span>
             </button>
             {unsealedResult !== null && (
-              <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">
-                <div className="text-xs font-semibold text-emerald-800 mb-1">النص الأصلي بعد فك التشفير:</div>
-                <div>{unsealedResult}</div>
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900 space-y-1.5">
+                <div className="text-xs font-semibold text-emerald-800">النص الأصلي بعد فك التشفير:</div>
+                <div>{unsealedResult.message}</div>
+                <div className="border-t border-emerald-200 pt-1.5 text-[11px] font-mono text-emerald-800" dir="ltr">
+                  schema: {unsealedResult.schema} · sender:{' '}
+                  {unsealedResult.senderVerified
+                    ? `verified (${unsealedResult.senderUsername ?? unsealedResult.senderId})`
+                    : 'anonymous / unauthenticated'}
+                </div>
               </div>
             )}
           </form>

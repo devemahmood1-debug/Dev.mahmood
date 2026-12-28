@@ -57,6 +57,52 @@ This document is the single authoritative entry point for independent auditors a
 
 ---
 
+## 3B. Comprehensive Audit Findings Mapping (`HISN-FINDING-001`–`037`)
+
+> Note: Commit `4c4582c15d3c1d8fed0a0ace07df5c2d4da5e5d7` and CI Run `52241210058` are recorded from the user's GitHub audit report. Because this workspace has no `.git` directory and runs offline, **no `1.0.0` bump, merge, or npm publish has been performed**. Every `Fixed & Verified` entry below is backed by a passing automated regression test in this workspace.
+
+| Finding ID | Status | Summary & Verification Evidence |
+| --- | --- | --- |
+| `HISN-FINDING-001` | **Fixed & Verified** | `PolicyConfigSnapshot` now mandates `signerId`, `ed25519Sig`, and `mlDsa87Sig` in TypeScript, `validateVaultStateSchema()`, and `verifyPolicyConfigInternal()`. Verified by `tests/adversarial.mjs` #32 (`policy-config-mandatory-hybrid-signature-regression`). |
+| `HISN-FINDING-002` | **Fixed & Verified** | Added `observedPolicyVaultIds` and `POLICY_CONFIG_UPDATED` audit-history detection so deleting `policyConfig` fails closed across restarts even when `requirePolicyConfig: false`. Verified by `tests/adversarial.mjs` #33. |
+| `HISN-FINDING-003` | **Fixed & Verified** | Made `HisnCore.policy` private, removed `core`/`permissions.addPolicy`/`permissions.removePolicy` from `HisnPlatform`, and blocked `addPolicy()`/`removePolicy()` with `FORBIDDEN` once a persisted `policyConfig` is loaded. Verified by `tests/adversarial.mjs` #34. |
+| `HISN-FINDING-004` | **Fixed & Verified** | `PolicyEngine.evaluate()` now sorts matching targeted allows by `id` and enforces deterministic, order-independent **owner-approval-wins** precedence. Verified by `tests/adversarial.mjs` #35. |
+| `HISN-FINDING-005` | **Fixed & Verified** | `exportBackup()` now requires verified root-owner `ownerAuth` on populated vaults and signs `BACKUP_EXPORTED` with `actingOwner.record.id` (updating `auditCheckpoint`). Updated CLI `export` & `BackupView.tsx`. Verified by `tests/adversarial.mjs` #36 & `selftest` #15/#45. |
+| `HISN-FINDING-006` | **Fixed & Verified** | `getStateSnapshot(ownerAuth?)` now strictly requires verified root-owner credentials on populated vaults and returns a deep clone. Verified by `tests/adversarial.mjs` #36. |
+| `HISN-FINDING-007` | **Fixed in Demo UI** | Added `src/lib/external-anchors.ts` persisting `expectedRootFingerprint`, monotonic `minManifestVersion`, and `externalCheckpoint` in `localStorage` separately from IndexedDB and wiring them into `HisnCore` and `BackupView.importBackup()`. **Caveat:** `localStorage` shares origin with IndexedDB; production hosts must store anchors outside the browser. |
+| `HISN-FINDING-008` | **Fixed & Verified** | `verifyToken()` now calls `assertPolicyConfigValid(state)` before evaluation and re-checks inside `withLock()` before consuming approval tokens. Verified by `tests/adversarial.mjs` #37. |
+| `HISN-FINDING-009` | **Fixed & Verified** | `verifyManifestInternal()` now rejects vaults where the root owner account record is missing. Verified by `tests/adversarial.mjs` #38. |
+| `HISN-FINDING-010` | **Fixed & Verified** | `validateVaultStateSchema()` now rejects duplicate `accounts[*].id` values and live-vs-`archivedPublicKeys` ID collisions. Verified by `tests/adversarial.mjs` #38. |
+| `HISN-FINDING-011` | **Fixed & Verified** | `persistPolicies()` uses an internal owner-only unlock option allowing the root owner to bootstrap or repair `policyConfig` under `requirePolicyConfig: true`. Verified by `tests/adversarial.mjs` #38. |
+| `HISN-FINDING-012` | **Fixed & Verified** | `HisnCore` constructor and `importBackup()` reject invalid `minManifestVersion` values (`0`, `-1`, `1.5`, `NaN`, `Infinity`, non-number) with `INVALID_INPUT`. Verified by `tests/adversarial.mjs` #39. |
+| `HISN-FINDING-013` | **Fixed & Verified** | Added two-step `beginTotpEnrollment()` + `confirmTotpEnrollment()` storing encrypted `pendingTotpSecret` without enabling MFA until a live 6-digit code verifies; fixed `verifyTotpCode(..., -1, nowMs)` arg order caught by regression test #40. Updated `AccountsView.tsx` & `sdk.ts`. Verified by `tests/adversarial.mjs` #40. |
+| `HISN-FINDING-014` | **Fixed & Verified** | `SessionEngine.issueToken()` rejects `NaN`, `Infinity`, `<= 0`, and non-number `ttlSeconds` with `INVALID_INPUT` before clamping. Verified by `tests/adversarial.mjs` #39. |
+| `HISN-FINDING-015` | **Fixed & Verified** | `exportBackup()` validates `KDF_PROFILES[profile]` and enforces `assessPassword(passphrase, 12)` unless `allowWeakPassphrase === true`; `BackupView.tsx` warns that `interactive` is for local demos only. Verified by `tests/adversarial.mjs` #36. |
+| `HISN-FINDING-016` | **Open — Limitation** | `IndexedDbStorageAdapter` still falls back to an in-tab mutex when `navigator.locks` is unavailable; documented in `docs/SECURITY_LIMITATIONS.md`. |
+| `HISN-FINDING-017` | **Fixed & Verified** | Migrated `verifyHybridSignatures()`, `verifySelfCertificate()`, `verifyManifestInternal()`, and `importBackup()` salt decoding to `strictBase64UrlToBytes()` inside `try/catch`. Verified by `tests/adversarial.mjs` #40 & `tests/vectors.mjs` #12. |
+| `HISN-FINDING-018` | **Fixed & Verified** | `sealForAccount()` and CLI `seal` now default to transcript-bound `hisn-pq-sealed/v2` (`{ version: 1 }` / `--seal-v1` retained for legacy compatibility). `VaultView.tsx` uses `unsealMessageWithMetadata()` to display schema and sender status. Verified by `tests/adversarial.mjs` #29. |
+| `HISN-FINDING-019` | **Open — Offline/Auditor** | Official NIST ACVP golden hex test vector files for `ML-KEM-1024` / `ML-DSA-87` are not bundled offline. |
+| `HISN-FINDING-020` | **Open — Limitation** | JS/V8 memory lifecycle (immutable `string` values, GC copies, JIT timing limits on `constantTimeEqual`) documented honestly in `docs/SECURITY_LIMITATIONS.md`. |
+| `HISN-FINDING-021` | **Open — Auditor Review** | Cross-process file-system TOCTOU and Windows NTFS/antivirus edge cases require independent review + live Windows CI confirmation. |
+| `HISN-FINDING-022` | **Open — Runtime Constraint** | `package.json` `"dev"` keeps `--host=0.0.0.0` for the AI Studio preview iframe; `"dev:local"` binds to `127.0.0.1` for local workstation development. |
+| `HISN-FINDING-023` | **Fixed & Verified** | Enabled `"strict": true`, `"noImplicitOverride": true`, and `"useUnknownInCatchVariables": true` in `tsconfig.json`. Verified by `tsc --noEmit` passing with 0 errors. |
+| `HISN-FINDING-024` | **Fixed in Code** | `App.tsx` catches `refreshVault()` initialization failures and renders an Arabic fail-closed error panel with a safe retry button. |
+| `HISN-FINDING-025` | **Partially Fixed** | Added `<meta name="referrer" content="no-referrer" />` in `index.html`. `frame-ancestors 'none'`, `X-Content-Type-Options`, and `HSTS` are intentionally NOT set on the AI Studio preview server (iframe constraint) and are documented for production HTTP hosts in `docs/SECURITY_LIMITATIONS.md`. |
+| `HISN-FINDING-026` | **Fixed in UI** | Removed live 6-digit `computeTotpCode()` preview from `AccountsView.tsx` and switched to explicit two-step confirmation before showing TOTP enabled. |
+| `HISN-FINDING-027` | **Open — Owner Action** | Pinning GitHub Actions (`uses:`) to full 40-char commit SHAs requires online lookup; cannot be fabricated offline. |
+| `HISN-FINDING-028` | **Synced in Workspace; CI Re-run Pending** | Workspace `bun.lock` matches `package.json` cleanly (`esbuild` absent from direct deps, present only transitively under `tsx@4.23.16`) and `bun install --frozen-lockfile --dry-run` exits `0` on Bun `1.4.5`. Remote GitHub CI Run `52241210058` requires syncing changes and re-running Actions. |
+| `HISN-FINDING-029` | **Open — Owner Action** | GitHub branch protection, required status checks, and rulesets cannot be configured without repository admin access. |
+| `HISN-FINDING-030` | **Open — Owner Action** | Updated `.github/workflows/release.yml` with `fetch-depth: 0` and an annotated/signed tag verification step (`RELEASE_ALLOWED_SIGNERS` / `git tag -v`); owner must configure trusted signers & enforce signed tags on GitHub. |
+| `HISN-FINDING-031` | **Improved & Verified** | Expanded `scripts/verify-supply-chain.mjs` secret scan across 89 repository text files with additional token/key patterns (explicitly noted as defense-in-depth, not a replacement for Gitleaks/TruffleHog + git-history scanning). |
+| `HISN-FINDING-032` | **Fixed & Verified** | Fixed scoped npm CycloneDX 1.5 PURLs (`pkg:npm/%40noble/hashes@2.5.1`) and added complete `dependencies` adjacency graph (`bom-ref` + `dependsOn[]`). Verified via `node scripts/verify-supply-chain.mjs --sbom /tmp/hisn-sbom.json`. |
+| `HISN-FINDING-033` | **Open — Platform Constraint** | `metadata.json` keeps `MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API` per AI Studio runtime rules; HISN library code makes zero LLM/network calls. |
+| `HISN-FINDING-034` | **Open — External** | Independent third-party cryptography & application security audit has not yet been performed. |
+| `HISN-FINDING-035` | **Open — CI/E2E** | Real multi-browser E2E (Chrome, Firefox, Safari) for `IndexedDbStorageAdapter` + Web Locks contention is pending. |
+| `HISN-FINDING-036` | **Improved & Verified** | Upgraded `scripts/coverage.mjs` to report nested V8 line (`92.8%`), function (`86.6%`), and V8 block-range (`75.5%`) coverage with explicit note distinguishing block ranges from AST conditional-edge coverage. |
+| `HISN-FINDING-037` | **Open — Manual Validation** | Live Termux (Android) manual validation is pending. |
+
+---
+
 ## 4. Key Questions for an Independent Auditor
 
 1. **Hybrid KEM Combiner (`hisn-pq-sealed/v1` → `v2`):** Evaluate migration timeline and exact transcript binding (e.g. X-Wing / IETF hybrid KEM combiner draft) relative to `@noble/post-quantum` API stability.

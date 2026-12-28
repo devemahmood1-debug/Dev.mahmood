@@ -78,6 +78,8 @@ export interface AccountPrivatePayload {
     x25519SecretKey: string;
     mlKem1024SecretKey: string;
     totpSecret: string | null;
+    /** Pending TOTP secret awaiting live 6-digit confirmation before activation */
+    pendingTotpSecret?: string | null;
     /** Authoritative replay-protection counter encrypted inside payload */
     totpLastStepUsed: number;
     /** Optional map of enrolled trusted device IDs -> Ed25519 public key (base64url) */
@@ -211,9 +213,9 @@ export interface PolicyConfigSnapshot {
     hash: string;
     updatedAt: string;
     policies: AbacPolicy[];
-    signerId?: string;
-    ed25519Sig?: string;
-    mlDsa87Sig?: string;
+    signerId: string;
+    ed25519Sig: string;
+    mlDsa87Sig: string;
 }
 export interface AccountSummary {
     id: string;

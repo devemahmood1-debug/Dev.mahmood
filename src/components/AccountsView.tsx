@@ -6,7 +6,7 @@
 import { useMemo, useState } from 'react';
 import { Copy, Check, KeyRound, ShieldCheck, ShieldOff } from 'lucide-react';
 import { HisnCore } from '../core/engine.ts';
-import { KDF_PROFILES, assessPassword, computeTotpCode } from '../core/crypto.ts';
+import { KDF_PROFILES, assessPassword } from '../core/crypto.ts';
 import {
   AccountRole,
   AccountSummary,
@@ -72,6 +72,7 @@ export function AccountsView({
   const [mgTotp, setMgTotp] = useState('');
   const [mgRecKey, setMgRecKey] = useState('');
   const [totpSetup, setTotpSetup] = useState<{ secret: string; otpAuthUri: string; username: string } | null>(null);
+  const [totpConfirmCode, setTotpConfirmCode] = useState('');
   const [roleTarget, setRoleTarget] = useState('');
   const [roleValue, setRoleValue] = useState<AccountRole>('admin');
   const [ownerAuthUser, setOwnerAuthUser] = useState('');
@@ -210,12 +211,33 @@ export function AccountsView({
   const handleEnableTotp = async () => {
     setBusy(true);
     try {
-      const res = await core.enableTotp(mgUser, mgOldPw, mgTotp || undefined);
+      const res = await core.beginTotpEnrollment(mgUser, mgOldPw, mgTotp || undefined);
       setTotpSetup({ ...res, username: mgUser });
-      await onVaultUpdated();
-      notify('ok', 'تم تفعيل المصادقة الثنائية TOTP وتشفير السر داخل خزنة الحساب.');
+      setTotpConfirmCode('');
+      notify('ok', 'تم توليد سر TOTP مؤقت. أضفه إلى تطبيق المصادقة ثم أدخل رمزاً حيّاً من 6 أرقام لتفعيل الحماية.');
     } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'تعذر تفعيل TOTP.');
+      notify('err', err instanceof Error ? err.message : 'تعذر بدء تفعيل TOTP.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmTotp = async () => {
+    if (!totpSetup) return;
+    setBusy(true);
+    try {
+      await core.confirmTotpEnrollment(
+        totpSetup.username,
+        mgOldPw,
+        totpConfirmCode.trim(),
+        mgTotp || undefined,
+      );
+      setTotpSetup(null);
+      setTotpConfirmCode('');
+      await onVaultUpdated();
+      notify('ok', 'تم التحقق من الرمز وتفعيل المصادقة الثنائية TOTP بنجاح (أُبطلت الجلسات السابقة).');
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'رمز التأكيد غير صحيح — لم يتم تفعيل TOTP بعد.');
     } finally {
       setBusy(false);
     }
@@ -262,10 +284,6 @@ export function AccountsView({
     setCopiedRec(true);
     setTimeout(() => setCopiedRec(false), 1800);
   };
-
-  const liveTotpPreview = totpSetup
-    ? computeTotpCode(totpSetup.secret, Math.floor(Date.now() / 30_000))
-    : null;
 
   return (
     <div className="space-y-6">
@@ -677,14 +695,35 @@ export function AccountsView({
                 </button>
               </div>
               {totpSetup && (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-xs">
-                  <div className="font-semibold text-slate-900">سر TOTP للحساب @{totpSetup.username}:</div>
-                  <code dir="ltr" className="block font-mono text-slate-800 break-all">
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 space-y-2.5 text-xs">
+                  <div className="font-semibold text-amber-900">
+                    الخطوة 2 من 2 — تأكيد TOTP للحساب @{totpSetup.username} (غير مفعّل بعد)
+                  </div>
+                  <div className="text-amber-800">أضف المفتاح التالي إلى تطبيق المصادقة الخاص بك ثم أدخل الرمز المكوّن من 6 أرقام لتفعيل الحماية:</div>
+                  <code dir="ltr" className="block font-mono text-slate-900 bg-white border border-amber-200 rounded px-2.5 py-1.5 break-all select-all">
                     {totpSetup.secret}
                   </code>
-                  <div className="text-slate-600">
-                    الرمز الحالي للتجربة:{' '}
-                    <span className="font-mono font-semibold text-emerald-700 tabular-nums">{liveTotpPreview}</span>
+                  <div className="text-[11px] font-mono text-slate-600 break-all" dir="ltr">
+                    {totpSetup.otpAuthUri}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <input
+                      type="text"
+                      dir="ltr"
+                      maxLength={6}
+                      value={totpConfirmCode}
+                      onChange={(e) => setTotpConfirmCode(e.target.value)}
+                      placeholder="رمز التأكيد (6 أرقام)"
+                      className="w-40 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-mono tracking-widest focus:border-slate-900 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || totpConfirmCode.trim().length !== 6 || !mgOldPw}
+                      onClick={handleConfirmTotp}
+                      className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      تأكيد وتفعيل TOTP
+                    </button>
                   </div>
                 </div>
               )}

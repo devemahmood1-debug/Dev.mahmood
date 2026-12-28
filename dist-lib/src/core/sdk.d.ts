@@ -25,7 +25,6 @@ export interface HisnCreateOptions {
 }
 export type { VaultOperationOptions };
 export interface HisnPlatform {
-    readonly core: HisnCore;
     /** Identity Engine */
     readonly accounts: {
         register: (input: RegisterInput) => ReturnType<HisnCore['register']>;
@@ -65,13 +64,13 @@ export interface HisnPlatform {
             action?: string;
         }) => Promise<AccessDecision>;
         setRole: (ownerAuth: AuthorityCredentials, targetUsername: string, role: AccountRole) => ReturnType<HisnCore['setRole']>;
-        addPolicy: (policy: AbacPolicy) => void;
-        removePolicy: (policyId: string) => boolean;
         listPolicies: () => AbacPolicy[];
         persistPolicies: (ownerAuth: AuthorityCredentials, policies?: readonly AbacPolicy[]) => Promise<PolicyConfigSnapshot>;
     };
     /** Multi-Factor Authentication (TOTP RFC 6238) */
     readonly totp: {
+        beginEnrollment: (username: string, password: string, existingTotp?: string) => ReturnType<HisnCore['beginTotpEnrollment']>;
+        confirmEnrollment: (username: string, password: string, confirmationCode: string, existingTotp?: string) => ReturnType<HisnCore['confirmTotpEnrollment']>;
         enable: (username: string, password: string, existingTotp?: string) => ReturnType<HisnCore['enableTotp']>;
         disable: (username: string, password: string, totpCode: string) => ReturnType<HisnCore['disableTotp']>;
     };
@@ -94,7 +93,9 @@ export interface HisnPlatform {
     };
     /** Backup Engine */
     readonly backup: {
-        export: (passphrase: string, profile?: KdfProfileId) => ReturnType<HisnCore['exportBackup']>;
+        export: (passphrase: string, profile?: KdfProfileId, ownerAuth?: AuthorityCredentials, options?: {
+            allowWeakPassphrase?: boolean;
+        }) => ReturnType<HisnCore['exportBackup']>;
         import: (bundle: BackupBundle, passphrase: string, ownerAuth?: AuthorityCredentials, optionsOrExternalCheckpoint?: SignedAuditCheckpoint | BackupImportOptions) => ReturnType<HisnCore['importBackup']>;
     };
     /** Audit Engine */

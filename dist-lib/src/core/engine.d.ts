@@ -5,7 +5,7 @@
 import { AccountRole, AccountSummary, AuditEntry, AuditVerificationResult, BackupBundle, BackupImportOptions, CipherSuiteId, DeviceChallenge, KdfProfileId, LoginResult, OwnerApprovalToken, Permission, PolicyConfigSnapshot, RegisterResult, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter, UnsealResult, VaultIntegrityResult, VaultState, VerifiedSession } from './types.ts';
 import { AuditExportReport } from './audit/audit-engine.ts';
 import { ChallengeStore, DeviceProof } from './authentication/session-engine.ts';
-import { AbacPolicy, AccessDecision, PolicyEngine } from './authorization/policy-engine.ts';
+import { AbacPolicy, AccessDecision } from './authorization/policy-engine.ts';
 import { SecurityHealthReport } from './health.ts';
 export interface HisnCoreOptions {
     storage: StorageAdapter;
@@ -81,7 +81,8 @@ export declare class HisnCore {
     private readonly minManifestVersion;
     private readonly requirePolicyConfig;
     private loadedPolicyFingerprint;
-    readonly policy: PolicyEngine;
+    private readonly observedPolicyVaultIds;
+    private readonly policy;
     private readonly permissionEngine;
     private readonly sessionEngine;
     private readonly totpEngine;
@@ -172,11 +173,17 @@ export declare class HisnCore {
         resource?: string;
         action?: string;
     }): Promise<AccessDecision>;
+    listPolicies(): AbacPolicy[];
+    /**
+     * Stages an ABAC policy ONLY before a signed `policyConfig` has been persisted.
+     * Once a signed `policyConfig` exists, mutations require root-owner-authenticated `persistPolicies()`.
+     */
     addPolicy(policy: AbacPolicy): void;
     removePolicy(policyId: string): boolean;
     /**
      * Persists the active (or provided) ABAC policy set inside the vault state with a
-     * monotonic version, canonical SHA-512 hash, and hybrid root-owner signature.
+     * monotonic version, canonical SHA-512 hash, and MANDATORY hybrid root-owner signature.
+     * Also serves as the authenticated bootstrap/repair path when `requirePolicyConfig: true`.
      * Logs a signed `POLICY_CONFIG_UPDATED` audit entry and updates the audit checkpoint.
      */
     persistPolicies(ownerAuth: AuthorityCredentials, policies?: readonly AbacPolicy[]): Promise<PolicyConfigSnapshot>;
@@ -230,10 +237,11 @@ export declare class HisnCore {
     simulateAuditTamper(): Promise<AuditVerificationResult>;
     exportAuditReport(externalCheckpoint?: SignedAuditCheckpoint): Promise<AuditExportReport | null>;
     /**
-     * @deprecated Prefer `getDiagnostics()`, `getSecurityHealthReport()`, or `simulateAuditTamper()`
-     * so sensitive key-wrap metadata is never exposed to UI components.
+     * @deprecated Prefer `getDiagnostics()`, `getSecurityHealthReport()`, or `simulateAuditTamper()`.
+     * On populated vaults, strictly requires verified root-owner credentials to prevent leaking
+     * account key-wrap metadata to unauthenticated callers.
      */
-    getStateSnapshot(): Promise<VaultState>;
+    getStateSnapshot(ownerAuth?: AuthorityCredentials): Promise<VaultState>;
     getAuditLog(): Promise<AuditEntry[]>;
     getAuditCheckpoint(): Promise<SignedAuditCheckpoint | null>;
     /**
@@ -256,6 +264,21 @@ export declare class HisnCore {
     }): Promise<SealedMessageBundle>;
     unsealMessageWithMetadata(username: string, password: string, bundle: SealedMessageBundle, totpCode?: string, options?: VaultOperationOptions): Promise<UnsealResult>;
     unsealMessage(username: string, password: string, bundle: SealedMessageBundle, totpCode?: string, options?: VaultOperationOptions): Promise<string>;
+    /**
+     * Two-step TOTP enrollment (Step 1): generates and stores a pending encrypted secret
+     * without enabling MFA yet, preventing lockouts if the user never saves it to an authenticator app.
+     */
+    beginTotpEnrollment(username: string, password: string, currentTotpCode?: string): Promise<{
+        secret: string;
+        otpAuthUri: string;
+    }>;
+    /**
+     * Two-step TOTP enrollment (Step 2): verifies a live 6-digit code against the encrypted
+     * pending secret before activating TOTP and invalidating prior password-only sessions.
+     */
+    confirmTotpEnrollment(username: string, password: string, confirmationCode: string, currentTotpCode?: string): Promise<{
+        totpEnabled: true;
+    }>;
     enableTotp(username: string, password: string, currentTotpCode?: string): Promise<{
         secret: string;
         otpAuthUri: string;
@@ -272,7 +295,9 @@ export declare class HisnCore {
     deleteAccount(username: string, password: string, totpCode?: string, ownerAuth?: AuthorityCredentials): Promise<{
         manifestVersion: number | null;
     }>;
-    exportBackup(passphrase: string, profile?: KdfProfileId): Promise<BackupBundle>;
+    exportBackup(passphrase: string, profile?: KdfProfileId, ownerAuth?: AuthorityCredentials, options?: {
+        allowWeakPassphrase?: boolean;
+    }): Promise<BackupBundle>;
     importBackup(bundle: BackupBundle, passphrase: string, ownerAuth?: AuthorityCredentials, optionsOrExternalCheckpoint?: SignedAuditCheckpoint | BackupImportOptions): Promise<VaultState>;
     /**
      * CRITICAL FIX #1:

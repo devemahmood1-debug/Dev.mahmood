@@ -21,10 +21,25 @@ const FORBIDDEN_PACK_PATTERNS = [/^\.env/i, /^\.hisn-vault/i, /\.pem$/i, /\.key$
 const SECRET_PATTERNS = [
   { name: 'AWS Access Key', regex: /\bAKIA[0-9A-Z]{16}\b/g },
   { name: 'GitHub Token', regex: /\bgh[pousr]_[A-Za-z0-9_]{36,}\b/g },
+  { name: 'GitHub Fine-Grained Token', regex: /\bgithub_pat_[A-Za-z0-9_]{22,}\b/g },
   { name: 'Google API Key', regex: /\bAIza[0-9A-Za-z\-_]{35}\b/g },
   { name: 'Slack Token', regex: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g },
-  { name: 'PEM Private Key Body', regex: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----\r?\n[A-Za-z0-9+/=]{20,}/g },
+  { name: 'npm Automation/Access Token', regex: /\bnpm_[A-Za-z0-9]{36}\b/g },
+  { name: 'Cloudflare API Token', regex: /\bcf_[A-Za-z0-9_-]{32,}\b/g },
+  { name: 'GCP Service Account Key JSON', regex: /"type"\s*:\s*"service_account"[\s\S]{0,400}"private_key"\s*:\s*"-----BEGIN PRIVATE KEY-----/g },
+  { name: 'PEM Private Key Body', regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----\r?\n[A-Za-z0-9+/=]{20,}/g },
 ];
+
+const EXCLUDED_SCAN_DIRS = new Set(['node_modules', 'dist', 'dist-lib', '.git', '.hisn-vault']);
+const BINARY_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.pdf', '.woff', '.woff2', '.ttf', '.wasm', '.tgz', '.zip']);
+
+function formatNpmPurl(name, version) {
+  const safeName = String(name ?? 'unknown');
+  const encoded = safeName.startsWith('@')
+    ? `%40${encodeURIComponent(safeName.slice(1).split('/')[0])}/${encodeURIComponent(safeName.split('/').slice(1).join('/'))}`
+    : encodeURIComponent(safeName);
+  return `pkg:npm/${encoded}@${encodeURIComponent(String(version ?? ''))}`;
+}
 
 async function walk(dir) {
   const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -106,11 +121,18 @@ try {
   failures.push('dist-lib directory missing — run npm run build:lib first.');
 }
 
-// 3. Recursive DIRECT + TRANSITIVE runtime dependency license audit + CycloneDX 1.5 SBOM
-const rootRequire = createRequire(import.meta.url);
-const visited = new Set();
+// 3. Recursive DIRECT + TRANSITIVE runtime dependency license audit + CycloneDX 1.5 SBOM with full dependency graph
+const rootBomRef = formatNpmPurl(pkg.name, pkg.version);
+const visited = new Map(); // name@version -> bomRef
+const resolvedByParent = new Map(); // parentBomRef -> Set<childBomRef>
+resolvedByParent.set(rootBomRef, new Set());
 const components = [];
-const queue = Object.keys(pkg.dependencies ?? {}).map((name) => ({ name, fromPath: path.resolve('package.json'), direct: true }));
+const queue = Object.keys(pkg.dependencies ?? {}).map((name) => ({
+  name,
+  fromPath: path.resolve('package.json'),
+  parentRef: rootBomRef,
+  direct: true,
+}));
 
 while (queue.length > 0) {
   const item = queue.shift();
@@ -135,9 +157,19 @@ while (queue.length > 0) {
     failures.push(`Unable to parse package.json for dependency: ${item.name}`);
     continue;
   }
-  const key = `${depPkg.name ?? item.name}@${depPkg.version ?? 'unknown'}`;
+  const depName = depPkg.name ?? item.name;
+  const depVersion = depPkg.version ?? 'unknown';
+  const key = `${depName}@${depVersion}`;
+  const purl = formatNpmPurl(depName, depVersion);
+
+  if (!resolvedByParent.has(item.parentRef)) {
+    resolvedByParent.set(item.parentRef, new Set());
+  }
+  resolvedByParent.get(item.parentRef).add(purl);
+
   if (visited.has(key)) continue;
-  visited.add(key);
+  visited.set(key, purl);
+  if (!resolvedByParent.has(purl)) resolvedByParent.set(purl, new Set());
 
   const lic = typeof depPkg.license === 'string' ? depPkg.license : 'UNKNOWN';
   if (!ALLOWED_LICENSES.has(lic)) {
@@ -145,30 +177,49 @@ while (queue.length > 0) {
   }
   components.push({
     type: 'library',
-    name: depPkg.name ?? item.name,
-    version: depPkg.version ?? 'unknown',
-    scope: item.direct ? 'required' : 'required',
-    purl: `pkg:npm/${encodeURIComponent(depPkg.name ?? item.name)}@${depPkg.version ?? ''}`,
+    'bom-ref': purl,
+    name: depName,
+    version: depVersion,
+    scope: 'required',
+    purl,
     licenses: [{ license: { id: lic } }],
     properties: [{ name: 'hisn:dependencyDepth', value: item.direct ? 'direct' : 'transitive' }],
   });
 
   for (const child of Object.keys(depPkg.dependencies ?? {})) {
-    queue.push({ name: child, fromPath: depPkgPath, direct: false });
+    queue.push({ name: child, fromPath: depPkgPath, parentRef: purl, direct: false });
   }
 }
-void rootRequire;
 
-// 4. Static secret scan across source/tests/scripts/examples
-const scanRoots = ['src', 'cli.ts', 'tests', 'scripts', 'examples'];
-const scanFiles = [];
-for (const r of scanRoots) {
-  const st = await fs.stat(r).catch(() => null);
-  if (!st) continue;
-  if (st.isDirectory()) scanFiles.push(...(await walk(r)));
-  else if (st.isFile()) scanFiles.push(r);
+const dependencyGraph = [...resolvedByParent.entries()]
+  .sort((a, b) => a[0].localeCompare(b[0]))
+  .map(([ref, children]) => ({
+    ref,
+    dependsOn: [...children].sort(),
+  }));
+
+// 4. Static secret scan across repository text files (excluding generated/vendor dirs & binaries).
+// NOTE: Regex scanning is defense-in-depth only and is NOT a substitute for Gitleaks/TruffleHog + full git-history scanning.
+async function walkRepoForScan(dir) {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  const files = [];
+  for (const e of entries) {
+    if (EXCLUDED_SCAN_DIRS.has(e.name)) continue;
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      files.push(...(await walkRepoForScan(full)));
+    } else if (e.isFile()) {
+      const ext = path.extname(e.name).toLowerCase();
+      if (BINARY_EXTENSIONS.has(ext) || e.name === 'bun.lock' || e.name === 'package-lock.json') continue;
+      files.push(full);
+    }
+  }
+  return files;
 }
+const scanFiles = await walkRepoForScan('.');
 for (const f of scanFiles) {
+  const st = await fs.stat(f).catch(() => null);
+  if (!st || st.size > 2 * 1024 * 1024) continue;
   const content = await fs.readFile(f, 'utf8');
   for (const pat of SECRET_PATTERNS) {
     pat.regex.lastIndex = 0;
@@ -197,16 +248,19 @@ if (sbomOut) {
     metadata: {
       component: {
         type: 'library',
+        'bom-ref': rootBomRef,
         name: pkg.name,
         version: pkg.version,
+        purl: rootBomRef,
         licenses: [{ license: { id: pkg.license ?? 'UNKNOWN' } }],
       },
     },
     components,
+    dependencies: dependencyGraph,
   };
   await fs.mkdir(path.dirname(path.resolve(sbomOut)), { recursive: true });
   await fs.writeFile(sbomOut, JSON.stringify(sbom, null, 2) + '\n', 'utf8');
-  console.log(`SBOM written: ${sbomOut} (${components.length} direct+transitive runtime dependencies)`);
+  console.log(`SBOM written: ${sbomOut} (${components.length} direct+transitive runtime dependencies, ${dependencyGraph.length} dependency graph nodes)`);
 }
 
 if (failures.length > 0) {

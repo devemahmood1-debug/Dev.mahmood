@@ -60,7 +60,7 @@ export declare class PolicyEngine {
     removePolicy(policyId: string): boolean;
     listPolicies(): AbacPolicy[];
     replacePolicies(policies: readonly AbacPolicy[]): void;
-    exportPolicySnapshot(version: number, updatedAt?: string): PolicyConfigSnapshot;
+    exportPolicySnapshot(version: number, updatedAt?: string): Omit<PolicyConfigSnapshot, 'signerId' | 'ed25519Sig' | 'mlDsa87Sig'>;
     clearPolicies(): void;
     evaluate(request: AccessRequest): AccessDecision;
 }

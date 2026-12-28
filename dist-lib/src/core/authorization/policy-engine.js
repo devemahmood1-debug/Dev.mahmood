@@ -259,9 +259,16 @@ export class PolicyEngine {
             };
         }
         // Step 2: Scoped ABAC Allow Policies (prevents RBAC fallback when ABAC constrains the target!)
-        const targetedAllows = activePolicies.filter((p) => p.effect === 'allow' && matchesPolicyTarget(p, request));
+        // Evaluation is strictly deterministic and order-independent:
+        // - Policies are sorted by `id` before matching.
+        // - Among all matching allow policies that satisfy their constraints, ANY rule with
+        //   `requireOwnerApproval === true` takes precedence over rules without approval
+        //   so a broad allow rule can NEVER bypass a more specific approval requirement.
+        const targetedAllows = activePolicies
+            .filter((p) => p.effect === 'allow' && matchesPolicyTarget(p, request))
+            .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
         if (targetedAllows.length > 0) {
-            let satisfied = null;
+            const satisfiedAllows = [];
             let firstFailureReason = '';
             let firstFailurePolicyId = null;
             for (const policy of targetedAllows) {
@@ -281,10 +288,9 @@ export class PolicyEngine {
                     }
                     continue;
                 }
-                satisfied = policy;
-                break;
+                satisfiedAllows.push(policy);
             }
-            if (!satisfied) {
+            if (satisfiedAllows.length === 0) {
                 return {
                     status: 'DENY',
                     allowed: false,
@@ -294,16 +300,19 @@ export class PolicyEngine {
                     effectSource: 'abac-constraint-failed',
                 };
             }
-            if (satisfied.requireOwnerApproval) {
+            // Owner-approval-wins precedence (independent of insertion/storage order)
+            const approvalPolicy = satisfiedAllows.find((p) => p.requireOwnerApproval === true);
+            if (approvalPolicy) {
                 return {
                     status: 'PENDING_OWNER_APPROVAL',
                     allowed: false,
-                    reason: `العملية معلّقة وتتطلب موافقة موقّعة من المالك الجذري بموجب السياسة (${satisfied.id}).`,
-                    matchedPolicyId: satisfied.id,
+                    reason: `العملية معلّقة وتتطلب موافقة موقّعة من المالك الجذري بموجب السياسة (${approvalPolicy.id}).`,
+                    matchedPolicyId: approvalPolicy.id,
                     requiresOwnerApproval: true,
                     effectSource: 'owner-approval-required',
                 };
             }
+            const satisfied = satisfiedAllows[0];
             return {
                 status: 'ALLOW',
                 allowed: true,

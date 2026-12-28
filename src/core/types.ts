@@ -109,6 +109,8 @@ export interface AccountPrivatePayload {
   x25519SecretKey: string; // base64url (32 bytes)
   mlKem1024SecretKey: string; // base64url (3168 bytes)
   totpSecret: string | null; // base32 — sole authoritative 2FA gate
+  /** Pending TOTP secret awaiting live 6-digit confirmation before activation */
+  pendingTotpSecret?: string | null;
   /** Authoritative replay-protection counter encrypted inside payload */
   totpLastStepUsed: number;
   /** Optional map of enrolled trusted device IDs -> Ed25519 public key (base64url) */
@@ -274,9 +276,9 @@ export interface PolicyConfigSnapshot {
   hash: string; // base64url SHA-512 of canonical sorted policies
   updatedAt: string;
   policies: AbacPolicy[];
-  signerId?: string;
-  ed25519Sig?: string;
-  mlDsa87Sig?: string;
+  signerId: string;
+  ed25519Sig: string;
+  mlDsa87Sig: string;
 }
 
 export interface AccountSummary {

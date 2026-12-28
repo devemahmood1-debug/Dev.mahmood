@@ -296,7 +296,11 @@ export class SessionEngine {
     }
     issueToken(state, record, payload, options) {
         const nowSec = Math.floor(Date.now() / 1000);
-        const safeTtl = Math.min(Math.max(60, Math.floor(options?.ttlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS)), 86400 * 7);
+        const rawTtl = options?.ttlSeconds ?? DEFAULT_TOKEN_TTL_SECONDS;
+        if (typeof rawTtl !== 'number' || !Number.isFinite(rawTtl) || rawTtl <= 0) {
+            throw new HisnError('INVALID_INPUT', 'مدة صلاحية رمز الجلسة (ttlSeconds) غير صالحة (يجب أن تكون عدداً موجباً ومحدوداً).');
+        }
+        const safeTtl = Math.min(Math.max(60, Math.floor(rawTtl)), 86400 * 7);
         const mfa = Boolean(options?.mfaVerified);
         const claims = {
             v: 1,
@@ -340,7 +344,12 @@ export class SessionEngine {
     }
     verifyHybridSignatures(bodyB64, edSigB64, pqSigB64, record) {
         const signingInput = utf8ToBytes(`hisn1.${bodyB64}`);
-        const verified = hybridVerify(signingInput, base64UrlToBytes(edSigB64), base64UrlToBytes(pqSigB64), base64UrlToBytes(record.publicKeys.ed25519), base64UrlToBytes(record.publicKeys.mlDsa87));
-        return verified.ed25519 && verified.mlDsa87;
+        try {
+            const verified = hybridVerify(signingInput, strictBase64UrlToBytes(edSigB64), strictBase64UrlToBytes(pqSigB64), strictBase64UrlToBytes(record.publicKeys.ed25519), strictBase64UrlToBytes(record.publicKeys.mlDsa87));
+            return verified.ed25519 && verified.mlDsa87;
+        }
+        catch {
+            return false;
+        }
     }
 }

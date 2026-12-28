@@ -22,6 +22,7 @@ const {
   HisnError,
   MemoryStorageAdapter,
   PolicyEngine,
+  computePolicyConfigHash,
   validateVaultStateSchema,
   validateSessionClaims,
   validateBackupBundleSchema,
@@ -959,7 +960,7 @@ try {
     const bkpPw = 'Backup!Pass#2026';
     await core.register({ username: 'bkp_owner', password: pw });
     await core.setSecret('bkp_owner', pw, 'snap', 'v1');
-    const bundle = await core.exportBackup(bkpPw, 'interactive');
+    const bundle = await core.exportBackup(bkpPw, 'interactive', { username: 'bkp_owner', password: pw });
     await core.setSecret('bkp_owner', pw, 'snap', 'v2');
 
     // Run importBackup concurrently with read & integrity check — lock must serialize without corruption
@@ -1134,7 +1135,7 @@ try {
     const memberPw = 'M3mber!BkpNeg#2026';
     await core.register({ username: 'neg_member', password: memberPw, role: 'member' });
     await core.setSecret('neg_owner', ownerPw, 'k', 'v1');
-    const oldBackup = await core.exportBackup(bkpPw, 'interactive');
+    const oldBackup = await core.exportBackup(bkpPw, 'interactive', { username: 'neg_owner', password: ownerPw });
     await core.setSecret('neg_owner', ownerPw, 'k', 'v2');
 
     // (a) Wrong backup passphrase
@@ -1338,7 +1339,7 @@ try {
     const bkpPw = 'ExCp!Backup#2026';
     await core.register({ username: 'excp_owner', password: pw });
     await core.setSecret('excp_owner', pw, 's', 'v1');
-    const oldBackup = await core.exportBackup(bkpPw, 'interactive');
+    const oldBackup = await core.exportBackup(bkpPw, 'interactive', { username: 'excp_owner', password: pw });
 
     // Advance vault state & capture external checkpoint
     await core.setSecret('excp_owner', pw, 's', 'v2');
@@ -1450,9 +1451,17 @@ try {
     assert.equal(lastUnsigned.actorId, null);
     const unsealedAnon = await core.unsealMessageWithMetadata('seal_bob', bPw, unsigned);
     assert.equal(unsealedAnon.message, 'anon-msg');
-    assert.equal(unsealedAnon.schema, 'hisn-pq-sealed/v1');
+    assert.equal(unsealedAnon.schema, 'hisn-pq-sealed/v2');
     assert.equal(unsealedAnon.senderVerified, false);
     assert.equal(unsealedAnon.senderId, null);
+
+    // Explicit legacy v1 compatibility opt-out still works cleanly
+    const legacyV1 = await core.sealForAccount('seal_bob', 'legacy-v1-msg', { version: 1 });
+    assert.equal(legacyV1.schema, 'hisn-pq-sealed/v1');
+    const unsealedV1 = await core.unsealMessageWithMetadata('seal_bob', bPw, legacyV1);
+    assert.equal(unsealedV1.message, 'legacy-v1-msg');
+    assert.equal(unsealedV1.schema, 'hisn-pq-sealed/v1');
+    assert.equal(unsealedV1.senderVerified, false);
 
     // Signed v2 seal authenticates sender via hybrid Ed25519 + ML-DSA-87 signature
     const signed = await core.sealForAccount('seal_bob', 'auth-msg', {
@@ -1634,6 +1643,304 @@ try {
       { HISN_MSG: 'x' },
     );
     assert.notEqual(rBadWrite.code, 0, 'CLI must reject write to symlink');
+  });
+
+  // 32. HISN-FINDING-001: Stripping policyConfig signatures with recomputed valid SHA-512 hash MUST be rejected
+  await check('policy-config-mandatory-hybrid-signature-regression', async () => {
+    const mem = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+    const pw = 'P0lSig!Owner#2026';
+    await core.register({ username: 'polsig_owner', password: pw });
+    await core.persistPolicies({ username: 'polsig_owner', password: pw }, [
+      {
+        id: 'allow-read-alpha',
+        effect: 'allow',
+        roles: ['owner'],
+        permissions: ['vault:read'],
+        resources: ['secret:alpha'],
+      },
+    ]);
+    const validState = await mem.read();
+    const unsignedSnap = JSON.parse(JSON.stringify(validState));
+    delete unsignedSnap.policyConfig.signerId;
+    delete unsignedSnap.policyConfig.ed25519Sig;
+    delete unsignedSnap.policyConfig.mlDsa87Sig;
+    unsignedSnap.policyConfig.hash = computePolicyConfigHash(unsignedSnap.policyConfig.policies);
+
+    assert.throws(
+      () => validateVaultStateSchema(unsignedSnap),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    const readOnlyTampered = {
+      read: async () => unsignedSnap,
+      write: async () => { throw new Error('unexpected write'); },
+      clear: async () => undefined,
+      withLock: (fn) => fn(),
+    };
+    const tamperedCore = new HisnCore({ storage: readOnlyTampered, defaultKdfProfile: 'interactive' });
+    const integrity = await tamperedCore.verifyVaultIntegrity();
+    assert.equal(integrity.valid, false);
+  });
+
+  // 33. HISN-FINDING-002: Deleting policyConfig after it was persisted fails closed even with requirePolicyConfig: false
+  await check('policy-config-deletion-rollback-fail-closed-regression', async () => {
+    const mem = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive', requirePolicyConfig: false });
+    const pw = 'P0lDel!Owner#2026';
+    await core.register({ username: 'poldel_owner', password: pw });
+    await core.persistPolicies({ username: 'poldel_owner', password: pw }, [
+      { id: 'deny-secret', effect: 'deny', roles: ['member'], resources: ['secret:top'] },
+    ]);
+    const orig = JSON.parse(JSON.stringify(await mem.read()));
+    const stripped = JSON.parse(JSON.stringify(orig));
+    delete stripped.policyConfig;
+    assert.ok(stripped.auditLog.some((e) => e.type === 'POLICY_CONFIG_UPDATED'));
+
+    const readOnlyStripped = {
+      read: async () => stripped,
+      write: async () => { throw new Error('unexpected write'); },
+      clear: async () => undefined,
+      withLock: (fn) => fn(),
+    };
+    const restarted = new HisnCore({ storage: readOnlyStripped, defaultKdfProfile: 'interactive', requirePolicyConfig: false });
+    const integrity = await restarted.verifyVaultIntegrity();
+    assert.equal(integrity.valid, false);
+    await assert.rejects(
+      () => restarted.getSecret('poldel_owner', pw, 'top'),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+  });
+
+  // 34. HISN-FINDING-003: HisnPlatform hides core/addPolicy/removePolicy; HisnCore blocks mutation after policy load
+  await check('policy-mutation-surface-locked-down-regression', async () => {
+    const hisn = await Hisn.create({ storage: new MemoryStorageAdapter(), security: { kdf: 'interactive' } });
+    assert.equal('core' in hisn, false);
+    assert.equal('addPolicy' in hisn.permissions, false);
+    assert.equal('removePolicy' in hisn.permissions, false);
+
+    const mem = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+    const pw = 'P0lLock!Owner#2026';
+    const mpw = 'P0lLock!Member#2026';
+    await core.register({ username: 'pollock_owner', password: pw });
+    await core.register({ username: 'pollock_mem', password: mpw, role: 'member' });
+    await core.persistPolicies({ username: 'pollock_owner', password: pw }, [
+      { id: 'base-allow', effect: 'allow', roles: ['member'], permissions: ['vault:read'], resources: ['secret:pub'] },
+    ]);
+    assert.throws(
+      () => core.addPolicy({ id: 'sneaky', effect: 'allow', roles: ['member'], resources: ['secret:*'] }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+    assert.throws(
+      () => core.removePolicy('base-allow'),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+    await assert.rejects(
+      () => core.persistPolicies({ username: 'pollock_mem', password: mpw }, []),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+  });
+
+  // 35. HISN-FINDING-004: Order-independent owner-approval-wins precedence in PolicyEngine
+  await check('policy-order-independent-owner-approval-wins-regression', async () => {
+    const broad = {
+      id: 'z-broad-allow',
+      effect: 'allow',
+      roles: ['member'],
+      permissions: ['vault:read'],
+      resources: ['secret:*'],
+    };
+    const strict = {
+      id: 'a-strict-approval',
+      effect: 'allow',
+      roles: ['member'],
+      permissions: ['vault:read'],
+      resources: ['secret:prod'],
+      requireOwnerApproval: true,
+    };
+    const ctx = {
+      accountId: '11111111-1111-4111-8111-111111111111',
+      username: 'aprv_mem',
+      role: 'member',
+      permission: 'vault:read',
+      resource: 'secret:prod',
+      mfaAuthenticated: true,
+    };
+
+    const pe1 = new PolicyEngine();
+    pe1.addPolicy(broad);
+    pe1.addPolicy(strict);
+    const pe2 = new PolicyEngine();
+    pe2.addPolicy(strict);
+    pe2.addPolicy(broad);
+    assert.equal(pe1.evaluate(ctx).status, 'PENDING_OWNER_APPROVAL');
+    assert.equal(pe2.evaluate(ctx).status, 'PENDING_OWNER_APPROVAL');
+
+    // Also verify when persisted and loaded in a fresh HisnCore instance
+    const mem = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+    const opw = 'Aprv!Owner#2026';
+    const mpw = 'Aprv!Member#2026';
+    await core.register({ username: 'aprv_owner', password: opw });
+    await core.register({ username: 'aprv_mem', password: mpw, role: 'member' });
+    await core.setSecret('aprv_mem', mpw, 'prod', 'top-secret');
+    await core.persistPolicies({ username: 'aprv_owner', password: opw }, [broad, strict]);
+
+    const restarted = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => restarted.getSecret('aprv_mem', mpw, 'prod'),
+      (err) => err instanceof HisnError && err.code === 'APPROVAL_REQUIRED',
+    );
+  });
+
+  // 36. HISN-FINDING-005, 006 & 015: exportBackup & getStateSnapshot require root owner + strong backup passphrase
+  await check('export-backup-and-state-snapshot-auth-regression', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const opw = 'Exp!Owner#2026';
+    const mpw = 'Exp!Member#2026';
+    await core.register({ username: 'exp_owner', password: opw });
+    await core.register({ username: 'exp_mem', password: mpw, role: 'member' });
+
+    await assert.rejects(() => core.exportBackup('Bkp!Strong#2026', 'interactive'), (e) => e.code === 'FORBIDDEN');
+    await assert.rejects(
+      () => core.exportBackup('Bkp!Strong#2026', 'interactive', { username: 'exp_mem', password: mpw }),
+      (e) => e.code === 'FORBIDDEN',
+    );
+    await assert.rejects(
+      () => core.exportBackup('short', 'interactive', { username: 'exp_owner', password: opw }),
+      (e) => e.code === 'WEAK_PASSWORD',
+    );
+    await assert.rejects(() => core.getStateSnapshot(), (e) => e.code === 'FORBIDDEN');
+    await assert.rejects(
+      () => core.getStateSnapshot({ username: 'exp_mem', password: mpw }),
+      (e) => e.code === 'FORBIDDEN',
+    );
+
+    const snap = await core.getStateSnapshot({ username: 'exp_owner', password: opw });
+    assert.ok(snap.vaultId);
+    const bundle = await core.exportBackup('Bkp!Strong#2026', 'interactive', { username: 'exp_owner', password: opw });
+    assert.equal(bundle.schema, 'hisn-backup/v3');
+    const lastLog = (await core.getAuditLog()).at(-1);
+    assert.equal(lastLog.type, 'BACKUP_EXPORTED');
+    assert.ok(lastLog.actorId && lastLog.ed25519Sig && lastLog.mlDsa87Sig);
+  });
+
+  // 37. HISN-FINDING-008: verifyToken syncs newly persisted deny policy from a second HisnCore instance
+  await check('verify-token-cross-instance-policy-sync-regression', async () => {
+    const mem = new MemoryStorageAdapter();
+    const coreA = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+    const coreB = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+    const opw = 'Sync!Owner#2026';
+    const mpw = 'Sync!Member#2026';
+    await coreA.register({ username: 'sync_owner', password: opw });
+    const memReg = await coreA.register({ username: 'sync_mem', password: mpw, role: 'member' });
+
+    // Before deny policy, token passes vault:read on coreB
+    await coreB.verifyToken(memReg.sessionToken, 'vault:read');
+
+    // coreA persists a deny policy for member vault:read
+    await coreA.persistPolicies({ username: 'sync_owner', password: opw }, [
+      { id: 'deny-member-read', effect: 'deny', roles: ['member'], permissions: ['vault:read'] },
+    ]);
+
+    // coreB must sync policyConfig and reject the token!
+    await assert.rejects(
+      () => coreB.verifyToken(memReg.sessionToken, 'vault:read'),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+  });
+
+  // 38. HISN-FINDING-009, 010 & 011: missing root owner record, duplicate/archived ID collisions, requirePolicyConfig bootstrap
+  await check('manifest-root-id-uniqueness-and-policy-bootstrap-regression', async () => {
+    const mem = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive', requirePolicyConfig: true });
+    const opw = 'Boot!Owner#2026';
+    await core.register({ username: 'boot_owner', password: opw });
+
+    // Under requirePolicyConfig: true, owner can bootstrap first policyConfig via persistPolicies()
+    const snap = await core.persistPolicies({ username: 'boot_owner', password: opw }, [
+      { id: 'owner-all', effect: 'allow', roles: ['owner'], permissions: ['vault:read', 'vault:write'] },
+    ]);
+    assert.equal(snap.version, 1);
+    assert.equal((await core.verifyVaultIntegrity()).valid, true);
+
+    // Deleting root owner account record MUST fail manifest integrity check
+    const orig = JSON.parse(JSON.stringify(await mem.read()));
+    const missingRoot = JSON.parse(JSON.stringify(orig));
+    delete missingRoot.accounts.boot_owner;
+    const missingRootCore = new HisnCore({
+      storage: { read: async () => missingRoot, write: async () => undefined, clear: async () => undefined, withLock: (fn) => fn() },
+      defaultKdfProfile: 'interactive',
+    });
+    assert.equal((await missingRootCore.verifyVaultIntegrity()).valid, false);
+
+    // Duplicate account IDs across two usernames MUST fail schema validation
+    const dupId = JSON.parse(JSON.stringify(orig));
+    const cloneAcc = JSON.parse(JSON.stringify(dupId.accounts.boot_owner));
+    cloneAcc.username = 'second_alias';
+    dupId.accounts.second_alias = cloneAcc;
+    assert.throws(() => validateVaultStateSchema(dupId), (e) => e instanceof HisnError && e.code === 'CRYPTO_INTEGRITY');
+
+    // Live account ID colliding with archivedPublicKeys MUST fail schema validation
+    const archCollision = JSON.parse(JSON.stringify(orig));
+    archCollision.archivedPublicKeys = {
+      [orig.accounts.boot_owner.id]: {
+        username: 'boot_owner',
+        archivedAt: new Date().toISOString(),
+        publicKeys: orig.accounts.boot_owner.publicKeys,
+      },
+    };
+    assert.throws(() => validateVaultStateSchema(archCollision), (e) => e instanceof HisnError && e.code === 'CRYPTO_INTEGRITY');
+  });
+
+  // 39. HISN-FINDING-012 & 014: Strict minManifestVersion and ttlSeconds validation
+  await check('invalid-min-manifest-version-and-ttl-rejected-regression', async () => {
+    for (const badVer of [0, -1, 1.5, NaN, Infinity, '2']) {
+      assert.throws(
+        () => new HisnCore({ storage: new MemoryStorageAdapter(), minManifestVersion: badVer }),
+        (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+      );
+    }
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const pw = 'Ttl!Owner#2026';
+    await core.register({ username: 'ttl_owner', password: pw });
+    for (const badTtl of [0, -10, NaN, Infinity, '60']) {
+      await assert.rejects(
+        () => core.login({ username: 'ttl_owner', password: pw, ttlSeconds: badTtl }),
+        (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+      );
+    }
+  });
+
+  // 40. HISN-FINDING-013 & 017: Two-step TOTP enrollment & strict Base64URL rejection
+  await check('two-step-totp-enrollment-and-strict-base64url-regression', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const pw = 'Totp2!Owner#2026';
+    await core.register({ username: 'totp2_owner', password: pw });
+
+    const pending = await core.beginTotpEnrollment('totp2_owner', pw);
+    assert.ok(pending.secret && pending.otpAuthUri);
+    // Before confirmation, TOTP must remain DISABLED
+    const beforeSummary = (await core.listAccounts()).find((a) => a.username === 'totp2_owner');
+    assert.equal(beforeSummary.totpEnabled, false);
+
+    // Wrong confirmation code MUST fail and keep TOTP disabled
+    await assert.rejects(
+      () => core.confirmTotpEnrollment('totp2_owner', pw, '000000'),
+      (err) => err instanceof HisnError,
+    );
+    const stillDisabled = (await core.listAccounts()).find((a) => a.username === 'totp2_owner');
+    assert.equal(stillDisabled.totpEnabled, false);
+
+    // Valid live code activates TOTP
+    const validCode = computeTotpCode(pending.secret, Math.floor(Date.now() / 30_000));
+    await core.confirmTotpEnrollment('totp2_owner', pw, validCode);
+    const enabledSummary = (await core.listAccounts()).find((a) => a.username === 'totp2_owner');
+    assert.equal(enabledSummary.totpEnabled, true);
+
+    // Non-canonical Base64URL (with padding or whitespace) rejected by strictBase64UrlToBytes
+    assert.throws(() => strictBase64UrlToBytes('YWJj='), (err) => err instanceof HisnError);
+    assert.throws(() => strictBase64UrlToBytes('YWJj\n'), (err) => err instanceof HisnError);
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);

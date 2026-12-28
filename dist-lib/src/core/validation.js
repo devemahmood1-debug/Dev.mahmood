@@ -132,6 +132,7 @@ const ACCOUNT_PAYLOAD_KEYS = new Set([
     'x25519SecretKey',
     'mlKem1024SecretKey',
     'totpSecret',
+    'pendingTotpSecret',
     'totpLastStepUsed',
     'trustedDevices',
     'secrets',
@@ -292,6 +293,14 @@ export function validateAccountPrivatePayloadSchema(raw, expected) {
             raw.totpSecret.length > 128 ||
             !BASE32_SECRET_PATTERN.test(raw.totpSecret))) {
         throw new HisnError('CRYPTO_INTEGRITY', 'سر TOTP داخل الحمولة المشفّرة غير صالح.');
+    }
+    if (raw.pendingTotpSecret !== undefined &&
+        raw.pendingTotpSecret !== null &&
+        (typeof raw.pendingTotpSecret !== 'string' ||
+            raw.pendingTotpSecret.length < 16 ||
+            raw.pendingTotpSecret.length > 128 ||
+            !BASE32_SECRET_PATTERN.test(raw.pendingTotpSecret))) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'سر TOTP المعلّق داخل الحمولة المشفّرة غير صالح.');
     }
     if (typeof raw.totpLastStepUsed !== 'number' ||
         !Number.isSafeInteger(raw.totpLastStepUsed) ||
@@ -472,6 +481,7 @@ export function validateVaultStateSchema(raw) {
     if (accountEntries.length > MAX_ACCOUNTS_COUNT) {
         throw new HisnError('CRYPTO_INTEGRITY', 'عدد الحسابات يتجاوز الحد المسموح.');
     }
+    const seenAccountIds = new Set();
     for (const [key, acc] of accountEntries) {
         if (FORBIDDEN_PROTO_KEYS.has(key) || !USERNAME_PATTERN.test(key)) {
             throw new HisnError('CRYPTO_INTEGRITY', `مفتاح حساب غير صالح في الخزنة: ${key}`);
@@ -483,6 +493,10 @@ export function validateVaultStateSchema(raw) {
         if (typeof acc.id !== 'string' || !UUID_V4_PATTERN.test(acc.id)) {
             throw new HisnError('CRYPTO_INTEGRITY', `معرّف الحساب (@${key}) غير صالح.`);
         }
+        if (seenAccountIds.has(acc.id)) {
+            throw new HisnError('CRYPTO_INTEGRITY', `معرّف الحساب (${acc.id}) مكرر داخل الخزنة.`);
+        }
+        seenAccountIds.add(acc.id);
         if (acc.username !== key) {
             throw new HisnError('CRYPTO_INTEGRITY', `عدم تطابق مفتاح الحساب مع username (@${key}).`);
         }
@@ -682,19 +696,11 @@ export function validateVaultStateSchema(raw) {
             }
             seenIds.add(validated.id);
         }
-        const hasEd = pc.ed25519Sig !== undefined;
-        const hasPq = pc.mlDsa87Sig !== undefined;
-        const hasSigner = pc.signerId !== undefined;
-        if (hasEd !== hasPq || hasEd !== hasSigner) {
-            throw new HisnError('CRYPTO_INTEGRITY', 'توقيع إعدادات سياسات ABAC غير مكتمل.');
+        if (typeof pc.signerId !== 'string' || !UUID_V4_PATTERN.test(pc.signerId)) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'معرّف موقّع policyConfig إلزامي ويجب أن يكون UUID v4 صالحاً.');
         }
-        if (hasEd) {
-            if (typeof pc.signerId !== 'string' || !UUID_V4_PATTERN.test(pc.signerId)) {
-                throw new HisnError('CRYPTO_INTEGRITY', 'معرّف موقّع policyConfig غير صالح.');
-            }
-            assertBase64UrlLength(pc.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature, 'policyConfig.ed25519Sig');
-            assertBase64UrlLength(pc.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature, 'policyConfig.mlDsa87Sig');
-        }
+        assertBase64UrlLength(pc.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature, 'policyConfig.ed25519Sig');
+        assertBase64UrlLength(pc.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature, 'policyConfig.mlDsa87Sig');
     }
     if (!isPlainObject(raw.archivedPublicKeys)) {
         throw new HisnError('CRYPTO_INTEGRITY', 'أرشيف المفاتيح العامة تالف.');
@@ -702,6 +708,9 @@ export function validateVaultStateSchema(raw) {
     for (const [id, keys] of Object.entries(raw.archivedPublicKeys)) {
         if (FORBIDDEN_PROTO_KEYS.has(id) || !UUID_V4_PATTERN.test(id) || !isPlainObject(keys)) {
             throw new HisnError('CRYPTO_INTEGRITY', 'عنصر غير صالح في أرشيف المفاتيح العامة.');
+        }
+        if (seenAccountIds.has(id)) {
+            throw new HisnError('CRYPTO_INTEGRITY', `تعارض معرّف حساب نشط مع أرشيف المفاتيح المحذوفة: ${id}`);
         }
         assertStrictKeys(keys, ARCHIVED_KEY_KEYS, `archivedPublicKeys.${id}`);
         assertBase64UrlLength(keys.ed25519, CRYPTO_KEY_LENGTHS.ed25519Public, 'archived Ed25519');
