@@ -1296,15 +1296,14 @@ try {
     await core.register({ username: 'pol_member', password: memPw, role: 'member' });
     await core.setSecret('pol_member', memPw, 'restricted', 'top-secret');
 
-    // Deny member reading secret:restricted and persist policy signed by root owner
-    core.addPolicy({
+    // Persist policy only through root-owner authentication on an initialized vault.
+    const snap = await core.persistPolicies({ username: 'pol_owner', password: pw }, [{
       id: 'deny-restricted',
       effect: 'deny',
       roles: ['member'],
       permissions: ['vault:read'],
       resources: ['secret:restricted'],
-    });
-    const snap = await core.persistPolicies({ username: 'pol_owner', password: pw });
+    }]);
     assert.equal(snap.version, 1);
     assert.ok(snap.hash && snap.ed25519Sig && snap.mlDsa87Sig);
 
@@ -1349,6 +1348,43 @@ try {
     await noPolCore.register({ username: 'nopol_owner', password: pw });
     const noPolIntegrity = await noPolCore.verifyVaultIntegrity();
     assert.equal(noPolIntegrity.valid, false);
+  });
+
+  // 25a. Bootstrap policy staging is permitted only before any vault state exists.
+  await check('policy-bootstrap-only-before-vault-initialization', async () => {
+    const storage = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    const ownerPassword = 'Boot!Owner#2026Pass';
+    const stagedPolicy = {
+      id: 'bootstrap-deny-restricted',
+      effect: 'deny',
+      roles: ['member'],
+      permissions: ['vault:read'],
+      resources: ['secret:restricted'],
+    };
+
+    // Fresh storage: staging is allowed before initialization.
+    await core.addPolicy(stagedPolicy);
+    await core.register({ username: 'boot_owner', password: ownerPassword });
+    const snapshot = await core.persistPolicies({ username: 'boot_owner', password: ownerPassword });
+    assert.equal(snapshot.policies.length, 1);
+    assert.equal(snapshot.policies[0].id, stagedPolicy.id);
+
+    // Existing legacy vault without policyConfig: bootstrap injection must be rejected.
+    const legacyStorage = new MemoryStorageAdapter();
+    const legacyCore = new HisnCore({ storage: legacyStorage, defaultKdfProfile: 'interactive' });
+    await legacyCore.register({ username: 'legacy_owner', password: ownerPassword });
+    const reopened = new HisnCore({ storage: legacyStorage, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => reopened.addPolicy({ ...stagedPolicy, id: 'unauthorized-allow', effect: 'allow' }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
+    // SDK bootstrap options must not inject policies into an existing vault either.
+    await assert.rejects(
+      () => Hisn.create({ storage: legacyStorage, policies: [{ ...stagedPolicy, id: 'sdk-injection', effect: 'allow' }] }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
   });
 
   // 26. Backup externalCheckpoint, rootPin & minManifestVersion rollback protection
@@ -1757,11 +1793,11 @@ try {
     await core.persistPolicies({ username: 'pollock_owner', password: pw }, [
       { id: 'base-allow', effect: 'allow', roles: ['member'], permissions: ['vault:read'], resources: ['secret:pub'] },
     ]);
-    assert.throws(
+    await assert.rejects(
       () => core.addPolicy({ id: 'sneaky', effect: 'allow', roles: ['member'], resources: ['secret:*'] }),
       (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
     );
-    assert.throws(
+    await assert.rejects(
       () => core.removePolicy('base-allow'),
       (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
     );
