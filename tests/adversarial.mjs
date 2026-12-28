@@ -2318,7 +2318,8 @@ try {
     await core.persistPolicies({ username: 'va_owner', password: pwA }, [
       { id: 'va-deny-write', effect: 'deny', permissions: ['vault:write'], resources: ['secret:restricted'] },
     ]);
-    assert.equal(core.listPolicies().length, 1);
+    const tokenA = (await core.login({ username: 'va_owner', password: pwA })).sessionToken;
+    assert.equal((await core.listPolicies(tokenA)).length, 1);
 
     // Export a separate Vault B WITHOUT policyConfig
     const memB = new MemoryStorageAdapter();
@@ -2332,12 +2333,13 @@ try {
       () => core.importBackup(backupNoPolicy, 'Wrong!Pass#2026', { username: 'va_owner', password: pwA }),
       (err) => err instanceof HisnError,
     );
-    assert.equal(core.listPolicies().length, 1);
-    assert.equal(core.listPolicies()[0].id, 'va-deny-write');
+    assert.equal((await core.listPolicies(tokenA)).length, 1);
+    assert.equal((await core.listPolicies(tokenA))[0].id, 'va-deny-write');
 
     // Successful import of Vault B (without policyConfig) MUST clear Vault A's in-memory policies!
     await core.importBackup(backupNoPolicy, bkpPw, { username: 'va_owner', password: pwA });
-    assert.equal(core.listPolicies().length, 0, 'Importing vault without policyConfig MUST clear old policies');
+    const tokenB = (await core.login({ username: 'vb_owner', password: pwB })).sessionToken;
+    assert.equal((await core.listPolicies(tokenB)).length, 0, 'Importing vault without policyConfig MUST clear old policies');
     await core.setSecret('vb_owner', pwB, 'restricted', 'allowed-in-vb');
     assert.equal(await core.getSecret('vb_owner', pwB, 'restricted'), 'allowed-in-vb');
 
@@ -2345,9 +2347,9 @@ try {
     await core.persistPolicies({ username: 'vb_owner', password: pwB }, [
       { id: 'vb-deny-all', effect: 'deny', permissions: ['vault:write'], resources: ['secret:restricted'] },
     ]);
-    assert.equal(core.listPolicies().length, 1);
+    assert.equal((await core.listPolicies(tokenB)).length, 1);
     await core.wipeVault({ username: 'vb_owner', password: pwB });
-    assert.equal(core.listPolicies().length, 0, 'wipeVault MUST clear in-memory policies');
+    assert.equal((await core.getDiagnostics()).policyCount, 0, 'wipeVault MUST clear in-memory policies');
 
     await core.register({ username: 'vc_owner', password: pwA });
     await core.setSecret('vc_owner', pwA, 'restricted', 'allowed-in-vc');
