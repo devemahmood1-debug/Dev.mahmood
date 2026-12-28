@@ -1470,7 +1470,7 @@ try {
     await tamperCore.init({ policies: [stagedPolicy] });
     const tamperedPending = await tamperStorage.read();
     assert.ok(tamperedPending?.policyBootstrap);
-    tamperedPending.policyBootstrap.hash = `A${tamperedPending.policyBootstrap.hash.slice(1)}`;
+    tamperedPending.policyBootstrap.hash = `${tamperedPending.policyBootstrap.hash[0] === 'A' ? 'B' : 'A'}${tamperedPending.policyBootstrap.hash.slice(1)}`;
     await assert.rejects(
       () => tamperStorage.write(tamperedPending),
       (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
