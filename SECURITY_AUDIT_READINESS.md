@@ -100,7 +100,7 @@ This document is the single authoritative entry point for independent auditors a
 | `HISN-FINDING-035` | **Open — CI/E2E** | Real multi-browser E2E (Chrome, Firefox, Safari) for `IndexedDbStorageAdapter` + Web Locks contention is pending. |
 | `HISN-FINDING-036` | **Improved & Verified** | Upgraded `scripts/coverage.mjs` to report nested V8 line (`92.8%`), function (`86.6%`), and V8 block-range (`75.5%`) coverage with explicit note distinguishing block ranges from AST conditional-edge coverage. |
 | `HISN-FINDING-037` | **Open — Manual Validation** | Live Termux (Android) manual validation is pending. |
-| `HISN-FINDING-038` | **Implemented — CI Verification Pending** | Closed ABAC policy injection through bootstrap and unauthenticated policy inspection. Initial policies are validated and applied atomically with empty-vault creation under the storage lock; existing and legacy vaults require owner-authenticated `persistPolicies()`. Policy listing requires a verified session with `audit:read`. Adversarial regression coverage added; remote CI pending. |
+| `HISN-FINDING-038` | **Implemented — CI Verification Pending** | Closed ABAC policy injection through bootstrap and unauthenticated policy inspection. Initial policies are validated and staged in memory atomically with empty-vault creation under the storage lock; they become durable only after root-owner-authenticated `persistPolicies()` signs and stores the snapshot. Existing and legacy vaults require the same owner-authenticated path. Policy listing requires a verified session with `audit:read`. Adversarial tests cover concurrent initialization, existing/legacy rejection, persistence across reload, and vault-switch isolation; remote CI pending. |
 
 ---
 
