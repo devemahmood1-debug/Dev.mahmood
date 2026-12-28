@@ -1661,24 +1661,39 @@ export class HisnCore {
    * Stages an ABAC policy ONLY before a signed `policyConfig` has been persisted.
    * Once a signed `policyConfig` exists, mutations require root-owner-authenticated `persistPolicies()`.
    */
-  addPolicy(policy: AbacPolicy): void {
-    if (this.loadedPolicyFingerprint !== null) {
-      throw new HisnError(
-        'FORBIDDEN',
-        'لا يمكن تعديل سياسات ABAC النشطة دون مصادقة المالك الجذري عبر persistPolicies().',
-      );
-    }
-    this.policy.addPolicy(policy);
+  /**
+   * Stages a policy only while the backing vault is truly uninitialized.
+   * Existing vaults (including legacy vaults without policyConfig) must use
+   * persistPolicies(), which authenticates the root owner and signs the snapshot.
+   */
+  async addPolicy(policy: AbacPolicy): Promise<void> {
+    await this.storage.withLock(async () => {
+      const state = await this.storage.read();
+      if (state !== null || this.loadedPolicyFingerprint !== null) {
+        throw new HisnError(
+          'FORBIDDEN',
+          'إضافة سياسة عبر مسار التهيئة مسموحة فقط قبل إنشاء الخزنة؛ استخدم persistPolicies() مع مصادقة المالك الجذري.',
+        );
+      }
+      this.policy.addPolicy(policy);
+    });
   }
 
-  removePolicy(policyId: string): boolean {
-    if (this.loadedPolicyFingerprint !== null) {
-      throw new HisnError(
-        'FORBIDDEN',
-        'لا يمكن حذف سياسات ABAC النشطة دون مصادقة المالك الجذري عبر persistPolicies().',
-      );
-    }
-    return this.policy.removePolicy(policyId);
+  /**
+   * Removes a staged bootstrap policy only before the vault is initialized.
+   * Persisted policies can be changed only through root-owner-authenticated persistPolicies().
+   */
+  async removePolicy(policyId: string): Promise<boolean> {
+    return this.storage.withLock(async () => {
+      const state = await this.storage.read();
+      if (state !== null || this.loadedPolicyFingerprint !== null) {
+        throw new HisnError(
+          'FORBIDDEN',
+          'حذف سياسة عبر مسار التهيئة مسموح فقط قبل إنشاء الخزنة؛ استخدم persistPolicies() مع مصادقة المالك الجذري.',
+        );
+      }
+      return this.policy.removePolicy(policyId);
+    });
   }
 
   /**
