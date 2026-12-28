@@ -1649,17 +1649,14 @@ export class HisnCore {
    */
   async listPoliciesAuthorized(sessionToken: string): Promise<AbacPolicy[]> {
     const state = await this.storage.read();
-    if (state) {
-      this.syncPersistedPoliciesIfPresent(state);
+    if (!state || (Object.keys(state.accounts).length === 0 && state.rootOwnerId === null)) {
+      throw new HisnError('FORBIDDEN', 'قراءة سياسات ABAC تتطلب خزنة مهيّأة وجلسة موثقة تملك audit:read.');
     }
+    this.syncPersistedPoliciesIfPresent(state);
     await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:policies');
     return this.policy.listPolicies();
   }
 
-  /**
-   * Stages an ABAC policy ONLY before a signed `policyConfig` has been persisted.
-   * Once a signed `policyConfig` exists, mutations require root-owner-authenticated `persistPolicies()`.
-   */
   /**
    * Stages a policy only while the backing vault is truly uninitialized.
    * Existing vaults (including legacy vaults without policyConfig) must use
