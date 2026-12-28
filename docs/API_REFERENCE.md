@@ -15,7 +15,17 @@
   - Cross-platform path helpers: `normalizeExtendedPathPrefix(filePath, platform?)`, `isPathWithinBase(base, candidate, platform?)`, `resolveNearestRealPath(targetPath, platform?)`.
 - **CLI (`hisn-auth`)**:
   - `init`, `register`, `login`, `verify`, `revoke`, `verify-vault`, `list`, `data set|get|del`, `seal`, `unseal`, `totp enable|disable`, `role set`, `endorse`, `passwd`, `recover`, `export`, `import`, `audit`, `health`, `selftest`.
-  - Strict validation: unknown `--kdf`, `--suite`, invalid `--ttl`, `--min-manifest-version`, prototype keys, and malformed JSON fail closed.
+  - Secret input flags: `--password-env`/`--password-stdin`, `--totp-env`/`--totp-stdin`, `--owner-totp-env`/`--owner-totp-stdin`, `--token-env`/`--token-stdin`, `--msg-env`/`--msg-stdin` (max one `*-stdin` per command; raw argv secret flags warn on stderr).
+  - Anti-rollback & sealed v2 flags: `--checkpoint <file>` on `verify-vault`, `import`, `audit`, `health`; `--seal-v2` on `seal`.
+  - Strict validation: unknown `--kdf`, `--suite`, invalid `--ttl`, `--min-manifest-version`, prototype keys, symlink/traversal paths (`resolveSafeFile`, `O_NOFOLLOW`, atomic `wx` `0o600` writes), and malformed JSON fail closed.
+- **New / Extended APIs (`0.4.0` remediation pass):**
+  - `HisnCore.persistPolicies(ownerAuth, policies?)` / `hisn.permissions.persistPolicies(...)` — root-owner-signed persisted `policyConfig` snapshot (monotonic `version`, canonical SHA-512 hash, hybrid sigs, signed `POLICY_CONFIG_UPDATED` audit event). Optional `requirePolicyConfig` option.
+  - `HisnCore.createAuditCheckpoint(signerAuth)` / `hisn.audit.createCheckpoint(...)` — explicitly signs and anchors the current audit log tail (`AUDIT_CHECKPOINT_CREATED`).
+  - `HisnCore.sealForAccount(recipient, msg, { version?, senderAuth? })` / `hisn.vault.sealFor(...)` — supports `hisn-pq-sealed/v1` (legacy) and transcript-bound `hisn-pq-sealed/v2` with optional hybrid sender auth. Unsigned seals record `actorId: null`.
+  - `HisnCore.unsealMessageWithMetadata(...)` / `hisn.vault.unsealWithMetadata(...)` — unseals both `v1` and `v2` bundles and returns sender verification metadata (fail-closed on tampered `v2` sender signatures).
+  - `HisnCore.importBackup(bundle, passphrase, ownerAuth?, optionsOrExternalCheckpoint?)` / `hisn.backup.import(...)` — accepts `SignedAuditCheckpoint` or `{ externalCheckpoint?, minManifestVersion?, expectedRootFingerprint? }` for anti-rollback enforcement before writing.
+  - `VaultIntegrityResult` exposes `anchored`, `latestCheckpointIndex`, `unanchoredTailCount`, and `warnings` (matching `health.audit` fields).
+  - `validateAccountPrivatePayloadSchema(raw, expected)` — validates decrypted payload fields, secret key lengths, TOTP format, and secret/device/note bounds.
 
 ## Testing Helpers (Do Not Use in Production)
 

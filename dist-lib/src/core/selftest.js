@@ -319,24 +319,35 @@ export async function runSecuritySelfTests() {
         const snap = await storage.read();
         assert(snap !== null, 'الخزنة فارغة');
         const original = JSON.parse(JSON.stringify(snap));
+        const makeTamperedCore = (tampered) => new HisnCore({
+            storage: {
+                read: async () => tampered,
+                write: async () => {
+                    throw new Error('unexpected write');
+                },
+                clear: async () => undefined,
+                withLock: async (fn) => fn(),
+            },
+        });
+        // Attack A: strip signature from a signed entry (blocked at write() AND detected on read/verify)
+        const signedIdx = snap.auditLog.findIndex((e) => e.expectSig && e.ed25519Sig);
+        assert(signedIdx >= 0, 'لا يوجد سجل موقّع');
+        delete snap.auditLog[signedIdx].ed25519Sig;
+        let writeBlocked = false;
         try {
-            // Attack A: strip signature from a signed entry
-            const signedIdx = snap.auditLog.findIndex((e) => e.expectSig && e.ed25519Sig);
-            assert(signedIdx >= 0, 'لا يوجد سجل موقّع');
-            delete snap.auditLog[signedIdx].ed25519Sig;
             await storage.write(snap);
-            const stripCheck = await core.verifyAuditLog(externalCp);
-            assert(!stripCheck.valid, 'لم يُكتشف حذف التوقيع!');
-            // Attack B: truncate tail entry covered by checkpoint
-            const trunc = JSON.parse(JSON.stringify(original));
-            trunc.auditLog.pop();
-            await storage.write(trunc);
-            const truncCheck = await core.verifyAuditLog(externalCp);
-            assert(!truncCheck.valid, 'لم يُكتشف قصّ آخر سجلات التدقيق!');
         }
-        finally {
-            await storage.write(original);
+        catch (e) {
+            writeBlocked = e.code === 'CRYPTO_INTEGRITY';
         }
+        assert(writeBlocked, 'سمحت storage.write بحفظ سجل تدقيق بدون توقيع مكتمل!');
+        const stripCheck = await makeTamperedCore(snap).verifyAuditLog(externalCp);
+        assert(!stripCheck.valid, 'لم يُكتشف حذف التوقيع!');
+        // Attack B: truncate tail entry covered by checkpoint
+        const trunc = JSON.parse(JSON.stringify(original));
+        trunc.auditLog.pop();
+        const truncCheck = await makeTamperedCore(trunc).verifyAuditLog(externalCp);
+        assert(!truncCheck.valid, 'لم يُكتشف قصّ آخر سجلات التدقيق!');
         return 'كُشف حذف التوقيع الهجين وقصّ ذيل السجل فوراً.';
     }));
     // 15. Protected importBackup (rejects unauthenticated overwrite of populated vault)
@@ -383,31 +394,42 @@ export async function runSecuritySelfTests() {
         const snap = await storage.read();
         assert(snap !== null, 'الخزنة فارغة');
         const original = JSON.parse(JSON.stringify(snap));
+        const makeTamperedCore = (tampered) => new HisnCore({
+            storage: {
+                read: async () => tampered,
+                write: async () => {
+                    throw new Error('unexpected write');
+                },
+                clear: async () => undefined,
+                withLock: async (fn) => fn(),
+            },
+        });
+        // Attack A: remove auditCheckpoint (null) — detected on verifyAuditLog
+        snap.auditCheckpoint = null;
+        const noCpCheck = await makeTamperedCore(snap).verifyAuditLog();
+        assert(!noCpCheck.valid, 'تم قبول سجل تدقيق بدون auditCheckpoint!');
+        // Attack B: omit auditCheckpoint key, strip all signatures, set expectSig:false, recompute SHA-512 chain
+        delete snap.auditCheckpoint;
+        let prev = 'GENESIS';
+        for (let i = 0; i < snap.auditLog.length; i++) {
+            const e = snap.auditLog[i];
+            e.expectSig = false;
+            delete e.ed25519Sig;
+            delete e.mlDsa87Sig;
+            e.prevHash = prev;
+            e.hash = sha512Base64Url(utf8ToBytes(JSON.stringify([e.index, e.timestamp, e.type, e.actorId ?? '', e.detail, e.prevHash, 0])));
+            prev = e.hash;
+        }
+        let writeBlocked = false;
         try {
-            // Attack A: remove auditCheckpoint (null)
-            snap.auditCheckpoint = null;
             await storage.write(snap);
-            const noCpCheck = await core.verifyAuditLog();
-            assert(!noCpCheck.valid, 'تم قبول سجل تدقيق بدون auditCheckpoint!');
-            // Attack B: omit auditCheckpoint key, strip all signatures, set expectSig:false, recompute SHA-512 chain
-            delete snap.auditCheckpoint;
-            let prev = 'GENESIS';
-            for (let i = 0; i < snap.auditLog.length; i++) {
-                const e = snap.auditLog[i];
-                e.expectSig = false;
-                delete e.ed25519Sig;
-                delete e.mlDsa87Sig;
-                e.prevHash = prev;
-                e.hash = sha512Base64Url(utf8ToBytes(JSON.stringify([e.index, e.timestamp, e.type, e.actorId ?? '', e.detail, e.prevHash, 0])));
-                prev = e.hash;
-            }
-            await storage.write(snap);
-            const forgedChainCheck = await core.verifyAuditLog();
-            assert(!forgedChainCheck.valid, 'تم قبول سلسلة معاد حسابها بعد حذف التواقيع ونقطة التثبيت!');
         }
-        finally {
-            await storage.write(original);
+        catch (e) {
+            writeBlocked = e.code === 'CRYPTO_INTEGRITY';
         }
+        assert(writeBlocked, 'سمحت storage.write بحفظ خزنة بدون auditCheckpoint!');
+        const forgedChainCheck = await makeTamperedCore(snap).verifyAuditLog();
+        assert(!forgedChainCheck.valid, 'تم قبول سلسلة معاد حسابها بعد حذف التواقيع ونقطة التثبيت!');
         return 'رُفض حذف نقطة التثبيت ورُفضت السلسلة المعاد حسابها بعد قلب expectSig.';
     }));
     // 18. TOTP enforced strictly from encrypted payload (tampering record.totp in vault.json fails)
@@ -611,10 +633,28 @@ export async function runSecuritySelfTests() {
                 ...forged.accounts.tariq.passwordWrap.kdf,
                 ...badKdf,
             };
-            await mem.write(forged);
+            let writeBlocked = false;
+            try {
+                await mem.write(forged);
+            }
+            catch (e) {
+                writeBlocked = e.code === 'CRYPTO_INTEGRITY';
+            }
+            assert(writeBlocked, `لم ترفض storage.write معاملات KDF غير الصالحة: ${JSON.stringify(badKdf)}`);
+            const tamperedCore = new HisnCore({
+                storage: {
+                    read: async () => forged,
+                    write: async () => {
+                        throw new Error('unexpected write');
+                    },
+                    clear: async () => undefined,
+                    withLock: async (fn) => fn(),
+                },
+                defaultKdfProfile: 'interactive',
+            });
             let rejected = false;
             try {
-                await c.login({ username: 'tariq', password: pw });
+                await tamperedCore.login({ username: 'tariq', password: pw });
             }
             catch (e) {
                 rejected = e.code === 'CRYPTO_INTEGRITY';

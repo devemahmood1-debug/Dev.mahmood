@@ -30,6 +30,7 @@
   ],
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
+    "dev:local": "vite --port=3000 --host=127.0.0.1",
     "build": "vite build",
     "build:lib": "tsc -p tsconfig.lib.json && chmod +x dist-lib/cli.js",
     "preview": "vite preview",
@@ -59,7 +60,6 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.1",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
     "lucide-react": "^0.546.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",

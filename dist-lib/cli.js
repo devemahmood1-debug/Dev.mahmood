@@ -7,11 +7,13 @@
  * Designed so any developer can install once and invoke from Termux, Linux, macOS, Windows,
  * or spawn from Python / Go / Rust / Electron / Tauri / Node with --json.
  */
+import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
+import { bytesToHex, randomBytes } from './src/core/crypto.js';
 import { HisnCore } from './src/core/engine.js';
-import { FileStorageAdapter } from './src/core/node-storage.js';
+import { FileStorageAdapter, isPathWithinBase, resolveNearestRealPath } from './src/core/node-storage.js';
 import { runSecuritySelfTests } from './src/core/selftest.js';
 import { HisnError, } from './src/core/types.js';
 const FORBIDDEN_FLAG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -116,6 +118,30 @@ async function getSecret(flags, opts) {
     }
     return promptSecret(opts.promptLabel);
 }
+let stdinAlreadyConsumed = false;
+async function getOptionalSensitiveValue(flags, opts) {
+    const envName = strFlag(flags, opts.envFlag);
+    if (envName) {
+        const val = process.env[envName];
+        if (val === undefined || val === '') {
+            throw new HisnError('INVALID_INPUT', `متغير البيئة ${envName} غير مضبوط أو فارغ (${opts.label}).`);
+        }
+        return val;
+    }
+    if (flags[opts.stdinFlag] === true) {
+        if (stdinAlreadyConsumed) {
+            throw new HisnError('INVALID_INPUT', 'لا يمكن قراءة أكثر من قيمة سرية واحدة من stdin في نفس الأمر.');
+        }
+        stdinAlreadyConsumed = true;
+        return readStdin();
+    }
+    const raw = strFlag(flags, opts.legacyRawFlag);
+    if (raw !== undefined) {
+        process.stderr.write(`[تحذير أمني] الخيار --${opts.legacyRawFlag} مهجور لأنه يظهر في قائمة العمليات (argv). فضّل --${opts.envFlag} أو --${opts.stdinFlag}.\n`);
+        return raw;
+    }
+    return undefined;
+}
 async function getOptionalAuthority(flags) {
     const ownerUser = strFlag(flags, 'owner-user');
     if (!ownerUser)
@@ -126,36 +152,141 @@ async function getOptionalAuthority(flags) {
         promptLabel: `Owner password (${ownerUser}): `,
         forbiddenRawFlag: 'owner-password',
     });
+    const totpCode = await getOptionalSensitiveValue(flags, {
+        envFlag: 'owner-totp-env',
+        stdinFlag: 'owner-totp-stdin',
+        legacyRawFlag: 'owner-totp',
+        label: 'owner TOTP',
+    });
     return {
         username: ownerUser,
         password,
-        totpCode: strFlag(flags, 'owner-totp'),
+        totpCode,
     };
 }
-function resolveSafeFile(target) {
+async function resolveSafeFile(target, mode) {
+    if (typeof target !== 'string' || target.trim() === '' || target.includes('\0')) {
+        throw new HisnError('INVALID_INPUT', 'مسار الملف غير صالح.');
+    }
     const base = path.resolve(process.cwd());
     const resolved = path.resolve(base, target);
-    if (resolved !== base && !resolved.startsWith(base + path.sep)) {
+    if (!isPathWithinBase(base, resolved)) {
         throw new HisnError('INVALID_INPUT', 'المسار خارج المجلد الحالي غير مسموح به.');
+    }
+    const realBase = await resolveNearestRealPath(base);
+    const realTarget = await resolveNearestRealPath(resolved);
+    if (!isPathWithinBase(realBase, realTarget)) {
+        throw new HisnError('INVALID_INPUT', 'تم رفض المسار لأنه يخرج خارج المجلد الحالي عبر رابط رمزي (symlink).');
+    }
+    // Reject symlinks anywhere on the relative segments inside cwd (including leaf & intermediate dirs)
+    const rel = path.relative(base, resolved);
+    if (rel && rel !== '.') {
+        const parts = rel.split(path.sep);
+        let cursor = base;
+        for (let i = 0; i < parts.length; i++) {
+            cursor = path.join(cursor, parts[i]);
+            try {
+                const st = await fs.lstat(cursor);
+                if (st.isSymbolicLink()) {
+                    throw new HisnError('INVALID_INPUT', 'تم رفض المسار لأنه يمر عبر رابط رمزي (symlink).');
+                }
+                if (i < parts.length - 1 && !st.isDirectory()) {
+                    throw new HisnError('INVALID_INPUT', 'أحد المجلدات الوسيطة في المسار ليس مجلداً عادياً.');
+                }
+            }
+            catch (err) {
+                if (err instanceof HisnError)
+                    throw err;
+                const code = err?.code;
+                if (code === 'ENOENT' && mode === 'write') {
+                    break;
+                }
+                if (code === 'ENOENT' && mode === 'read') {
+                    throw new HisnError('NOT_FOUND', 'الملف المطلوب غير موجود.');
+                }
+                throw new HisnError('INVALID_INPUT', 'تعذر التحقق من أمان مسار الملف.');
+            }
+        }
     }
     return resolved;
 }
 const MAX_CLI_JSON_INPUT_BYTES = 24 * 1024 * 1024; // 24 MiB ceiling for Base64-wrapped backups/messages
 async function readJsonFileBounded(filePath, label) {
-    const resolved = resolveSafeFile(filePath);
-    const st = await fs.lstat(resolved);
-    if (!st.isFile()) {
-        throw new HisnError('INVALID_INPUT', `${label} ليس ملفاً عادياً صالحاً.`);
-    }
-    if (st.size > MAX_CLI_JSON_INPUT_BYTES) {
-        throw new HisnError('CAPACITY_EXCEEDED', `حجم ${label} يتجاوز الحد الأقصى المسموح (24 MiB).`);
-    }
-    const raw = await fs.readFile(resolved, 'utf8');
+    const resolved = await resolveSafeFile(filePath, 'read');
+    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    let handle = null;
     try {
-        return JSON.parse(raw);
+        handle = await fs.open(resolved, openFlags);
+        const st = await handle.stat();
+        if (!st.isFile()) {
+            throw new HisnError('INVALID_INPUT', `${label} ليس ملفاً عادياً صالحاً.`);
+        }
+        if (st.size > MAX_CLI_JSON_INPUT_BYTES) {
+            throw new HisnError('CAPACITY_EXCEEDED', `حجم ${label} يتجاوز الحد الأقصى المسموح (24 MiB).`);
+        }
+        const raw = await handle.readFile('utf8');
+        try {
+            return JSON.parse(raw);
+        }
+        catch {
+            throw new HisnError('INVALID_INPUT', `محتوى ${label} ليس JSON صالحاً.`);
+        }
     }
-    catch {
-        throw new HisnError('INVALID_INPUT', `محتوى ${label} ليس JSON صالحاً.`);
+    catch (err) {
+        if (err instanceof HisnError)
+            throw err;
+        const code = err?.code;
+        if (code === 'ELOOP') {
+            throw new HisnError('INVALID_INPUT', `تم رفض ${label} لأنه رابط رمزي (symlink).`);
+        }
+        if (code === 'ENOENT') {
+            throw new HisnError('NOT_FOUND', `${label} غير موجود.`);
+        }
+        throw new HisnError('INVALID_INPUT', `تعذر قراءة ${label} بأمان.`);
+    }
+    finally {
+        if (handle) {
+            await handle.close().catch(() => undefined);
+        }
+    }
+}
+async function writeSafeFileAtomic(outPath, content) {
+    const resolved = await resolveSafeFile(outPath, 'write');
+    const dir = path.dirname(resolved);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    // Re-verify realpath after creating any missing parent directory
+    const verifiedResolved = await resolveSafeFile(outPath, 'write');
+    const tmpName = `.${path.basename(verifiedResolved)}.${bytesToHex(randomBytes(6))}.tmp`;
+    const tmpPath = path.join(path.dirname(verifiedResolved), tmpName);
+    try {
+        const handle = await fs.open(tmpPath, 'wx', 0o600);
+        try {
+            await handle.writeFile(content, 'utf8');
+            await handle.sync();
+        }
+        finally {
+            await handle.close();
+        }
+        // Re-check target is not a symlink right before atomic rename
+        try {
+            const targetStat = await fs.lstat(verifiedResolved);
+            if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+                throw new HisnError('INVALID_INPUT', 'تم رفض الكتابة لأن الهدف رابط رمزي أو ليس ملفاً عادياً.');
+            }
+        }
+        catch (statErr) {
+            if (statErr instanceof HisnError)
+                throw statErr;
+            const code = statErr?.code;
+            if (code !== 'ENOENT')
+                throw statErr;
+        }
+        await fs.rename(tmpPath, verifiedResolved);
+        return verifiedResolved;
+    }
+    catch (err) {
+        await fs.unlink(tmpPath).catch(() => undefined);
+        throw err;
     }
 }
 function printOut(data, asJson) {
@@ -202,12 +333,17 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   health                                      تقرير الصحة الأمنية للخزنة (خالي من الأسرار)
   selftest                                    تشغيل الاختبارات الأمنية ومقاومة الهجمات
 
-قواعد حماية الأسرار (تمنع تسريبها لسجل الطرفية):
+قواعد حماية الأسرار (تمنع تسريبها لسجل الطرفية و argv):
   --password-env <VAR> / --password-stdin
   --new-password-env <VAR> / --new-password-stdin
   --owner-password-env <VAR> / --owner-password-stdin
+  --totp-env <VAR> / --totp-stdin  (مفضّل بدل --totp المهجور)
+  --owner-totp-env <VAR> / --owner-totp-stdin
+  --token-env <VAR> / --token-stdin  (مفضّل بدل --token المهجور)
+  --msg-env <VAR> / --msg-stdin  (مفضّل بدل --msg المهجور)
   --val-env <VAR> / --val-stdin
   --recovery-key-env <VAR> / --recovery-key-stdin
+  (ملاحظة: متغيرات البيئة تبقى أفضل من argv لكن قد تكون مرئية للعمليات بنفس المستخدم في /proc/pid/environ؛ استخدم *-stdin للتمرير الأضيق.)
 
 خيارات عامة:
   --vault <path>                              مسار ملف الخزنة (الافتراضي: .hisn-vault/vault.json)
@@ -328,29 +464,45 @@ async function main() {
                 }
                 ttl = parsedTtl;
             }
+            const totpCode = await getOptionalSensitiveValue(flags, {
+                envFlag: 'totp-env',
+                stdinFlag: 'totp-stdin',
+                legacyRawFlag: 'totp',
+                label: 'TOTP',
+            });
             const result = await core.login({
                 username,
                 password,
-                totpCode: strFlag(flags, 'totp'),
+                totpCode,
                 ttlSeconds: ttl,
             });
             printOut({ ok: true, ...result }, asJson);
             break;
         }
         case 'verify': {
-            const token = strFlag(flags, 'token');
+            const token = await getOptionalSensitiveValue(flags, {
+                envFlag: 'token-env',
+                stdinFlag: 'token-stdin',
+                legacyRawFlag: 'token',
+                label: 'session token',
+            });
             if (!token)
-                throw new HisnError('INVALID_INPUT', 'يجب تحديد --token <sessionToken>.');
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد رمز الجلسة عبر --token-env أو --token-stdin.');
             const perm = strFlag(flags, 'perm');
             const verified = await core.verifyToken(token, perm);
             printOut({ ok: true, ...verified }, asJson);
             break;
         }
         case 'revoke': {
-            const token = strFlag(flags, 'token');
+            const token = await getOptionalSensitiveValue(flags, {
+                envFlag: 'token-env',
+                stdinFlag: 'token-stdin',
+                legacyRawFlag: 'token',
+                label: 'session token',
+            });
             const username = strFlag(flags, 'user');
             if (!token || !username) {
-                throw new HisnError('INVALID_INPUT', 'يجب تحديد --token <sessionToken> و --user <signerUsername>.');
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد رمز الجلسة (--token-env/--token-stdin) و --user <signerUsername>.');
             }
             const password = await getSecret(flags, {
                 envFlag: 'password-env',
@@ -358,16 +510,26 @@ async function main() {
                 promptLabel: `Signer password (${username}): `,
                 forbiddenRawFlag: 'password',
             });
+            const totpCode = await getOptionalSensitiveValue(flags, {
+                envFlag: 'totp-env',
+                stdinFlag: 'totp-stdin',
+                legacyRawFlag: 'totp',
+                label: 'TOTP',
+            });
             await core.revokeToken(token, {
                 username,
                 password,
-                totpCode: strFlag(flags, 'totp'),
+                totpCode,
             });
             printOut({ ok: true, revoked: true }, asJson);
             break;
         }
         case 'verify-vault': {
-            const result = await core.verifyVaultIntegrity();
+            const cpPath = strFlag(flags, 'checkpoint');
+            const externalCheckpoint = cpPath
+                ? (await readJsonFileBounded(cpPath, 'ملف نقطة التثبيت الخارجية'))
+                : undefined;
+            const result = await core.verifyVaultIntegrity(externalCheckpoint);
             printOut({ ok: result.valid, ...result }, asJson);
             if (!result.valid)
                 process.exitCode = 1;
@@ -388,7 +550,12 @@ async function main() {
                 promptLabel: 'Password: ',
                 forbiddenRawFlag: 'password',
             });
-            const totpCode = strFlag(flags, 'totp');
+            const totpCode = await getOptionalSensitiveValue(flags, {
+                envFlag: 'totp-env',
+                stdinFlag: 'totp-stdin',
+                legacyRawFlag: 'totp',
+                label: 'TOTP',
+            });
             if (subcommand === 'set') {
                 const key = strFlag(flags, 'key');
                 if (!key)
@@ -427,14 +594,20 @@ async function main() {
         }
         case 'seal': {
             const to = strFlag(flags, 'to');
-            const msg = strFlag(flags, 'msg');
-            if (!to || msg === undefined)
-                throw new HisnError('INVALID_INPUT', 'يجب تحديد --to و --msg.');
-            const bundle = await core.sealForAccount(to, msg);
+            const msg = await getOptionalSensitiveValue(flags, {
+                envFlag: 'msg-env',
+                stdinFlag: 'msg-stdin',
+                legacyRawFlag: 'msg',
+                label: 'message',
+            });
+            if (!to || msg === undefined) {
+                throw new HisnError('INVALID_INPUT', 'يجب تحديد --to ورسالة عبر --msg-env أو --msg-stdin.');
+            }
+            const sealV2 = flags['seal-v2'] === true;
+            const bundle = await core.sealForAccount(to, msg, sealV2 ? { version: 2 } : undefined);
             const outPath = strFlag(flags, 'out');
             if (outPath) {
-                const resolved = resolveSafeFile(outPath);
-                await fs.writeFile(resolved, JSON.stringify(bundle, null, 2), { mode: 0o600 });
+                const resolved = await writeSafeFileAtomic(outPath, JSON.stringify(bundle, null, 2));
                 printOut({ ok: true, savedTo: resolved }, asJson);
             }
             else {
@@ -453,9 +626,15 @@ async function main() {
                 promptLabel: 'Password: ',
                 forbiddenRawFlag: 'password',
             });
+            const totpCode = await getOptionalSensitiveValue(flags, {
+                envFlag: 'totp-env',
+                stdinFlag: 'totp-stdin',
+                legacyRawFlag: 'totp',
+                label: 'TOTP',
+            });
             const parsedBundle = await readJsonFileBounded(inPath, 'ملف الرسالة المختومة');
-            const message = await core.unsealMessage(username, password, parsedBundle, strFlag(flags, 'totp'));
-            printOut({ ok: true, message }, asJson);
+            const result = await core.unsealMessageWithMetadata(username, password, parsedBundle, totpCode);
+            printOut({ ok: true, ...result }, asJson);
             break;
         }
         case 'totp': {
@@ -468,14 +647,19 @@ async function main() {
                 promptLabel: 'Password: ',
                 forbiddenRawFlag: 'password',
             });
+            const totpCode = await getOptionalSensitiveValue(flags, {
+                envFlag: 'totp-env',
+                stdinFlag: 'totp-stdin',
+                legacyRawFlag: 'totp',
+                label: 'TOTP',
+            });
             if (subcommand === 'enable') {
-                const res = await core.enableTotp(username, password, strFlag(flags, 'totp'));
+                const res = await core.enableTotp(username, password, totpCode);
                 printOut({ ok: true, ...res }, asJson);
             }
             else if (subcommand === 'disable') {
-                const totpCode = strFlag(flags, 'totp');
                 if (!totpCode)
-                    throw new HisnError('TOTP_REQUIRED', 'تعطيل TOTP يتطلب رمز التحقق الحالي عبر --totp.');
+                    throw new HisnError('TOTP_REQUIRED', 'تعطيل TOTP يتطلب رمز التحقق الحالي عبر --totp-env أو --totp-stdin.');
                 await core.disableTotp(username, password, totpCode);
                 printOut({ ok: true, totpEnabled: false }, asJson);
             }
@@ -529,7 +713,13 @@ async function main() {
                 promptLabel: 'New password: ',
                 forbiddenRawFlag: 'new-password',
             });
-            await core.changePassword(username, oldPassword, newPassword, strFlag(flags, 'totp'), flags['allow-weak'] === true);
+            const totpCode = await getOptionalSensitiveValue(flags, {
+                envFlag: 'totp-env',
+                stdinFlag: 'totp-stdin',
+                legacyRawFlag: 'totp',
+                label: 'TOTP',
+            });
+            await core.changePassword(username, oldPassword, newPassword, totpCode, flags['allow-weak'] === true);
             printOut({ ok: true, changed: true }, asJson);
             break;
         }
@@ -565,8 +755,7 @@ async function main() {
                 forbiddenRawFlag: 'password',
             });
             const bundle = await core.exportBackup(passphrase, kdfProfile);
-            const resolved = resolveSafeFile(outPath);
-            await fs.writeFile(resolved, JSON.stringify(bundle, null, 2), { mode: 0o600 });
+            const resolved = await writeSafeFileAtomic(outPath, JSON.stringify(bundle, null, 2));
             printOut({ ok: true, exportedTo: resolved }, asJson);
             break;
         }
@@ -581,20 +770,32 @@ async function main() {
                 forbiddenRawFlag: 'password',
             });
             const ownerAuth = await getOptionalAuthority(flags);
+            const cpPath = strFlag(flags, 'checkpoint');
+            const externalCheckpoint = cpPath
+                ? (await readJsonFileBounded(cpPath, 'ملف نقطة التثبيت الخارجية'))
+                : undefined;
             const parsedBackup = await readJsonFileBounded(inPath, 'ملف النسخة الاحتياطية');
-            const restored = await core.importBackup(parsedBackup, passphrase, ownerAuth);
+            const restored = await core.importBackup(parsedBackup, passphrase, ownerAuth, externalCheckpoint ? { externalCheckpoint } : undefined);
             printOut({ ok: true, vaultId: restored.vaultId, accounts: Object.keys(restored.accounts).length }, asJson);
             break;
         }
         case 'audit': {
-            const check = await core.verifyAuditLog();
+            const cpPath = strFlag(flags, 'checkpoint');
+            const externalCheckpoint = cpPath
+                ? (await readJsonFileBounded(cpPath, 'ملف نقطة التثبيت الخارجية'))
+                : undefined;
+            const check = await core.verifyAuditLog(externalCheckpoint);
             printOut({ ok: check.valid, ...check }, asJson);
             if (!check.valid)
                 process.exitCode = 1;
             break;
         }
         case 'health': {
-            const report = await core.getSecurityHealthReport();
+            const cpPath = strFlag(flags, 'checkpoint');
+            const externalCheckpoint = cpPath
+                ? (await readJsonFileBounded(cpPath, 'ملف نقطة التثبيت الخارجية'))
+                : undefined;
+            const report = await core.getSecurityHealthReport(externalCheckpoint);
             printOut({ ok: report.integrity.valid, ...report }, asJson);
             if (!report.integrity.valid)
                 process.exitCode = 1;

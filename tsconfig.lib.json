@@ -10,6 +10,8 @@
     "declaration": true,
     "sourceMap": false,
     "strict": true,
+    "noImplicitOverride": true,
+    "useUnknownInCatchVariables": true,
     "skipLibCheck": true,
     "esModuleInterop": true,
     "rewriteRelativeImportExtensions": true

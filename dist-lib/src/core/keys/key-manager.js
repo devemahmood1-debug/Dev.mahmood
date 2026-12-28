@@ -8,6 +8,7 @@
 import { KDF_PROFILES, assertValidKdfParams, base64UrlToBytes, bytesToBase64Url, constantTimeEqual, decryptEnvelope, deriveDekSubkeys, derivePasswordKeys, encryptEnvelope, expandDomainKeys, randomBytes, utf8ToBytes, bytesToUtf8, zeroize, } from '../crypto.js';
 import { HisnError, } from '../types.js';
 import { publicKeysEqual } from '../identity/identity-validator.js';
+import { validateAccountPrivatePayloadSchema } from '../validation.js';
 export function dekWrapAad(accountId, purpose) {
     return `dek-wrap:${accountId}:${purpose}`;
 }
@@ -69,15 +70,17 @@ export class KeyManager {
         let raw = null;
         try {
             raw = decryptEnvelope(record.encryptedPayload, subkeys, payloadAad(record.id));
-            const payload = JSON.parse(bytesToUtf8(raw));
-            if (payload.accountId !== record.id ||
-                payload.username !== record.username ||
-                payload.vaultId !== state.vaultId ||
-                !payload.publicKeys ||
-                !publicKeysEqual(payload.publicKeys, record.publicKeys)) {
+            const parsed = JSON.parse(bytesToUtf8(raw));
+            validateAccountPrivatePayloadSchema(parsed, {
+                accountId: record.id,
+                username: record.username,
+                vaultId: state.vaultId,
+                publicKeys: record.publicKeys,
+            });
+            if (!publicKeysEqual(parsed.publicKeys, record.publicKeys)) {
                 throw new HisnError('CRYPTO_INTEGRITY', 'تم اكتشاف تعديل في معرّف الحساب أو مفاتيحه العامة داخل ملف الخزنة.');
             }
-            return payload;
+            return parsed;
         }
         finally {
             zeroize(subkeys.aesSivKey, subkeys.xchachaKey, raw);

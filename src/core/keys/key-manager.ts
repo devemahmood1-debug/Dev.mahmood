@@ -34,6 +34,7 @@ import {
   VaultState,
 } from '../types.ts';
 import { publicKeysEqual } from '../identity/identity-validator.ts';
+import { validateAccountPrivatePayloadSchema } from '../validation.ts';
 
 export function dekWrapAad(accountId: string, purpose: 'password' | 'recovery'): string {
   return `dek-wrap:${accountId}:${purpose}`;
@@ -114,17 +115,17 @@ export class KeyManager {
     let raw: Uint8Array | null = null;
     try {
       raw = decryptEnvelope(record.encryptedPayload, subkeys, payloadAad(record.id));
-      const payload = JSON.parse(bytesToUtf8(raw)) as AccountPrivatePayload;
-      if (
-        payload.accountId !== record.id ||
-        payload.username !== record.username ||
-        payload.vaultId !== state.vaultId ||
-        !payload.publicKeys ||
-        !publicKeysEqual(payload.publicKeys, record.publicKeys)
-      ) {
+      const parsed: unknown = JSON.parse(bytesToUtf8(raw));
+      validateAccountPrivatePayloadSchema(parsed, {
+        accountId: record.id,
+        username: record.username,
+        vaultId: state.vaultId,
+        publicKeys: record.publicKeys,
+      });
+      if (!publicKeysEqual(parsed.publicKeys, record.publicKeys)) {
         throw new HisnError('CRYPTO_INTEGRITY', 'تم اكتشاف تعديل في معرّف الحساب أو مفاتيحه العامة داخل ملف الخزنة.');
       }
-      return payload;
+      return parsed;
     } finally {
       zeroize(subkeys.aesSivKey, subkeys.xchachaKey, raw);
     }

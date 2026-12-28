@@ -46,15 +46,16 @@
 
 Both classical and post-quantum signatures must verify for any session token (`hisn1.*`), `SignedVaultManifest`, `AccountSelfCertificate`, `OwnerApprovalToken`, `SignedAuditCheckpoint`, or signed `AuditEntry`.
 
-### Hybrid KEM Combiner Note (`hisn-pq-sealed/v1` vs Planned `v2`)
+### Hybrid KEM Combiner (`hisn-pq-sealed/v1` vs `hisn-pq-sealed/v2`)
 
-In `hisn-pq-sealed/v1` (`src/core/crypto.ts`), `hybridKemEncapsulate()` / `hybridKemDecapsulate()` compute `salt = SHA-512(ephemeralX25519Public)` and derive AEAD subkeys via `HKDF-SHA512(x25519Shared || mlKem1024Shared, salt, info)`. The outer AEAD binds `pq-seal:<recipientId>` via AAD. However, `v1` does **not** bind `mlKem1024Ciphertext` or the recipient's static public keys into the KDF transcript itself. To preserve backward compatibility with existing sealed bundles, `v1` is unchanged in `0.4.0`; a planned `hisn-pq-sealed/v2` format should bind the full transcript (`ephX || ctKEM || pkX || pkKEM`) following modern hybrid KEM combiner guidance.
+- **`hisn-pq-sealed/v1` (legacy, preserved for compatibility):** `hybridKemEncapsulate()` / `hybridKemDecapsulate()` compute `salt = SHA-512(ephemeralX25519Public)` and derive AEAD subkeys via `HKDF-SHA512(x25519Shared || mlKem1024Shared, salt, info)`. The outer AEAD binds `pq-seal:<recipientId>` via AAD. `v1` does not bind `mlKem1024Ciphertext` or the recipient's static public keys into the KDF transcript.
+- **`hisn-pq-sealed/v2` (transcript-bound + optional hybrid sender auth):** `hybridKemEncapsulateV2()` / `hybridKemDecapsulateV2()` derive a length-prefixed transcript binding `ephX || ctKEM || pkX || pkKEM || recipientId || senderId?` into `HKDF-SHA512` (verified by `tests/vectors.mjs` check `hisn-pq-sealed-v2-transcript-binding`). Optional sender authentication attaches a hybrid `Ed25519 + ML-DSA-87` signature covering recipient, sender, KEM fields, ciphertext envelope, and `createdAt`. *Independent cryptographic review of `hisn-pq-sealed/v2` is recommended prior to a `1.0.0` release.*
 
 ## 5. Randomness, Canonical Encoding & Zeroization
 
-- **CSPRNG:** `globalThis.crypto.getRandomValues` (fails closed with `CRYPTO_INTEGRITY` if unavailable).
-- **Canonical Base64URL:** `strictBase64UrlToBytes()` enforces `[A-Za-z0-9_-]*`, rejects `len % 4 === 1`, and checks exact round-trip equality (`bytesToBase64Url(out) === input`) so unused trailing bits cannot be altered to produce duplicate encodings.
-- **Constant-Time Equality:** `constantTimeEqual()` iterates across `Math.max(a.length, b.length)` using bitwise XOR accumulation and rejects non-`Uint8Array` inputs.
+- **CSPRNG:** `globalThis.crypto.getRandomValues` chunked in slices of at most `65,536` bytes (`MAX_CSPRNG_CHUNK_BYTES`) to avoid `QuotaExceededError` on larger requests (fails closed with `CRYPTO_INTEGRITY` if unavailable).
+- **Canonical Base64URL:** `strictBase64UrlToBytes()` enforces `[A-Za-z0-9_-]*`, rejects `len % 4 === 1`, and checks exact round-trip equality (`bytesToBase64Url(out) === input`) so unused trailing bits cannot be altered to produce duplicate encodings. Applied across keys, nonces, signatures, tokens, and `CipherEnvelope.ct`.
+- **Constant-Time Equality:** `constantTimeEqual()` iterates across `Math.max(a.length, b.length)` using bitwise XOR accumulation and rejects non-`Uint8Array` inputs. *Best-effort note: JavaScript/V8 JIT optimization, garbage collection, and microarchitectural effects prevent strict hardware constant-time guarantees in managed runtimes.*
 - **Memory Handling:** Byte arrays (`Uint8Array`) containing derived keys, passwords, and secrets are zeroized via `.fill(0)` in `finally` blocks. Immutable JS `string` values remain subject to the runtime garbage collector.
 
 ## 6. Key Lifecycle & Rotation
@@ -63,10 +64,11 @@ In `hisn-pq-sealed/v1` (`src/core/crypto.ts`), `hybridKemEncapsulate()` / `hybri
 - **Account recovery (`recoverAccount`):** Unwraps `DEK` with checksummed 256-bit recovery key, rotates password wrap, and increments `tokenVersion`.
 - **Device key revocation (`revokeDevice`):** Removes device Ed25519 public key from encrypted `payload.trustedDevices` and increments `tokenVersion`.
 - **MFA rotation (`enableTotp` / `disableTotp`):** Updates encrypted `payload.totpSecret` and increments `tokenVersion`.
+- **Persisted ABAC policy snapshot (`persistPolicies`):** Root-owner-signed `policyConfig` with monotonic `version`, canonical SHA-512 hash, and hybrid `Ed25519 + ML-DSA-87` signatures.
 
 ## 7. Known Answer Tests & Vectors
 
-Run `npm run test:vectors` (`tests/vectors.mjs`) to verify:
+Run `npm run test:vectors` (`tests/vectors.mjs`) to verify (`13/13`):
 - **RFC 6238** Appendix B SHA-1 TOTP vectors (all 6 timestamps).
 - **RFC 7748** §5.2 & §6.1 X25519 key-exchange test vectors.
 - **RFC 8032** §7.1 Ed25519 Test Vector 1.
@@ -74,4 +76,5 @@ Run `npm run test:vectors` (`tests/vectors.mjs`) to verify:
 - **RFC 9106** §5.3 Argon2id v1.3 vector + HISN minimum memory/iteration floor enforcement.
 - **`draft-irtf-cfrg-xchacha` Appendix A.3.1** AEAD_XChaCha20_Poly1305 vector (114B plaintext, 24B nonce, 12B AAD, ciphertext, 16B tag) + tamper checks.
 - **RFC 5869** HKDF-SHA512 differential match & domain separation invariants.
-- **FIPS 203 / FIPS 204** parameter sizes, hybrid verify rejection on single-byte PQ tampering, ML-KEM implicit rejection on tampered ciphertext, and deterministic seed-based keygen consistency *(note: external NIST ACVP golden hex vector files are not bundled in this repo yet)*.
+- **FIPS 203 / FIPS 204** parameter sizes, hybrid verify rejection on single-byte PQ tampering, ML-KEM implicit rejection on tampered ciphertext, and deterministic seed-based keygen consistency *(note: external NIST ACVP golden hex vector files are not bundled in this offline repo and must be added before formal assurance claims)*.
+- **Remediated core guards:** `randomBytes()` chunking above 64 KiB, strict canonical Base64URL rejection on `CipherEnvelope.ct`, and `hisn-pq-sealed/v2` transcript-binding invariants.

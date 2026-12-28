@@ -26,6 +26,7 @@ const {
   validateSessionClaims,
   validateBackupBundleSchema,
   validateCipherEnvelopeShape,
+  validateAccountPrivatePayloadSchema,
   redactAuditDetail,
   encryptEnvelope,
   decryptEnvelope,
@@ -1002,12 +1003,16 @@ try {
       username: 'km_user',
       vaultId,
       publicKeys,
+      displayName: 'KM User',
       ed25519SecretKey: bytesToBase64Url(ids.ed25519Secret),
       mlDsa87SecretKey: bytesToBase64Url(ids.mlDsa87Secret),
       x25519SecretKey: bytesToBase64Url(ids.x25519Secret),
       mlKem1024SecretKey: bytesToBase64Url(ids.mlKem1024Secret),
+      totpSecret: null,
+      totpLastStepUsed: -1,
       secrets: { note: 'top-secret' },
       trustedDevices: {},
+      notes: '',
     };
     const encryptedPayload = km.encryptPayload(dek, payload, accountId, suite);
     const record = {
@@ -1201,6 +1206,434 @@ try {
       () => pinnedCore.importBackup(oldBackup, bkpPw),
       (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
     );
+  });
+
+  // 24. TOTP replay durability across downstream failures, restarts & concurrent logins
+  await check('totp-replay-durable-on-downstream-failure-concurrency-and-restart', async () => {
+    const baseDir = path.join(tmpRoot, 'totp-durable');
+    await fs.mkdir(baseDir, { recursive: true });
+    const adapter = new FileStorageAdapter('vault.json', { allowedBaseDir: baseDir });
+    const core = new HisnCore({ storage: adapter, defaultKdfProfile: 'interactive' });
+    const pw = 'T0tp!Durable#Pass2026';
+    await core.register({ username: 'totp_owner', password: pw });
+    const { secret } = await core.enableTotp('totp_owner', pw);
+    const codeNow = computeTotpCode(secret, Math.floor(Date.now() / 30_000));
+
+    // Trigger downstream failure AFTER valid TOTP (bogus deviceProof fails!)
+    await assert.rejects(
+      () =>
+        core.login({
+          username: 'totp_owner',
+          password: pw,
+          totpCode: codeNow,
+          deviceProof: {
+            challenge: {
+              vaultId: '00000000-0000-4000-8000-000000000000',
+              accountId: '00000000-0000-4000-8000-000000000000',
+              deviceId: 'fake-dev',
+              challenge: bytesToBase64Url(randomBytes(32)),
+              issuedAt: Math.floor(Date.now() / 1000),
+              expiresAt: Math.floor(Date.now() / 1000) + 60,
+            },
+            signature: bytesToBase64Url(randomBytes(64)),
+          },
+        }),
+      (err) => err instanceof HisnError,
+    );
+
+    // Even on a brand new HisnCore instance (simulating process restart), replaying codeNow MUST fail!
+    const restarted = new HisnCore({
+      storage: new FileStorageAdapter('vault.json', { allowedBaseDir: baseDir }),
+      defaultKdfProfile: 'interactive',
+    });
+    await assert.rejects(
+      () => restarted.login({ username: 'totp_owner', password: pw, totpCode: codeNow }),
+      (err) => err instanceof HisnError && err.code === 'TOTP_INVALID',
+    );
+
+    // Concurrent login race with a fresh TOTP step (+1 within ±1 drift window): strictly 1 succeeds!
+    const nextCode = computeTotpCode(secret, Math.floor(Date.now() / 30_000) + 1);
+    const race = await Promise.allSettled([
+      restarted.login({ username: 'totp_owner', password: pw, totpCode: nextCode }),
+      restarted.login({ username: 'totp_owner', password: pw, totpCode: nextCode }),
+      restarted.login({ username: 'totp_owner', password: pw, totpCode: nextCode }),
+    ]);
+    const okCount = race.filter((r) => r.status === 'fulfilled').length;
+    const failCount = race.filter((r) => r.status === 'rejected').length;
+    assert.equal(okCount, 1, 'Exactly one concurrent login may consume a TOTP step');
+    assert.equal(failCount, 2, 'Remaining concurrent logins must fail closed');
+  });
+
+  // 25. ABAC policy persistence, startup reload, tamper fail-closed & requirePolicyConfig
+  await check('abac-policy-persistence-integrity-and-fail-closed', async () => {
+    const baseDir = path.join(tmpRoot, 'policy-persist');
+    await fs.mkdir(baseDir, { recursive: true });
+    const adapter = new FileStorageAdapter('vault.json', { allowedBaseDir: baseDir });
+    const core = new HisnCore({ storage: adapter, defaultKdfProfile: 'interactive' });
+    const pw = 'Pol1cy!Owner#2026';
+    const memPw = 'Pol1cy!Member#2026';
+    await core.register({ username: 'pol_owner', password: pw });
+    await core.register({ username: 'pol_member', password: memPw, role: 'member' });
+    await core.setSecret('pol_member', memPw, 'restricted', 'top-secret');
+
+    // Deny member reading secret:restricted and persist policy signed by root owner
+    core.addPolicy({
+      id: 'deny-restricted',
+      effect: 'deny',
+      roles: ['member'],
+      permissions: ['vault:read'],
+      resources: ['secret:restricted'],
+    });
+    const snap = await core.persistPolicies({ username: 'pol_owner', password: pw });
+    assert.equal(snap.version, 1);
+    assert.ok(snap.hash && snap.ed25519Sig && snap.mlDsa87Sig);
+
+    // Non-owner cannot persist policies
+    await assert.rejects(
+      () => core.persistPolicies({ username: 'pol_member', password: memPw }, []),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
+    // Fresh instance reloads persisted policy & enforces deny across restart!
+    const restarted = new HisnCore({
+      storage: new FileStorageAdapter('vault.json', { allowedBaseDir: baseDir }),
+      defaultKdfProfile: 'interactive',
+      requirePolicyConfig: true,
+    });
+    await restarted.init();
+    await assert.rejects(
+      () => restarted.getSecret('pol_member', memPw, 'restricted'),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+    assert.equal((await restarted.verifyVaultIntegrity()).valid, true);
+
+    // Tamper persisted policy rule on disk (change 'deny' -> 'allow') without re-hashing/re-signing!
+    const vPath = path.join(baseDir, 'vault.json');
+    const rawState = JSON.parse(await fs.readFile(vPath, 'utf8'));
+    rawState.policyConfig.policies[0].effect = 'allow';
+    await fs.writeFile(vPath, JSON.stringify(rawState, null, 2), 'utf8');
+
+    const tamperedCheck = await restarted.verifyVaultIntegrity();
+    assert.equal(tamperedCheck.valid, false);
+    await assert.rejects(
+      () => restarted.getSecret('pol_member', memPw, 'restricted'),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+
+    // requirePolicyConfig: true on populated vault WITHOUT policyConfig fails closed!
+    const noPolCore = new HisnCore({
+      storage: new MemoryStorageAdapter(),
+      defaultKdfProfile: 'interactive',
+      requirePolicyConfig: true,
+    });
+    await noPolCore.register({ username: 'nopol_owner', password: pw });
+    const noPolIntegrity = await noPolCore.verifyVaultIntegrity();
+    assert.equal(noPolIntegrity.valid, false);
+  });
+
+  // 26. Backup externalCheckpoint, rootPin & minManifestVersion rollback protection
+  await check('backup-external-checkpoint-rollback-protection', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const pw = 'ExCp!Owner#2026';
+    const bkpPw = 'ExCp!Backup#2026';
+    await core.register({ username: 'excp_owner', password: pw });
+    await core.setSecret('excp_owner', pw, 's', 'v1');
+    const oldBackup = await core.exportBackup(bkpPw, 'interactive');
+
+    // Advance vault state & capture external checkpoint
+    await core.setSecret('excp_owner', pw, 's', 'v2');
+    const latestCp = await core.getAuditCheckpoint();
+    assert.ok(latestCp);
+
+    // Restoring oldBackup while providing latestCp MUST fail with CRYPTO_INTEGRITY & keep v2!
+    await assert.rejects(
+      () => core.importBackup(oldBackup, bkpPw, { username: 'excp_owner', password: pw }, latestCp),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    assert.equal(await core.getSecret('excp_owner', pw, 's'), 'v2');
+
+    // Option-object form with wrong root fingerprint or higher minManifestVersion MUST fail
+    await assert.rejects(
+      () =>
+        core.importBackup(oldBackup, bkpPw, { username: 'excp_owner', password: pw }, {
+          expectedRootFingerprint: 'wrong-fingerprint',
+        }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    await assert.rejects(
+      () =>
+        core.importBackup(oldBackup, bkpPw, { username: 'excp_owner', password: pw }, {
+          minManifestVersion: 99,
+        }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+  });
+
+  // 27. Runtime role validation in setRole() & pre-write schema validation on storage adapters
+  await check('set-role-runtime-validation-and-storage-write-schema-check', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const pw = 'R0le!Owner#2026';
+    const mpw = 'R0le!Member#2026';
+    await core.register({ username: 'role_owner', password: pw });
+    await core.register({ username: 'role_user', password: mpw, role: 'member' });
+
+    await assert.rejects(
+      () => core.setRole({ username: 'role_owner', password: pw }, 'role_user', 'superadmin'),
+      (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+    );
+    await assert.rejects(
+      () => core.setRole({ username: 'role_owner', password: pw }, 'role_user', '__proto__'),
+      (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+    );
+
+    const mem = new MemoryStorageAdapter();
+    await assert.rejects(
+      () => mem.write({ schema: 'bad' }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    const badDir = path.join(tmpRoot, 'bad-write');
+    await fs.mkdir(badDir, { recursive: true });
+    const fa = new FileStorageAdapter('v.json', { allowedBaseDir: badDir });
+    await assert.rejects(
+      () => fa.write({ schema: 'bad' }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    await assert.rejects(() => fs.access(path.join(badDir, 'v.json')));
+  });
+
+  // 28. Audit anchoring completeness separation & explicit createAuditCheckpoint()
+  await check('audit-anchoring-completeness-and-explicit-checkpoint', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const pw = 'Anch0r!Owner#2026';
+    await core.register({ username: 'anch_owner', password: pw });
+    const initCheck = await core.verifyVaultIntegrity();
+    assert.equal(initCheck.valid, true);
+    assert.equal(initCheck.anchored, true);
+    assert.equal(initCheck.unanchoredTailCount, 0);
+
+    // Unsigned event leaves chain valid, but unanchored tail > 0 with warning!
+    await core.sealForAccount('anch_owner', 'unsigned-tail-msg');
+    const tailCheck = await core.verifyVaultIntegrity();
+    assert.equal(tailCheck.valid, true);
+    assert.equal(tailCheck.auditValid, true);
+    assert.equal(tailCheck.anchored, false);
+    assert.ok(tailCheck.unanchoredTailCount >= 1);
+    assert.ok(tailCheck.warnings.length >= 1);
+
+    const health = await core.getSecurityHealthReport();
+    assert.equal(health.audit.anchored, false);
+    assert.ok(health.audit.unanchoredTailCount >= 1);
+
+    // Explicit checkpoint anchors the entire log tail
+    const cp = await core.createAuditCheckpoint({ username: 'anch_owner', password: pw });
+    assert.ok(cp.ed25519Sig && cp.mlDsa87Sig);
+    const anchoredCheck = await core.verifyVaultIntegrity();
+    assert.equal(anchoredCheck.valid, true);
+    assert.equal(anchoredCheck.anchored, true);
+    assert.equal(anchoredCheck.unanchoredTailCount, 0);
+    assert.equal(anchoredCheck.warnings.length, 0);
+  });
+
+  // 29. Sealed v2 sender authentication & unbiased unsigned audit attribution
+  await check('sealed-v2-sender-auth-and-unsigned-attribution', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const aPw = 'Alice!Seal#2026';
+    const bPw = 'Bob!Seal#2026';
+    await core.register({ username: 'seal_alice', password: aPw });
+    await core.register({ username: 'seal_bob', password: bPw, role: 'member' });
+
+    // Unsigned seal MUST NOT attribute actorId to recipient!
+    const unsigned = await core.sealForAccount('seal_bob', 'anon-msg');
+    const logAfterUnsigned = await core.getAuditLog();
+    const lastUnsigned = logAfterUnsigned[logAfterUnsigned.length - 1];
+    assert.equal(lastUnsigned.type, 'PQ_MESSAGE_SEALED');
+    assert.equal(lastUnsigned.actorId, null);
+    const unsealedAnon = await core.unsealMessageWithMetadata('seal_bob', bPw, unsigned);
+    assert.equal(unsealedAnon.message, 'anon-msg');
+    assert.equal(unsealedAnon.schema, 'hisn-pq-sealed/v1');
+    assert.equal(unsealedAnon.senderVerified, false);
+    assert.equal(unsealedAnon.senderId, null);
+
+    // Signed v2 seal authenticates sender via hybrid Ed25519 + ML-DSA-87 signature
+    const signed = await core.sealForAccount('seal_bob', 'auth-msg', {
+      senderAuth: { username: 'seal_alice', password: aPw },
+    });
+    assert.equal(signed.schema, 'hisn-pq-sealed/v2');
+    assert.ok(signed.senderSignature);
+    const unsealedSigned = await core.unsealMessageWithMetadata('seal_bob', bPw, signed);
+    assert.equal(unsealedSigned.message, 'auth-msg');
+    assert.equal(unsealedSigned.schema, 'hisn-pq-sealed/v2');
+    assert.equal(unsealedSigned.senderVerified, true);
+    assert.equal(unsealedSigned.senderUsername, 'seal_alice');
+
+    // Tampering sender signature, senderUsername, or createdAt MUST fail closed!
+    await assert.rejects(
+      () =>
+        core.unsealMessageWithMetadata('seal_bob', bPw, {
+          ...signed,
+          createdAt: '2020-01-01T00:00:00.000Z',
+        }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    await assert.rejects(
+      () =>
+        core.unsealMessageWithMetadata('seal_bob', bPw, {
+          ...signed,
+          senderSignature: { ...signed.senderSignature, senderUsername: 'impostor' },
+        }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    const badEd = Buffer.from(signed.senderSignature.ed25519Sig, 'base64url');
+    badEd[0] ^= 0xff;
+    await assert.rejects(
+      () =>
+        core.unsealMessageWithMetadata('seal_bob', bPw, {
+          ...signed,
+          senderSignature: { ...signed.senderSignature, ed25519Sig: badEd.toString('base64url') },
+        }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+  });
+
+  // 30. validateAccountPrivatePayloadSchema strict field & key length guards
+  await check('account-private-payload-schema-validation', () => {
+    const id = generateHybridIdentityKeys();
+    const publicKeys = {
+      ed25519: bytesToBase64Url(id.ed25519Public),
+      mlDsa87: bytesToBase64Url(id.mlDsa87Public),
+      x25519: bytesToBase64Url(id.x25519Public),
+      mlKem1024: bytesToBase64Url(id.mlKem1024Public),
+    };
+    const expected = {
+      accountId: '11111111-1111-4111-8111-111111111111',
+      username: 'alice',
+      vaultId: '22222222-2222-4222-8222-222222222222',
+      publicKeys,
+    };
+    const valid = {
+      ...expected,
+      displayName: 'Alice',
+      ed25519SecretKey: bytesToBase64Url(id.ed25519Secret),
+      mlDsa87SecretKey: bytesToBase64Url(id.mlDsa87Secret),
+      x25519SecretKey: bytesToBase64Url(id.x25519Secret),
+      mlKem1024SecretKey: bytesToBase64Url(id.mlKem1024Secret),
+      totpSecret: null,
+      totpLastStepUsed: -1,
+      trustedDevices: { dev1: bytesToBase64Url(id.ed25519Public) },
+      secrets: { k: 'v' },
+      notes: '',
+    };
+    validateAccountPrivatePayloadSchema(valid, expected);
+
+    const rejects = [
+      { ...valid, extra: true },
+      { ...valid, ed25519SecretKey: bytesToBase64Url(randomBytes(16)) },
+      { ...valid, totpLastStepUsed: -2 },
+      { ...valid, totpSecret: 'NOT!BASE32' },
+      { ...valid, trustedDevices: { dev1: bytesToBase64Url(randomBytes(16)) } },
+      { ...valid, secrets: JSON.parse('{"__proto__":"x"}') },
+      { ...valid, notes: 'x'.repeat(70_000) },
+    ];
+    for (const bad of rejects) {
+      assert.throws(() => validateAccountPrivatePayloadSchema(bad, expected), (err) => err instanceof HisnError);
+    }
+  });
+
+  // 31. CLI secret handling (--totp-env/--token-env/--msg-env/--*-stdin) & symlink traversal matrix
+  await check('cli-env-stdin-secrets-and-symlink-traversal-matrix', async () => {
+    const cliDir = path.join(tmpRoot, 'cli-hardened');
+    const outsideDir = path.join(tmpRoot, 'cli-outside');
+    await fs.mkdir(cliDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    const cliBin = path.resolve('dist-lib/cli.js');
+    const runCli = async (args, envExtra = {}, stdinText = null) => {
+      return new Promise((resolve) => {
+        import('node:child_process').then(({ spawn }) => {
+          const child = spawn(process.execPath, [cliBin, ...args], {
+            cwd: cliDir,
+            env: { ...process.env, ...envExtra },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (d) => (stdout += d.toString()));
+          child.stderr.on('data', (d) => (stderr += d.toString()));
+          child.on('close', (code) => resolve({ code, stdout, stderr }));
+          if (stdinText !== null) child.stdin.write(stdinText);
+          child.stdin.end();
+        });
+      });
+    };
+
+    const pw = 'Cli!Hardened#2026';
+    const rInit = await runCli(['init', '--kdf', 'interactive', '--json']);
+    assert.equal(rInit.code, 0, rInit.stderr);
+    const rReg = await runCli(
+      ['register', '--user', 'cli_user', '--kdf', 'interactive', '--password-env', 'HISN_PW', '--json'],
+      { HISN_PW: pw },
+    );
+    assert.equal(rReg.code, 0, rReg.stderr);
+    const tok = JSON.parse(rReg.stdout).sessionToken;
+
+    // Verify token via --token-env (no argv leak!)
+    const rVerify = await runCli(['verify', '--token-env', 'HISN_TOK', '--json'], { HISN_TOK: tok });
+    assert.equal(rVerify.code, 0, rVerify.stderr);
+    assert.equal(JSON.parse(rVerify.stdout).valid, true);
+
+    // Reject multiple *-stdin flags in the same command
+    const rMultiStdin = await runCli(['revoke', '--user', 'cli_user', '--token-stdin', '--password-stdin', '--json'], {}, 'x\n');
+    assert.notEqual(rMultiStdin.code, 0);
+
+    // Enable TOTP & login via --totp-env
+    const rTotp = await runCli(['totp', 'enable', '--user', 'cli_user', '--password-env', 'HISN_PW', '--json'], { HISN_PW: pw });
+    assert.equal(rTotp.code, 0, rTotp.stderr);
+    const totpSecret = JSON.parse(rTotp.stdout).secret;
+    const totpCode = computeTotpCode(totpSecret, Math.floor(Date.now() / 30_000));
+    const rLoginEnv = await runCli(
+      ['login', '--user', 'cli_user', '--password-env', 'HISN_PW', '--totp-env', 'HISN_TOTP', '--json'],
+      { HISN_PW: pw, HISN_TOTP: totpCode },
+    );
+    assert.equal(rLoginEnv.code, 0, rLoginEnv.stderr);
+    assert.equal(JSON.parse(rLoginEnv.stdout).claims.mfa, true);
+
+    // Seal v2 using --msg-env and write atomically to file
+    const rSeal = await runCli(
+      ['seal', '--to', 'cli_user', '--msg-env', 'HISN_MSG', '--seal-v2', '--out', 'msg.json', '--json'],
+      { HISN_MSG: 'cli-secret-v2-message' },
+    );
+    assert.equal(rSeal.code, 0, rSeal.stderr);
+
+    // Unseal with next TOTP step via --totp-stdin
+    const nextCode = computeTotpCode(totpSecret, Math.floor(Date.now() / 30_000) + 1);
+    const rUnseal = await runCli(
+      ['unseal', '--user', 'cli_user', '--password-env', 'HISN_PW', '--totp-stdin', '--in', 'msg.json', '--json'],
+      { HISN_PW: pw },
+      nextCode + '\n',
+    );
+    assert.equal(rUnseal.code, 0, rUnseal.stderr);
+    const unsealedJson = JSON.parse(rUnseal.stdout);
+    assert.equal(unsealedJson.message, 'cli-secret-v2-message');
+    assert.equal(unsealedJson.schema, 'hisn-pq-sealed/v2');
+
+    // Symlink traversal matrix on CLI read & write
+    const outsideFile = path.join(outsideDir, 'secret.json');
+    await fs.writeFile(outsideFile, await fs.readFile(path.join(cliDir, 'msg.json'), 'utf8'), 'utf8');
+    await fs.symlink(outsideFile, path.join(cliDir, 'direct-link.json'));
+    await fs.symlink(outsideDir, path.join(cliDir, 'dir-link'));
+    await fs.symlink(path.join(cliDir, 'direct-link.json'), path.join(cliDir, 'chain-link.json'));
+
+    for (const badPath of ['direct-link.json', 'dir-link/secret.json', 'chain-link.json', '../cli-outside/secret.json', 'missing.json']) {
+      const rBadRead = await runCli(
+        ['unseal', '--user', 'cli_user', '--password-env', 'HISN_PW', '--in', badPath, '--json'],
+        { HISN_PW: pw },
+      );
+      assert.notEqual(rBadRead.code, 0, `CLI must reject read from ${badPath}`);
+    }
+    const rBadWrite = await runCli(
+      ['seal', '--to', 'cli_user', '--msg-env', 'HISN_MSG', '--out', 'direct-link.json', '--json'],
+      { HISN_MSG: 'x' },
+    );
+    assert.notEqual(rBadWrite.code, 0, 'CLI must reject write to symlink');
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);

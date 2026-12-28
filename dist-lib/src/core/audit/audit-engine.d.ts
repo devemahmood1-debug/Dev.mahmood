@@ -25,6 +25,15 @@ export declare function appendAuditEntry(state: VaultState, type: AuditEventType
     mlDsa87Secret: Uint8Array;
 }): AuditEntry;
 /**
+ * Explicitly creates and stores a hybrid-signed checkpoint anchoring the entire
+ * current audit log (`unanchoredTailCount === 0`), typically after unsigned events
+ * such as failed logins, exports, or unsigned sealed messages.
+ */
+export declare function createSignedAuditCheckpoint(state: VaultState, signerId: string, signer: {
+    ed25519Secret: Uint8Array;
+    mlDsa87Secret: Uint8Array;
+}): SignedAuditCheckpoint;
+/**
  * Cross-checks signed `TOKEN_REVOKED` audit entries against `state.revokedTokenIds`.
  * Detects if an attacker deletes an unexpired JTI from `revokedTokenIds` while keeping the audit entry.
  */

@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: MIT
  */
-import { AccountRole, AccountSummary, AuditEntry, AuditVerificationResult, BackupBundle, CipherSuiteId, DeviceChallenge, KdfProfileId, LoginResult, OwnerApprovalToken, Permission, RegisterResult, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter, VaultIntegrityResult, VaultState, VerifiedSession } from './types.ts';
+import { AccountRole, AccountSummary, AuditEntry, AuditVerificationResult, BackupBundle, BackupImportOptions, CipherSuiteId, DeviceChallenge, KdfProfileId, LoginResult, OwnerApprovalToken, Permission, PolicyConfigSnapshot, RegisterResult, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter, UnsealResult, VaultIntegrityResult, VaultState, VerifiedSession } from './types.ts';
 import { AuditExportReport } from './audit/audit-engine.ts';
 import { ChallengeStore, DeviceProof } from './authentication/session-engine.ts';
 import { AbacPolicy, AccessDecision, PolicyEngine } from './authorization/policy-engine.ts';
@@ -24,6 +24,11 @@ export interface HisnCoreOptions {
     minManifestVersion?: number;
     /** Optional pluggable challenge store for single-use device proof nonces */
     challengeStore?: ChallengeStore;
+    /**
+     * When true, fails closed on populated vaults that do not contain a persisted,
+     * integrity-verified `policyConfig` snapshot.
+     */
+    requirePolicyConfig?: boolean;
 }
 export interface AuthorityCredentials {
     username: string;
@@ -74,6 +79,8 @@ export declare class HisnCore {
     private readonly minPasswordLength;
     private readonly expectedRootFingerprint;
     private readonly minManifestVersion;
+    private readonly requirePolicyConfig;
+    private loadedPolicyFingerprint;
     readonly policy: PolicyEngine;
     private readonly permissionEngine;
     private readonly sessionEngine;
@@ -98,6 +105,9 @@ export declare class HisnCore {
     private verifyManifestInternal;
     private assertManifestValid;
     private assertAccountIdentityValid;
+    private verifyPolicyConfigInternal;
+    private syncPersistedPoliciesIfPresent;
+    private assertPolicyConfigValid;
     private appendAudit;
     private buildPasswordWrap;
     private buildRecoveryWrap;
@@ -165,6 +175,12 @@ export declare class HisnCore {
     addPolicy(policy: AbacPolicy): void;
     removePolicy(policyId: string): boolean;
     /**
+     * Persists the active (or provided) ABAC policy set inside the vault state with a
+     * monotonic version, canonical SHA-512 hash, and hybrid root-owner signature.
+     * Logs a signed `POLICY_CONFIG_UPDATED` audit entry and updates the audit checkpoint.
+     */
+    persistPolicies(ownerAuth: AuthorityCredentials, policies?: readonly AbacPolicy[]): Promise<PolicyConfigSnapshot>;
+    /**
      * P0/P1 FIX:
      * - Verifies token format, strict claims schema, account identity, and BOTH hybrid signatures BEFORE revoking.
      * - Requires verified `signerAuth` (token owner or root owner) so `TOKEN_REVOKED` is ALWAYS hybrid-signed
@@ -220,6 +236,11 @@ export declare class HisnCore {
     getStateSnapshot(): Promise<VaultState>;
     getAuditLog(): Promise<AuditEntry[]>;
     getAuditCheckpoint(): Promise<SignedAuditCheckpoint | null>;
+    /**
+     * Explicitly signs a new `AUDIT_CHECKPOINT_CREATED` entry and updates `auditCheckpoint`
+     * so any unanchored tail entries (e.g. failed logins, exports, unsigned seals) are anchored.
+     */
+    createAuditCheckpoint(signerAuth: AuthorityCredentials): Promise<SignedAuditCheckpoint>;
     verifyVaultIntegrity(externalCheckpoint?: SignedAuditCheckpoint): Promise<VaultIntegrityResult>;
     setSecret(username: string, password: string, key: string, value: string, totpCode?: string, options?: VaultOperationOptions): Promise<void>;
     deleteSecret(username: string, password: string, key: string, totpCode?: string, options?: VaultOperationOptions): Promise<void>;
@@ -229,7 +250,11 @@ export declare class HisnCore {
      */
     getSecret(username: string, password: string, key: string, totpCode?: string, options?: VaultOperationOptions): Promise<string | null>;
     getSecrets(username: string, password: string, totpCode?: string, options?: VaultOperationOptions): Promise<Record<string, string>>;
-    sealForAccount(recipientUsername: string, plaintextMessage: string): Promise<SealedMessageBundle>;
+    sealForAccount(recipientUsername: string, plaintextMessage: string, options?: {
+        version?: 1 | 2;
+        senderAuth?: AuthorityCredentials;
+    }): Promise<SealedMessageBundle>;
+    unsealMessageWithMetadata(username: string, password: string, bundle: SealedMessageBundle, totpCode?: string, options?: VaultOperationOptions): Promise<UnsealResult>;
     unsealMessage(username: string, password: string, bundle: SealedMessageBundle, totpCode?: string, options?: VaultOperationOptions): Promise<string>;
     enableTotp(username: string, password: string, currentTotpCode?: string): Promise<{
         secret: string;
@@ -248,7 +273,7 @@ export declare class HisnCore {
         manifestVersion: number | null;
     }>;
     exportBackup(passphrase: string, profile?: KdfProfileId): Promise<BackupBundle>;
-    importBackup(bundle: BackupBundle, passphrase: string, ownerAuth?: AuthorityCredentials): Promise<VaultState>;
+    importBackup(bundle: BackupBundle, passphrase: string, ownerAuth?: AuthorityCredentials, optionsOrExternalCheckpoint?: SignedAuditCheckpoint | BackupImportOptions): Promise<VaultState>;
     /**
      * CRITICAL FIX #1:
      * - Missing `auditCheckpoint` in a populated vault MUST FAIL!

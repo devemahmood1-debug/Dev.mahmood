@@ -12,5 +12,8 @@ export declare class IntegrityEngine {
     }, pin: {
         rootFp: string | null;
         pinnedMatch: boolean | null;
-    }, externalCheckpoint?: SignedAuditCheckpoint): VaultIntegrityResult;
+    }, externalCheckpoint?: SignedAuditCheckpoint, policyCheck?: {
+        valid: boolean;
+        reason: string | null;
+    }): VaultIntegrityResult;
 }

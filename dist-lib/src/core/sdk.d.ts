@@ -9,7 +9,7 @@
 import { HisnCore, AuthorityCredentials, AuthorizationContext, LoginInput, RegisterInput, VaultOperationOptions } from './engine.ts';
 import { ChallengeStore } from './authentication/session-engine.ts';
 import { AbacPolicy, AccessDecision } from './policy.ts';
-import { AccountRole, BackupBundle, CipherSuiteId, KdfProfileId, OwnerApprovalToken, Permission, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter } from './types.ts';
+import { AccountRole, BackupBundle, BackupImportOptions, CipherSuiteId, KdfProfileId, OwnerApprovalToken, Permission, PolicyConfigSnapshot, SealedMessageBundle, SignedAuditCheckpoint, StorageAdapter } from './types.ts';
 export interface HisnCreateOptions {
     storage: StorageAdapter;
     security?: {
@@ -18,6 +18,7 @@ export interface HisnCreateOptions {
         minPasswordLength?: number;
         expectedRootFingerprint?: string;
         minManifestVersion?: number;
+        requirePolicyConfig?: boolean;
     };
     challengeStore?: ChallengeStore;
     policies?: AbacPolicy[];
@@ -67,6 +68,7 @@ export interface HisnPlatform {
         addPolicy: (policy: AbacPolicy) => void;
         removePolicy: (policyId: string) => boolean;
         listPolicies: () => AbacPolicy[];
+        persistPolicies: (ownerAuth: AuthorityCredentials, policies?: readonly AbacPolicy[]) => Promise<PolicyConfigSnapshot>;
     };
     /** Multi-Factor Authentication (TOTP RFC 6238) */
     readonly totp: {
@@ -79,8 +81,12 @@ export interface HisnPlatform {
         getSecrets: (username: string, password: string, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['getSecrets']>;
         setSecret: (username: string, password: string, key: string, value: string, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['setSecret']>;
         deleteSecret: (username: string, password: string, key: string, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['deleteSecret']>;
-        sealFor: (recipientUsername: string, message: string) => ReturnType<HisnCore['sealForAccount']>;
+        sealFor: (recipientUsername: string, message: string, options?: {
+            version?: 1 | 2;
+            senderAuth?: AuthorityCredentials;
+        }) => ReturnType<HisnCore['sealForAccount']>;
         unseal: (username: string, password: string, bundle: SealedMessageBundle, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['unsealMessage']>;
+        unsealWithMetadata: (username: string, password: string, bundle: SealedMessageBundle, totpCode?: string, options?: VaultOperationOptions) => ReturnType<HisnCore['unsealMessageWithMetadata']>;
     };
     /** Recovery Engine */
     readonly recovery: {
@@ -89,12 +95,13 @@ export interface HisnPlatform {
     /** Backup Engine */
     readonly backup: {
         export: (passphrase: string, profile?: KdfProfileId) => ReturnType<HisnCore['exportBackup']>;
-        import: (bundle: BackupBundle, passphrase: string, ownerAuth?: AuthorityCredentials) => ReturnType<HisnCore['importBackup']>;
+        import: (bundle: BackupBundle, passphrase: string, ownerAuth?: AuthorityCredentials, optionsOrExternalCheckpoint?: SignedAuditCheckpoint | BackupImportOptions) => ReturnType<HisnCore['importBackup']>;
     };
     /** Audit Engine */
     readonly audit: {
         list: () => ReturnType<HisnCore['getAuditLog']>;
         checkpoint: () => ReturnType<HisnCore['getAuditCheckpoint']>;
+        createCheckpoint: (signerAuth: AuthorityCredentials) => ReturnType<HisnCore['createAuditCheckpoint']>;
         verify: (externalCheckpoint?: SignedAuditCheckpoint) => ReturnType<HisnCore['verifyAuditLog']>;
         simulateTamper: () => ReturnType<HisnCore['simulateAuditTamper']>;
         exportReport: (externalCheckpoint?: SignedAuditCheckpoint) => ReturnType<HisnCore['exportAuditReport']>;

@@ -4,18 +4,19 @@
  */
 import { KDF_PROFILES, assessPassword, assertValidKdfParams, base64UrlToBytes, buildOtpAuthUri, bytesToBase64Url, bytesToUtf8, constantTimeEqual, decryptEnvelope, deriveDekSubkeys, derivePasswordKeys, encryptEnvelope, expandDomainKeys, generateHybridIdentityKeys, generateRecoveryKey, generateTotpSecret, hybridSign, hybridVerify, keyFingerprint, parseRecoveryKey, randomBytes, rootOwnerFingerprint, sha512Base64Url, strictBase64UrlToBytes, utf8ToBytes, uuidV4, zeroize, } from './crypto.js';
 import { HisnError, ROLE_PERMISSIONS, } from './types.js';
-import { appendAuditEntry, buildAuditExportReport, verifyAuditLogState, } from './audit/audit-engine.js';
+import { appendAuditEntry, buildAuditExportReport, createSignedAuditCheckpoint, getKnownSigningKeys, verifyAuditLogState, } from './audit/audit-engine.js';
 import { SessionEngine } from './authentication/session-engine.js';
 import { TotpEngine } from './authentication/totp-engine.js';
 import { PermissionEngine } from './authorization/permission-engine.js';
-import { PolicyEngine } from './authorization/policy-engine.js';
+import { PolicyEngine, computePolicyConfigHash, } from './authorization/policy-engine.js';
 import { buildSecurityHealthReport } from './health.js';
 import { normalizeDeviceId } from './identity/identity-validator.js';
 import { IntegrityEngine } from './integrity/integrity-engine.js';
 import { KeyManager } from './keys/key-manager.js';
 import { VaultEngine } from './vault/vault-engine.js';
-import { CRYPTO_KEY_LENGTHS, pruneRevokedTokens, validateBackupBundleSchema, validateVaultStateSchema, } from './validation.js';
+import { CRYPTO_KEY_LENGTHS, pruneRevokedTokens, validateAccountPrivatePayloadSchema, validateBackupBundleSchema, validateVaultStateSchema, } from './validation.js';
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const VALID_ROLES = new Set(['owner', 'admin', 'member', 'viewer']);
 const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
 const MAX_SECRET_KEY_LEN = 128;
 const MAX_SECRET_VAL_LEN = 64 * 1024;
@@ -78,6 +79,9 @@ function canonicalSelfCertContent(c) {
         c.publicKeys.mlKem1024,
     ]));
 }
+function canonicalPolicyConfigContent(pc, vaultId) {
+    return utf8ToBytes(JSON.stringify([pc.v, pc.version, vaultId, pc.hash, pc.updatedAt, pc.signerId ?? '']));
+}
 function dekWrapAad(accountId, purpose) {
     return `dek-wrap:${accountId}:${purpose}`;
 }
@@ -113,6 +117,8 @@ export class HisnCore {
     minPasswordLength;
     expectedRootFingerprint;
     minManifestVersion;
+    requirePolicyConfig;
+    loadedPolicyFingerprint = null;
     policy = new PolicyEngine();
     permissionEngine = new PermissionEngine(this.policy);
     sessionEngine;
@@ -130,6 +136,7 @@ export class HisnCore {
             typeof options.minManifestVersion === 'number' && Number.isInteger(options.minManifestVersion)
                 ? options.minManifestVersion
                 : null;
+        this.requirePolicyConfig = options.requirePolicyConfig === true;
         this.sessionEngine = new SessionEngine(options.challengeStore);
     }
     async isInitialized() {
@@ -161,6 +168,7 @@ export class HisnCore {
         return this.storage.withLock(async () => {
             const existing = await this.storage.read();
             if (existing) {
+                this.assertPolicyConfigValid(existing, true);
                 return existing;
             }
             const state = this.createInitialState(options);
@@ -170,8 +178,10 @@ export class HisnCore {
     }
     async ensureStateUnlocked() {
         const existing = await this.storage.read();
-        if (existing)
+        if (existing) {
+            this.syncPersistedPoliciesIfPresent(existing);
             return existing;
+        }
         const state = this.createInitialState();
         await this.storage.write(state);
         return state;
@@ -361,6 +371,76 @@ export class HisnCore {
             throw new HisnError('CRYPTO_INTEGRITY', `شهادة مفاتيح الحساب (@${acc.username}) غير صالحة.`);
         }
     }
+    verifyPolicyConfigInternal(state) {
+        const pc = state.policyConfig;
+        const hasAccounts = Object.keys(state.accounts).length > 0;
+        if (!pc) {
+            if (this.requirePolicyConfig && hasAccounts) {
+                return {
+                    valid: false,
+                    reason: 'إعدادات سياسات ABAC المطلوبة (policyConfig) مفقودة في الخزنة.',
+                };
+            }
+            return { valid: true, reason: null };
+        }
+        let computedHash;
+        try {
+            computedHash = computePolicyConfigHash(pc.policies);
+        }
+        catch {
+            return { valid: false, reason: 'بنية سياسات ABAC المحفوظة تالفة ولا يمكن التحقق منها.' };
+        }
+        if (!constantTimeEqual(utf8ToBytes(computedHash), utf8ToBytes(pc.hash))) {
+            return {
+                valid: false,
+                reason: 'فشل التحقق من بصمة SHA-512 لسياسات ABAC المحفوظة (قد تكون معدّلة).',
+            };
+        }
+        if (pc.ed25519Sig || pc.mlDsa87Sig || pc.signerId) {
+            if (!pc.ed25519Sig || !pc.mlDsa87Sig || !pc.signerId) {
+                return { valid: false, reason: 'توقيع إعدادات سياسات ABAC ناقص.' };
+            }
+            if (!state.rootOwnerId || !state.rootOwnerPublicKeys || pc.signerId !== state.rootOwnerId) {
+                return { valid: false, reason: 'موقّع إعدادات سياسات ABAC ليس المالك الجذري للخزنة.' };
+            }
+            let check;
+            try {
+                check = hybridVerify(canonicalPolicyConfigContent(pc, state.vaultId), strictBase64UrlToBytes(pc.ed25519Sig), strictBase64UrlToBytes(pc.mlDsa87Sig), strictBase64UrlToBytes(state.rootOwnerPublicKeys.ed25519), strictBase64UrlToBytes(state.rootOwnerPublicKeys.mlDsa87));
+            }
+            catch {
+                return { valid: false, reason: 'ترميز توقيع إعدادات سياسات ABAC تالف.' };
+            }
+            if (!check.ed25519 || !check.mlDsa87) {
+                return { valid: false, reason: 'فشل التحقق من التوقيع الهجين (Ed25519 + ML-DSA-87) لإعدادات سياسات ABAC.' };
+            }
+        }
+        return { valid: true, reason: null };
+    }
+    syncPersistedPoliciesIfPresent(state) {
+        const pc = state.policyConfig;
+        if (!pc)
+            return;
+        const check = this.verifyPolicyConfigInternal(state);
+        if (!check.valid) {
+            throw new HisnError('CRYPTO_INTEGRITY', check.reason ?? 'فشل التحقق من سلامة سياسات ABAC المحفوظة.');
+        }
+        const fp = `${state.vaultId}:${pc.version}:${pc.hash}`;
+        if (this.loadedPolicyFingerprint !== fp) {
+            this.policy.replacePolicies(pc.policies);
+            this.loadedPolicyFingerprint = fp;
+        }
+    }
+    assertPolicyConfigValid(state, forceReload = false) {
+        const check = this.verifyPolicyConfigInternal(state);
+        if (!check.valid) {
+            throw new HisnError('CRYPTO_INTEGRITY', check.reason ?? 'فشل التحقق من سلامة سياسات ABAC المحفوظة.');
+        }
+        const pc = state.policyConfig;
+        if (pc && (forceReload || this.loadedPolicyFingerprint !== `${state.vaultId}:${pc.version}:${pc.hash}`)) {
+            this.policy.replacePolicies(pc.policies);
+            this.loadedPolicyFingerprint = `${state.vaultId}:${pc.version}:${pc.hash}`;
+        }
+    }
     appendAudit(state, type, actorId, detail, signer) {
         return appendAuditEntry(state, type, actorId, detail, signer);
     }
@@ -422,15 +502,17 @@ export class HisnCore {
         let raw = null;
         try {
             raw = decryptEnvelope(record.encryptedPayload, subkeys, payloadAad(record.id));
-            const payload = JSON.parse(bytesToUtf8(raw));
-            if (payload.accountId !== record.id ||
-                payload.username !== record.username ||
-                payload.vaultId !== state.vaultId ||
-                !payload.publicKeys ||
-                !publicKeysEqual(payload.publicKeys, record.publicKeys)) {
+            const parsed = JSON.parse(bytesToUtf8(raw));
+            validateAccountPrivatePayloadSchema(parsed, {
+                accountId: record.id,
+                username: record.username,
+                vaultId: state.vaultId,
+                publicKeys: record.publicKeys,
+            });
+            if (!publicKeysEqual(parsed.publicKeys, record.publicKeys)) {
                 throw new HisnError('CRYPTO_INTEGRITY', 'تم اكتشاف تعديل في معرّف الحساب أو مفاتيحه العامة داخل ملف الخزنة.');
             }
-            return payload;
+            return parsed;
         }
         finally {
             zeroize(subkeys.aesSivKey, subkeys.xchachaKey, raw);
@@ -530,13 +612,17 @@ export class HisnCore {
                     }
                     throw new HisnError('TOTP_INVALID', 'رمز التحقق الثنائي غير صحيح أو سبق استخدامه.');
                 }
-                // Persist replay-protection counter SOLELY inside encrypted payload; never rely on or leak via plaintext record.totp.lastStepUsed
+                // Persist replay-protection counter SOLELY inside encrypted payload AND flush durably BEFORE any
+                // subsequent device proof, authorization gate, or storage write so a later failure cannot enable replay!
                 payload.totpLastStepUsed = totpCheck.matchedStep;
                 record.totp.enabled = true;
                 record.totp.lastStepUsed = -1;
                 record.encryptedPayload = this.encryptPayload(dek, payload, record.id, record.encryptedPayload.suite);
+                record.updatedAt = new Date(nowMs).toISOString();
+                await this.storage.write(state);
                 mfaVerified = true;
             }
+            this.assertPolicyConfigValid(state);
             let verifiedDeviceId;
             if (deviceProof) {
                 verifiedDeviceId = this.sessionEngine.verifyDeviceProof(state, record, payload, deviceProof, Math.floor(nowMs / 1000));
@@ -981,6 +1067,40 @@ export class HisnCore {
         return this.policy.removePolicy(policyId);
     }
     /**
+     * Persists the active (or provided) ABAC policy set inside the vault state with a
+     * monotonic version, canonical SHA-512 hash, and hybrid root-owner signature.
+     * Logs a signed `POLICY_CONFIG_UPDATED` audit entry and updates the audit checkpoint.
+     */
+    async persistPolicies(ownerAuth, policies) {
+        return this.storage.withLock(async () => {
+            const state = await this.ensureStateUnlocked();
+            const owner = await this.authenticateAndUnlock(state, ownerAuth.username, ownerAuth.password, ownerAuth.totpCode, Date.now());
+            try {
+                if (owner.record.id !== state.rootOwnerId || owner.record.role !== 'owner') {
+                    throw new HisnError('FORBIDDEN', 'حفظ وتوقيع سياسات ABAC يتطلب المالك الجذري للخزنة (owner).');
+                }
+                const nextList = policies !== undefined ? [...policies] : this.policy.listPolicies();
+                const stagedEngine = new PolicyEngine();
+                stagedEngine.replacePolicies(nextList);
+                const nextVersion = (state.policyConfig?.version ?? 0) + 1;
+                const snapshot = stagedEngine.exportPolicySnapshot(nextVersion);
+                snapshot.signerId = owner.record.id;
+                const sigs = hybridSign(canonicalPolicyConfigContent(snapshot, state.vaultId), owner.edSecret, owner.pqSecret);
+                snapshot.ed25519Sig = bytesToBase64Url(sigs.ed25519Sig);
+                snapshot.mlDsa87Sig = bytesToBase64Url(sigs.mlDsa87Sig);
+                state.policyConfig = snapshot;
+                this.appendAudit(state, 'POLICY_CONFIG_UPDATED', owner.record.id, `version=${snapshot.version} count=${snapshot.policies.length} hash=${snapshot.hash.slice(0, 16)}`, { ed25519Secret: owner.edSecret, mlDsa87Secret: owner.pqSecret });
+                await this.storage.write(state);
+                this.policy.replacePolicies(snapshot.policies);
+                this.loadedPolicyFingerprint = `${state.vaultId}:${snapshot.version}:${snapshot.hash}`;
+                return JSON.parse(JSON.stringify(snapshot));
+            }
+            finally {
+                this.disposeUnlocked(owner);
+            }
+        });
+    }
+    /**
      * P0/P1 FIX:
      * - Verifies token format, strict claims schema, account identity, and BOTH hybrid signatures BEFORE revoking.
      * - Requires verified `signerAuth` (token owner or root owner) so `TOKEN_REVOKED` is ALWAYS hybrid-signed
@@ -1103,6 +1223,31 @@ export class HisnCore {
         const state = await this.storage.read();
         return state?.auditCheckpoint ? { ...state.auditCheckpoint } : null;
     }
+    /**
+     * Explicitly signs a new `AUDIT_CHECKPOINT_CREATED` entry and updates `auditCheckpoint`
+     * so any unanchored tail entries (e.g. failed logins, exports, unsigned seals) are anchored.
+     */
+    async createAuditCheckpoint(signerAuth) {
+        return this.storage.withLock(async () => {
+            const state = await this.ensureStateUnlocked();
+            const signer = await this.authenticateAndUnlock(state, signerAuth.username, signerAuth.password, signerAuth.totpCode, Date.now());
+            try {
+                if (signer.record.id !== state.rootOwnerId && signer.record.role !== 'owner' && signer.record.role !== 'admin') {
+                    throw new HisnError('FORBIDDEN', 'إنشاء نقطة تثبيت جديدة لسجل التدقيق يتطلب صلاحية owner أو admin.');
+                }
+                this.appendAudit(state, 'AUDIT_CHECKPOINT_CREATED', signer.record.id, `prevLen=${state.auditLog.length}`, { ed25519Secret: signer.edSecret, mlDsa87Secret: signer.pqSecret });
+                const cp = createSignedAuditCheckpoint(state, signer.record.id, {
+                    ed25519Secret: signer.edSecret,
+                    mlDsa87Secret: signer.pqSecret,
+                });
+                await this.storage.write(state);
+                return { ...cp };
+            }
+            finally {
+                this.disposeUnlocked(signer);
+            }
+        });
+    }
     async verifyVaultIntegrity(externalCheckpoint) {
         let state;
         try {
@@ -1117,6 +1262,10 @@ export class HisnCore {
                     pinnedMatch: null,
                     manifestValid: false,
                     auditValid: false,
+                    anchored: false,
+                    latestCheckpointIndex: null,
+                    unanchoredTailCount: 0,
+                    warnings: [],
                     issues: [err.message],
                 };
             }
@@ -1127,7 +1276,8 @@ export class HisnCore {
         }
         const pin = this.verifyRootPin(state);
         const manifest = this.verifyManifestInternal(state);
-        return this.integrityEngine.verify(state, manifest, pin, externalCheckpoint);
+        const policyCheck = this.verifyPolicyConfigInternal(state);
+        return this.integrityEngine.verify(state, manifest, pin, externalCheckpoint, policyCheck);
     }
     async setSecret(username, password, key, value, totpCode, options) {
         const safeKey = assertSafeKey(key, 'اسم المفتاح');
@@ -1241,7 +1391,7 @@ export class HisnCore {
             }
         });
     }
-    async sealForAccount(recipientUsername, plaintextMessage) {
+    async sealForAccount(recipientUsername, plaintextMessage, options) {
         return this.storage.withLock(async () => {
             const state = await this.ensureStateUnlocked();
             const normRecipient = normalizeUsername(recipientUsername);
@@ -1249,16 +1399,37 @@ export class HisnCore {
             if (!recipient) {
                 throw new HisnError('NOT_FOUND', 'الحساب المستقبِل غير موجود.');
             }
-            // CRITICAL FIX #3: verify recipient's encryption public keys (manifest OR selfCert) BEFORE sealing!
+            // Verify recipient's encryption public keys (manifest OR selfCert) BEFORE sealing!
             this.assertAccountIdentityValid(state, recipient);
-            const bundle = this.vaultEngine.sealForRecipient(recipient, plaintextMessage);
-            this.appendAudit(state, 'PQ_MESSAGE_SEALED', recipient.id, `recipient=${recipient.username}`);
+            if (options?.senderAuth) {
+                const sender = await this.authenticateAndUnlock(state, options.senderAuth.username, options.senderAuth.password, options.senderAuth.totpCode, Date.now());
+                try {
+                    const bundle = this.vaultEngine.sealForRecipientV2(recipient, plaintextMessage, {
+                        id: sender.record.id,
+                        username: sender.record.username,
+                        ed25519Secret: sender.edSecret,
+                        mlDsa87Secret: sender.pqSecret,
+                    });
+                    this.appendAudit(state, 'PQ_MESSAGE_SEALED', sender.record.id, `recipient=${recipient.username} mode=signed schema=hisn-pq-sealed/v2`, { ed25519Secret: sender.edSecret, mlDsa87Secret: sender.pqSecret });
+                    await this.storage.write(state);
+                    return bundle;
+                }
+                finally {
+                    this.disposeUnlocked(sender);
+                }
+            }
+            const useV2 = options?.version === 2;
+            const bundle = useV2
+                ? this.vaultEngine.sealForRecipientV2(recipient, plaintextMessage)
+                : this.vaultEngine.sealForRecipient(recipient, plaintextMessage);
+            // Do NOT attribute unsigned sealing to the recipient as actorId!
+            this.appendAudit(state, 'PQ_MESSAGE_SEALED', null, `recipient=${recipient.username} mode=unsigned schema=${bundle.schema}`);
             await this.storage.write(state);
             return bundle;
         });
     }
-    async unsealMessage(username, password, bundle, totpCode, options) {
-        if (!bundle || bundle.schema !== 'hisn-pq-sealed/v1') {
+    async unsealMessageWithMetadata(username, password, bundle, totpCode, options) {
+        if (!bundle || (bundle.schema !== 'hisn-pq-sealed/v1' && bundle.schema !== 'hisn-pq-sealed/v2')) {
             throw new HisnError('CRYPTO_INTEGRITY', 'صيغة الرسالة المختومة غير صالحة.');
         }
         return this.storage.withLock(async () => {
@@ -1270,18 +1441,22 @@ export class HisnCore {
                     action: 'unseal',
                     ownerApproval: options?.ownerApproval,
                 });
-                const text = this.vaultEngine.unsealForAccount(unlocked.record, unlocked.payload, bundle);
-                this.appendAudit(state, 'PQ_MESSAGE_UNSEALED', unlocked.record.id, `recipient=${unlocked.record.username}`, {
+                const result = this.vaultEngine.unsealWithMetadata(unlocked.record, unlocked.payload, bundle, (senderId) => getKnownSigningKeys(state, senderId));
+                this.appendAudit(state, 'PQ_MESSAGE_UNSEALED', unlocked.record.id, `recipient=${unlocked.record.username} schema=${result.schema} senderVerified=${result.senderVerified ? 1 : 0}${result.senderUsername ? ` sender=${result.senderUsername}` : ''}`, {
                     ed25519Secret: unlocked.edSecret,
                     mlDsa87Secret: unlocked.pqSecret,
                 });
                 await this.storage.write(state);
-                return text;
+                return result;
             }
             finally {
                 this.disposeUnlocked(unlocked);
             }
         });
+    }
+    async unsealMessage(username, password, bundle, totpCode, options) {
+        const res = await this.unsealMessageWithMetadata(username, password, bundle, totpCode, options);
+        return res.message;
     }
     async enableTotp(username, password, currentTotpCode) {
         return this.storage.withLock(async () => {
@@ -1411,6 +1586,9 @@ export class HisnCore {
         });
     }
     async setRole(ownerAuth, targetUsername, newRole) {
+        if (typeof newRole !== 'string' || !VALID_ROLES.has(newRole)) {
+            throw new HisnError('INVALID_INPUT', 'الدور المطلوب غير صالح. الأدوار المدعومة: owner, admin, member, viewer.');
+        }
         return this.storage.withLock(async () => {
             const state = await this.ensureStateUnlocked();
             const owner = await this.authenticateAndUnlock(state, ownerAuth.username, ownerAuth.password, ownerAuth.totpCode, Date.now());
@@ -1523,8 +1701,11 @@ export class HisnCore {
             }
         });
     }
-    async importBackup(bundle, passphrase, ownerAuth) {
+    async importBackup(bundle, passphrase, ownerAuth, optionsOrExternalCheckpoint) {
         validateBackupBundleSchema(bundle);
+        const importOpts = optionsOrExternalCheckpoint && 'headHash' in optionsOrExternalCheckpoint
+            ? { externalCheckpoint: optionsOrExternalCheckpoint }
+            : (optionsOrExternalCheckpoint ?? {});
         return this.storage.withLock(async () => {
             const existing = await this.storage.read();
             let actingOwner = null;
@@ -1561,10 +1742,40 @@ export class HisnCore {
                 if (restored.vaultId !== bundle.vaultId) {
                     throw new HisnError('CRYPTO_INTEGRITY', 'عدم تطابق معرّف الخزنة (vaultId) بين غلاف النسخة الاحتياطية ومحتواها.');
                 }
-                // Full integrity verification: manifest + minManifestVersion + root pin + audit chain + checkpoint + revocation consistency
-                const pin = this.verifyRootPin(restored);
-                const manifestCheck = this.verifyManifestInternal(restored);
-                const integrity = this.integrityEngine.verify(restored, manifestCheck, pin);
+                // Enforce optional external root pin and minimum manifest version BEFORE replacing storage
+                const effectiveRootPin = importOpts.expectedRootFingerprint ?? this.expectedRootFingerprint;
+                let pin;
+                if (!restored.rootOwnerPublicKeys) {
+                    pin = effectiveRootPin ? { rootFp: null, pinnedMatch: false } : { rootFp: null, pinnedMatch: null };
+                }
+                else {
+                    const rootFp = rootOwnerFingerprint(restored.rootOwnerPublicKeys.ed25519, restored.rootOwnerPublicKeys.mlDsa87);
+                    pin = effectiveRootPin
+                        ? { rootFp, pinnedMatch: constantTimeEqual(utf8ToBytes(rootFp), utf8ToBytes(effectiveRootPin)) }
+                        : { rootFp, pinnedMatch: null };
+                }
+                const effectiveMinManifestVersion = importOpts.minManifestVersion !== undefined && this.minManifestVersion !== null
+                    ? Math.max(importOpts.minManifestVersion, this.minManifestVersion)
+                    : (importOpts.minManifestVersion ?? this.minManifestVersion);
+                let manifestCheck = this.verifyManifestInternal(restored);
+                if (pin.pinnedMatch === false) {
+                    manifestCheck = {
+                        valid: false,
+                        reason: 'بصمة المالك الجذري للنسخة الاحتياطية لا تطابق البصمة المثبتة (expectedRootFingerprint).',
+                    };
+                }
+                else if (manifestCheck.valid &&
+                    effectiveMinManifestVersion !== null &&
+                    restored.manifest &&
+                    restored.manifest.version < effectiveMinManifestVersion) {
+                    manifestCheck = {
+                        valid: false,
+                        reason: `إصدار المانيفست في النسخة الاحتياطية (${restored.manifest.version}) أقدم من الحد الأدنى المثبت (${effectiveMinManifestVersion}) — تم كشف محاولة إرجاع (rollback).`,
+                    };
+                }
+                const policyCheck = this.verifyPolicyConfigInternal(restored);
+                // Full integrity verification: manifest + externalCheckpoint + root pin + policyConfig + audit chain + revocation consistency
+                const integrity = this.integrityEngine.verify(restored, manifestCheck, pin, importOpts.externalCheckpoint, policyCheck);
                 if (!integrity.valid) {
                     throw new HisnError('CRYPTO_INTEGRITY', `النسخة الاحتياطية تفشل فحص النزاهة الشامل: ${integrity.issues.join(' | ')}`);
                 }
@@ -1590,6 +1801,13 @@ export class HisnCore {
                 zeroize(salt, plaintext, derived.aesSivKey, derived.xchachaKey, derived.authVerifier);
             }
             await this.storage.write(restoredToWrite);
+            if (restoredToWrite.policyConfig) {
+                this.policy.replacePolicies(restoredToWrite.policyConfig.policies);
+                this.loadedPolicyFingerprint = `${restoredToWrite.vaultId}:${restoredToWrite.policyConfig.version}:${restoredToWrite.policyConfig.hash}`;
+            }
+            else {
+                this.loadedPolicyFingerprint = null;
+            }
             return restoredToWrite;
         });
     }

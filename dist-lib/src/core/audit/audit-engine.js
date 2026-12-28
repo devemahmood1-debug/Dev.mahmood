@@ -27,6 +27,8 @@ export const ALWAYS_SIGNED_AUDIT_TYPES = new Set([
     'OWNER_APPROVAL_DENIED',
     'DEVICE_REGISTERED',
     'DEVICE_REVOKED',
+    'POLICY_CONFIG_UPDATED',
+    'AUDIT_CHECKPOINT_CREATED',
 ]);
 const SENSITIVE_FIELD_NAMES = new Set([
     'password',
@@ -200,6 +202,35 @@ export function appendAuditEntry(state, type, actorId, detail, signer) {
     state.auditLog.push(entry);
     state.updatedAt = base.timestamp;
     return entry;
+}
+/**
+ * Explicitly creates and stores a hybrid-signed checkpoint anchoring the entire
+ * current audit log (`unanchoredTailCount === 0`), typically after unsigned events
+ * such as failed logins, exports, or unsigned sealed messages.
+ */
+export function createSignedAuditCheckpoint(state, signerId, signer) {
+    if (state.auditLog.length === 0) {
+        throw new HisnError('INVALID_INPUT', 'سجل التدقيق فارغ ولا يمكن إنشاء نقطة تثبيت.');
+    }
+    const head = state.auditLog[state.auditLog.length - 1];
+    const signedCount = state.auditLog.filter((e) => e.expectSig && e.ed25519Sig && e.mlDsa87Sig).length;
+    const cpBase = {
+        index: head.index,
+        length: state.auditLog.length,
+        headHash: head.hash,
+        signedCount,
+        signerId,
+        timestamp: new Date().toISOString(),
+    };
+    const cpSigs = hybridSign(canonicalCheckpointContent(cpBase), signer.ed25519Secret, signer.mlDsa87Secret);
+    const cp = {
+        ...cpBase,
+        ed25519Sig: bytesToBase64Url(cpSigs.ed25519Sig),
+        mlDsa87Sig: bytesToBase64Url(cpSigs.mlDsa87Sig),
+    };
+    state.auditCheckpoint = cp;
+    state.updatedAt = cp.timestamp;
+    return cp;
 }
 /**
  * Cross-checks signed `TOKEN_REVOKED` audit entries against `state.revokedTokenIds`.

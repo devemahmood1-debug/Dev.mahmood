@@ -23,7 +23,8 @@
  * Every policy is strictly validated and deep-cloned on `addPolicy()` and `listPolicies()` so callers
  * can never mutate stored rules after insertion.
  */
-import { HisnError, ROLE_PERMISSIONS } from '../types.js';
+import { sha512Base64Url, utf8ToBytes } from '../crypto.js';
+import { HisnError, ROLE_PERMISSIONS, } from '../types.js';
 const ALLOWED_POLICY_KEYS = new Set([
     'id',
     'description',
@@ -58,7 +59,7 @@ function cloneStringArray(value, field, allowTrailingWildcard = false) {
         return trimmed;
     });
 }
-function validateAndClonePolicy(raw) {
+export function validateAndClonePolicy(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         throw new HisnError('INVALID_INPUT', 'تعريف السياسة يجب أن يكون كائناً صالحاً.');
     }
@@ -161,6 +162,36 @@ function matchesPolicyTarget(policy, request) {
     }
     return true;
 }
+function canonicalizePolicyValue(value) {
+    if (Array.isArray(value)) {
+        return value.map(canonicalizePolicyValue);
+    }
+    if (value && typeof value === 'object') {
+        const out = {};
+        for (const key of Object.keys(value).sort()) {
+            const v = value[key];
+            if (v !== undefined) {
+                out[key] = canonicalizePolicyValue(v);
+            }
+        }
+        return out;
+    }
+    return value;
+}
+/**
+ * Computes a deterministic SHA-512 Base64URL digest over a sorted, canonicalized
+ * representation of an ABAC policy set.
+ */
+export function computePolicyConfigHash(policies) {
+    const sorted = [...policies]
+        .map((p) => canonicalizePolicyValue(clonePolicyForExport(p)))
+        .sort((a, b) => {
+        const ai = String(a.id ?? '');
+        const bi = String(b.id ?? '');
+        return ai < bi ? -1 : ai > bi ? 1 : 0;
+    });
+    return sha512Base64Url(utf8ToBytes(JSON.stringify(sorted)));
+}
 export class PolicyEngine {
     policies = new Map();
     addPolicy(policy) {
@@ -172,6 +203,30 @@ export class PolicyEngine {
     }
     listPolicies() {
         return [...this.policies.values()].map(clonePolicyForExport);
+    }
+    replacePolicies(policies) {
+        const next = new Map();
+        for (const p of policies) {
+            const validated = validateAndClonePolicy(p);
+            if (next.has(validated.id)) {
+                throw new HisnError('INVALID_INPUT', `معرّف السياسة مكرر داخل قائمة السياسات: ${validated.id}`);
+            }
+            next.set(validated.id, validated);
+        }
+        this.policies.clear();
+        for (const [k, v] of next) {
+            this.policies.set(k, v);
+        }
+    }
+    exportPolicySnapshot(version, updatedAt = new Date().toISOString()) {
+        const list = this.listPolicies().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        return {
+            v: 1,
+            version,
+            hash: computePolicyConfigHash(list),
+            updatedAt,
+            policies: list,
+        };
     }
     clearPolicies() {
         this.policies.clear();

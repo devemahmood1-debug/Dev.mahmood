@@ -26,6 +26,9 @@ export interface SecurityHealthReport {
   audit: {
     totalEntries: number;
     hasCheckpoint: boolean;
+    anchored: boolean;
+    latestCheckpointIndex: number | null;
+    unanchoredTailCount: number;
   };
   recommendations: string[];
 }
@@ -69,6 +72,11 @@ export function buildSecurityHealthReport(
   if (kdfDistribution.interactive > 0) {
     recommendations.push('توجد حسابات تستخدم ملف KDF التفاعلي (16 MiB)؛ يُوصى بالترقية إلى standard (64 MiB) للاستخدام الحقيقي.');
   }
+  if (integrity.auditValid && integrity.unanchoredTailCount > 0) {
+    recommendations.push(
+      `يوجد ${integrity.unanchoredTailCount} سجل تدقيق غير مثبّت بعد آخر نقطة تثبيت موقّعة؛ نفّذ createAuditCheckpoint() لتثبيت الذيل.`,
+    );
+  }
   if (accounts.length > 0 && totpHintEnabled < accounts.length) {
     recommendations.push('فعّل المصادقة الثنائية (TOTP) للحسابات غير المحمية بعامل ثانٍ.');
   }
@@ -93,6 +101,9 @@ export function buildSecurityHealthReport(
     audit: {
       totalEntries: state?.auditLog.length ?? 0,
       hasCheckpoint: Boolean(state?.auditCheckpoint),
+      anchored: integrity.anchored,
+      latestCheckpointIndex: integrity.latestCheckpointIndex,
+      unanchoredTailCount: integrity.unanchoredTailCount,
     },
     recommendations,
   };

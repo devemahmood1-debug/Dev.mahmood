@@ -44,6 +44,8 @@ export const ALWAYS_SIGNED_AUDIT_TYPES = new Set<AuditEventType>([
   'OWNER_APPROVAL_DENIED',
   'DEVICE_REGISTERED',
   'DEVICE_REVOKED',
+  'POLICY_CONFIG_UPDATED',
+  'AUDIT_CHECKPOINT_CREATED',
 ]);
 
 const SENSITIVE_FIELD_NAMES = new Set([
@@ -240,6 +242,40 @@ export function appendAuditEntry(
   state.auditLog.push(entry);
   state.updatedAt = base.timestamp;
   return entry;
+}
+
+/**
+ * Explicitly creates and stores a hybrid-signed checkpoint anchoring the entire
+ * current audit log (`unanchoredTailCount === 0`), typically after unsigned events
+ * such as failed logins, exports, or unsigned sealed messages.
+ */
+export function createSignedAuditCheckpoint(
+  state: VaultState,
+  signerId: string,
+  signer: { ed25519Secret: Uint8Array; mlDsa87Secret: Uint8Array },
+): SignedAuditCheckpoint {
+  if (state.auditLog.length === 0) {
+    throw new HisnError('INVALID_INPUT', 'سجل التدقيق فارغ ولا يمكن إنشاء نقطة تثبيت.');
+  }
+  const head = state.auditLog[state.auditLog.length - 1];
+  const signedCount = state.auditLog.filter((e) => e.expectSig && e.ed25519Sig && e.mlDsa87Sig).length;
+  const cpBase: Omit<SignedAuditCheckpoint, 'ed25519Sig' | 'mlDsa87Sig'> = {
+    index: head.index,
+    length: state.auditLog.length,
+    headHash: head.hash,
+    signedCount,
+    signerId,
+    timestamp: new Date().toISOString(),
+  };
+  const cpSigs = hybridSign(canonicalCheckpointContent(cpBase), signer.ed25519Secret, signer.mlDsa87Secret);
+  const cp: SignedAuditCheckpoint = {
+    ...cpBase,
+    ed25519Sig: bytesToBase64Url(cpSigs.ed25519Sig),
+    mlDsa87Sig: bytesToBase64Url(cpSigs.mlDsa87Sig),
+  };
+  state.auditCheckpoint = cp;
+  state.updatedAt = cp.timestamp;
+  return cp;
 }
 
 /**

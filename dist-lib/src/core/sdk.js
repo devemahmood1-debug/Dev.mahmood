@@ -16,6 +16,7 @@ export const Hisn = {
             minPasswordLength: options.security?.minPasswordLength,
             expectedRootFingerprint: options.security?.expectedRootFingerprint,
             minManifestVersion: options.security?.minManifestVersion,
+            requirePolicyConfig: options.security?.requirePolicyConfig,
             challengeStore: options.challengeStore,
         });
         if (options.policies) {
@@ -55,6 +56,7 @@ export const Hisn = {
                 addPolicy: (policy) => core.addPolicy(policy),
                 removePolicy: (policyId) => core.removePolicy(policyId),
                 listPolicies: () => core.policy.listPolicies(),
+                persistPolicies: (ownerAuth, policies) => core.persistPolicies(ownerAuth, policies),
             },
             totp: {
                 enable: (username, password, existingTotp) => core.enableTotp(username, password, existingTotp),
@@ -65,19 +67,21 @@ export const Hisn = {
                 getSecrets: (username, password, totpCode, opOptions) => core.getSecrets(username, password, totpCode, opOptions),
                 setSecret: (username, password, key, value, totpCode, opOptions) => core.setSecret(username, password, key, value, totpCode, opOptions),
                 deleteSecret: (username, password, key, totpCode, opOptions) => core.deleteSecret(username, password, key, totpCode, opOptions),
-                sealFor: (recipientUsername, message) => core.sealForAccount(recipientUsername, message),
+                sealFor: (recipientUsername, message, sealOptions) => core.sealForAccount(recipientUsername, message, sealOptions),
                 unseal: (username, password, bundle, totpCode, opOptions) => core.unsealMessage(username, password, bundle, totpCode, opOptions),
+                unsealWithMetadata: (username, password, bundle, totpCode, opOptions) => core.unsealMessageWithMetadata(username, password, bundle, totpCode, opOptions),
             },
             recovery: {
                 recover: (username, recoveryKey, newPassword, allowWeak) => core.recoverAccount(username, recoveryKey, newPassword, allowWeak),
             },
             backup: {
                 export: (passphrase, profile) => core.exportBackup(passphrase, profile),
-                import: (bundle, passphrase, ownerAuth) => core.importBackup(bundle, passphrase, ownerAuth),
+                import: (bundle, passphrase, ownerAuth, optionsOrExternalCheckpoint) => core.importBackup(bundle, passphrase, ownerAuth, optionsOrExternalCheckpoint),
             },
             audit: {
                 list: () => core.getAuditLog(),
                 checkpoint: () => core.getAuditCheckpoint(),
+                createCheckpoint: (signerAuth) => core.createAuditCheckpoint(signerAuth),
                 verify: (externalCheckpoint) => core.verifyAuditLog(externalCheckpoint),
                 simulateTamper: () => core.simulateAuditTamper(),
                 exportReport: (externalCheckpoint) => core.exportAuditReport(externalCheckpoint),

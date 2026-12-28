@@ -121,6 +121,8 @@ export function bytesToUtf8(bytes: Uint8Array): string {
   return utf8Decoder.decode(bytes);
 }
 
+const MAX_CSPRNG_CHUNK_BYTES = 65_536; // Web Crypto getRandomValues() per-call limit
+
 export function randomBytes(length: number): Uint8Array {
   if (!Number.isInteger(length) || length <= 0 || length > 1024 * 1024) {
     throw new HisnError('INVALID_INPUT', 'طول البايتات العشوائية غير صالح.');
@@ -129,7 +131,10 @@ export function randomBytes(length: number): Uint8Array {
     throw new HisnError('CRYPTO_INTEGRITY', 'مصدر العشوائية الآمنة (CSPRNG) غير متوفر في هذه البيئة.');
   }
   const out = new Uint8Array(length);
-  globalThis.crypto.getRandomValues(out);
+  for (let offset = 0; offset < length; offset += MAX_CSPRNG_CHUNK_BYTES) {
+    const end = Math.min(offset + MAX_CSPRNG_CHUNK_BYTES, length);
+    globalThis.crypto.getRandomValues(out.subarray(offset, end));
+  }
   return out;
 }
 
@@ -141,6 +146,17 @@ export function zeroize(...buffers: Array<Uint8Array | null | undefined>): void 
   }
 }
 
+/**
+ * Best-effort fixed-iteration byte-array equality check.
+ *
+ * Security note (JS/JIT timing limitations):
+ * JavaScript engines (V8, SpiderMonkey, JavaScriptCore) perform JIT optimization,
+ * garbage collection, and speculative execution; managed runtimes cannot provide
+ * hardware-enforced, formal constant-time guarantees. This helper avoids early
+ * return on byte mismatch and accumulates differences over `max(a.length, b.length)`
+ * to reduce trivial byte-by-byte timing leaks, and does not compare secrets directly
+ * with `===`.
+ */
 export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) {
     return false;
@@ -363,11 +379,11 @@ export function decryptEnvelope(
     throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح فك التشفير غير صالح.');
   }
   const aad = utf8ToBytes(`hisn/v1|suite=${envelope.suite}|aad=${aadText}`);
-  const nOuter = base64UrlToBytes(envelope.nOuter);
+  const nOuter = strictBase64UrlToBytes(envelope.nOuter);
   if (nOuter.length !== 24) {
     throw new HisnError('CRYPTO_INTEGRITY', 'طول nonce الخارجي (XChaCha20-Poly1305) غير صالح.');
   }
-  const ct = base64UrlToBytes(envelope.ct);
+  const ct = strictBase64UrlToBytes(envelope.ct);
   if (ct.length < 16) {
     throw new HisnError('CRYPTO_INTEGRITY', 'النص المشفّر مبتور أو تالف.');
   }
@@ -380,7 +396,7 @@ export function decryptEnvelope(
       if (!envelope.nInner || typeof envelope.nInner !== 'string') {
         throw new HisnError('CRYPTO_INTEGRITY', 'بيانات التشفير المزدوج غير مكتملة.');
       }
-      const nInner = base64UrlToBytes(envelope.nInner);
+      const nInner = strictBase64UrlToBytes(envelope.nInner);
       if (nInner.length !== 12) {
         throw new HisnError('CRYPTO_INTEGRITY', 'طول nonce الداخلي (AES-256-GCM-SIV) غير صالح.');
       }
@@ -540,6 +556,167 @@ export function hybridKemDecapsulate(
     throw new HisnError('CRYPTO_INTEGRITY', 'فشل فك تغليف المفتاح الهجين (X25519 + ML-KEM-1024).');
   } finally {
     zeroize(xShared, pqShared, combined);
+  }
+}
+
+/**
+ * Canonical 4-byte big-endian length-prefixed concatenation used for unambiguous
+ * transcript binding in `hisn-pq-sealed/v2`.
+ */
+export function lengthPrefixedConcat(parts: readonly Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const part of parts) {
+    total += 4 + part.length;
+  }
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  let offset = 0;
+  for (const part of parts) {
+    view.setUint32(offset, part.length, false);
+    offset += 4;
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+export interface HybridKemV2Context {
+  recipientId: string;
+  senderId?: string | null;
+}
+
+function buildHybridKemV2Transcript(
+  ephemeralX25519Public: Uint8Array,
+  mlKem1024Ciphertext: Uint8Array,
+  recipientX25519Public: Uint8Array,
+  recipientMlKem1024Public: Uint8Array,
+  context: HybridKemV2Context,
+): Uint8Array {
+  return lengthPrefixedConcat([
+    utf8ToBytes('hisn-pq-sealed/v2'),
+    ephemeralX25519Public,
+    mlKem1024Ciphertext,
+    recipientX25519Public,
+    recipientMlKem1024Public,
+    utf8ToBytes(context.recipientId),
+    utf8ToBytes(context.senderId ?? ''),
+  ]);
+}
+
+/**
+ * Hybrid Post-Quantum KEM v2 (X25519 + ML-KEM-1024) with full canonical transcript binding.
+ *
+ * Binds `ephX || ctKEM || pkX || pkKEM || recipientId || senderId?` into the HKDF-SHA512 salt
+ * using 4-byte big-endian length-prefixed encoding, following modern hybrid KEM combiner
+ * transcript-binding patterns (e.g. X-Wing / IETF hybrid KEM drafts).
+ *
+ * Note: requires independent cryptographic review before production 1.0.0 adoption.
+ */
+export function hybridKemEncapsulateV2(
+  recipientX25519Public: Uint8Array,
+  recipientMlKem1024Public: Uint8Array,
+  context: HybridKemV2Context,
+): {
+  ephemeralX25519Public: Uint8Array;
+  mlKem1024Ciphertext: Uint8Array;
+  keys: { aesSivKey: Uint8Array; xchachaKey: Uint8Array };
+} {
+  if (!(recipientX25519Public instanceof Uint8Array) || recipientX25519Public.length !== 32) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح X25519 العام للمستقبِل غير صالح.');
+  }
+  if (!(recipientMlKem1024Public instanceof Uint8Array) || recipientMlKem1024Public.length !== 1568) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح ML-KEM-1024 العام للمستقبِل غير صالح.');
+  }
+  if (!context || typeof context.recipientId !== 'string' || !context.recipientId) {
+    throw new HisnError('INVALID_INPUT', 'سياق المستقبِل مطلوب لتغليف المفتاح الهجين v2.');
+  }
+  const eph = x25519.keygen();
+  let xShared: Uint8Array | null = null;
+  let pqShared: Uint8Array | null = null;
+  let combined: Uint8Array | null = null;
+  let transcript: Uint8Array | null = null;
+  try {
+    xShared = x25519.getSharedSecret(eph.secretKey, recipientX25519Public);
+    const enc = ml_kem1024.encapsulate(recipientMlKem1024Public);
+    pqShared = enc.sharedSecret;
+    combined = lengthPrefixedConcat([xShared, pqShared]);
+    transcript = buildHybridKemV2Transcript(
+      eph.publicKey,
+      enc.cipherText,
+      recipientX25519Public,
+      recipientMlKem1024Public,
+      context,
+    );
+    const salt = sha512(transcript);
+    const aesSivKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v2/hybrid-kem/aes-siv'), 32);
+    const xchachaKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v2/hybrid-kem/xchacha'), 32);
+    return {
+      ephemeralX25519Public: eph.publicKey,
+      mlKem1024Ciphertext: enc.cipherText,
+      keys: { aesSivKey, xchachaKey },
+    };
+  } catch (err) {
+    if (err instanceof HisnError) throw err;
+    throw new HisnError('CRYPTO_INTEGRITY', 'فشل تغليف المفتاح الهجين v2 (X25519 + ML-KEM-1024).');
+  } finally {
+    zeroize(eph.secretKey, xShared, pqShared, combined, transcript);
+  }
+}
+
+export function hybridKemDecapsulateV2(
+  ephemeralX25519Public: Uint8Array,
+  mlKem1024Ciphertext: Uint8Array,
+  recipientX25519Secret: Uint8Array,
+  recipientMlKem1024Secret: Uint8Array,
+  recipientX25519Public: Uint8Array,
+  recipientMlKem1024Public: Uint8Array,
+  context: HybridKemV2Context,
+): { aesSivKey: Uint8Array; xchachaKey: Uint8Array } {
+  if (!(ephemeralX25519Public instanceof Uint8Array) || ephemeralX25519Public.length !== 32) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح X25519 المؤقت غير صالح.');
+  }
+  if (!(mlKem1024Ciphertext instanceof Uint8Array) || mlKem1024Ciphertext.length !== 1568) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'طول النص المشفّر لمفتاح ML-KEM-1024 غير صالح.');
+  }
+  if (!(recipientX25519Secret instanceof Uint8Array) || recipientX25519Secret.length !== 32) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح X25519 السري غير صالح.');
+  }
+  if (!(recipientMlKem1024Secret instanceof Uint8Array) || recipientMlKem1024Secret.length !== 3168) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح ML-KEM-1024 السري غير صالح.');
+  }
+  if (!(recipientX25519Public instanceof Uint8Array) || recipientX25519Public.length !== 32) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح X25519 العام للمستقبِل غير صالح.');
+  }
+  if (!(recipientMlKem1024Public instanceof Uint8Array) || recipientMlKem1024Public.length !== 1568) {
+    throw new HisnError('CRYPTO_INTEGRITY', 'طول مفتاح ML-KEM-1024 العام للمستقبِل غير صالح.');
+  }
+  if (!context || typeof context.recipientId !== 'string' || !context.recipientId) {
+    throw new HisnError('INVALID_INPUT', 'سياق المستقبِل مطلوب لفك تغليف المفتاح الهجين v2.');
+  }
+  let xShared: Uint8Array | null = null;
+  let pqShared: Uint8Array | null = null;
+  let combined: Uint8Array | null = null;
+  let transcript: Uint8Array | null = null;
+  try {
+    xShared = x25519.getSharedSecret(recipientX25519Secret, ephemeralX25519Public);
+    pqShared = ml_kem1024.decapsulate(mlKem1024Ciphertext, recipientMlKem1024Secret);
+    combined = lengthPrefixedConcat([xShared, pqShared]);
+    transcript = buildHybridKemV2Transcript(
+      ephemeralX25519Public,
+      mlKem1024Ciphertext,
+      recipientX25519Public,
+      recipientMlKem1024Public,
+      context,
+    );
+    const salt = sha512(transcript);
+    const aesSivKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v2/hybrid-kem/aes-siv'), 32);
+    const xchachaKey = hkdf(sha512, combined, salt, utf8ToBytes('hisn/v2/hybrid-kem/xchacha'), 32);
+    return { aesSivKey, xchachaKey };
+  } catch (err) {
+    if (err instanceof HisnError) throw err;
+    throw new HisnError('CRYPTO_INTEGRITY', 'فشل فك تغليف المفتاح الهجين v2 (X25519 + ML-KEM-1024).');
+  } finally {
+    zeroize(xShared, pqShared, combined, transcript);
   }
 }
 

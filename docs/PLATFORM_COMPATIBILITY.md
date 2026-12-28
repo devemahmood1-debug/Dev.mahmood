@@ -4,8 +4,8 @@ This matrix strictly distinguishes **executed & verified in this environment** f
 
 | Environment | Status | Evidence |
 | --- | --- | --- |
-| **Node.js `v22.24.0` (Linux x64)** | Verified locally | `npm test` (`build:lib`, `selftest`, `vectors`, `integration`, `adversarial`, `fuzz`), supply chain check, isolated tarball test |
-| **Bun `1.4.5` (Linux x64)** | Verified locally | `bun audit` |
+| **Node.js `v22.24.0` (Linux x64)** | Verified locally | `npm test` (`selftest` 46/46, `vectors` 13/13, `integration` 8/8, `adversarial` 31/31, `fuzz` 8/8), coverage `92.8%`, examples, supply chain check, isolated tarball test (`79` entries) |
+| **Bun `1.4.5` (Linux x64)** | Verified locally | `bun audit` (`0` vulnerabilities across `148` packages). Note: direct `esbuild` was removed from `package.json` `devDependencies`, while offline `bun.lock`/`node_modules/esbuild@0.25.12` remains to be synced online |
 | **Node.js `20` & `24`** | Declared (`engines: ">=20.0.0"`), **not executed locally** | Included in `.github/workflows/ci.yml` matrix for execution on GitHub |
 | **Windows / macOS** | **Not executed locally** | Included in `.github/workflows/ci.yml` matrix (`windows-latest`, `macos-latest`). Windows 8.3 temp-path confinement & `pathToFileURL` bugs are fixed in code and `win32` helper logic is unit-tested on Linux (`tests/integration.mjs` #8); **live Windows CI re-run pending push to GitHub**. |
 | **Browsers (`IndexedDbStorageAdapter`)** | Build verified + mocked IDB integration tests | `vite build`, `tests/integration.mjs`; real multi-browser E2E (Chrome/Firefox/Safari) **not executed here** |

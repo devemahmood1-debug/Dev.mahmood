@@ -6,7 +6,7 @@
  */
 import { verifyAuditLogState, verifyRevocationConsistency } from '../audit/audit-engine.js';
 export class IntegrityEngine {
-    verify(state, manifestCheck, pin, externalCheckpoint) {
+    verify(state, manifestCheck, pin, externalCheckpoint, policyCheck) {
         if (!state) {
             return {
                 valid: false,
@@ -15,25 +15,44 @@ export class IntegrityEngine {
                 pinnedMatch: null,
                 manifestValid: false,
                 auditValid: false,
+                anchored: false,
+                latestCheckpointIndex: null,
+                unanchoredTailCount: 0,
+                warnings: [],
                 issues: ['الخزنة غير مهيّأة.'],
             };
         }
         const issues = [];
+        const warnings = [];
         if (!manifestCheck.valid && manifestCheck.reason)
             issues.push(manifestCheck.reason);
+        if (policyCheck && !policyCheck.valid && policyCheck.reason)
+            issues.push(policyCheck.reason);
         const audit = verifyAuditLogState(state, externalCheckpoint);
         if (!audit.valid && audit.reason)
             issues.push(audit.reason);
         const revCheck = verifyRevocationConsistency(state);
         if (!revCheck.valid && revCheck.reason)
             issues.push(revCheck.reason);
+        const latestCheckpointIndex = audit.latestCheckpointIndex ?? null;
+        const unanchoredTailCount = audit.unanchoredTailCount ?? state.auditLog.length;
+        const auditValid = audit.valid && revCheck.valid;
+        const anchored = auditValid && audit.checkpointVerified && unanchoredTailCount === 0;
+        if (auditValid && unanchoredTailCount > 0) {
+            warnings.push(`سلسلة التدقيق صالحة لكن يوجد ذيل غير مثبّت (${unanchoredTailCount} سجل/سجلات بعد آخر نقطة تثبيت موقّعة). أنشئ نقطة تثبيت جديدة عبر createAuditCheckpoint() لتغطية الذيل.`);
+        }
+        const policyValid = policyCheck ? policyCheck.valid : true;
         return {
-            valid: manifestCheck.valid && audit.valid && revCheck.valid,
+            valid: manifestCheck.valid && auditValid && policyValid,
             rootFingerprint: pin.rootFp,
             manifestVersion: state.manifest?.version ?? null,
             pinnedMatch: pin.pinnedMatch,
             manifestValid: manifestCheck.valid,
-            auditValid: audit.valid && revCheck.valid,
+            auditValid,
+            anchored,
+            latestCheckpointIndex,
+            unanchoredTailCount,
+            warnings,
             issues,
         };
     }

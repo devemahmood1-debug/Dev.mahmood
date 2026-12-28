@@ -110,7 +110,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # NOTE (Release hardening): Pin all `uses:` actions above to full 40-char commit SHAs
+      # before tagging 1.0.0 (not generated offline to avoid unverified hashes).
+      # If GitHub Dependency Graph is not enabled on the repository, enable it under
+      # Settings -> Code security -> Dependency graph rather than ignoring this check.
       - name: Dependency Review
+        id: dep_review
+        continue-on-error: false
         uses: actions/dependency-review-action@v4
         with:
           fail-on-severity: moderate

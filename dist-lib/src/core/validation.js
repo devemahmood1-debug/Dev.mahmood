@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 import { assertValidKdfParams, strictBase64UrlToBytes, KDF_LIMITS } from './crypto.js';
+import { validateAndClonePolicy } from './authorization/policy-engine.js';
 import { HisnError, } from './types.js';
 export const MAX_VAULT_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_TOKEN_BYTES = 16 * 1024;
@@ -14,11 +15,15 @@ export const MAX_ACCOUNTS_COUNT = 50_000;
 export const MAX_AUDIT_ENTRIES = 100_000;
 export const CRYPTO_KEY_LENGTHS = {
     ed25519Public: 32,
+    ed25519Secret: 32,
     ed25519Signature: 64,
     x25519Public: 32,
+    x25519Secret: 32,
     mlDsa87Public: 2592,
+    mlDsa87Secret: 4896,
     mlDsa87Signature: 4627,
     mlKem1024Public: 1568,
+    mlKem1024Secret: 3168,
     mlKem1024Ciphertext: 1568,
     aesGcmSivNonce: 12,
     xchachaNonce: 24,
@@ -73,6 +78,8 @@ const VALID_AUDIT_TYPES = new Set([
     'OWNER_APPROVAL_DENIED',
     'DEVICE_REGISTERED',
     'DEVICE_REVOKED',
+    'POLICY_CONFIG_UPDATED',
+    'AUDIT_CHECKPOINT_CREATED',
 ]);
 function isPlainObject(value) {
     return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -101,8 +108,43 @@ const VAULT_STATE_KEYS = new Set([
     'revokedTokenIds',
     'usedApprovalIds',
     'usedDeviceChallenges',
+    'policyConfig',
     'auditLog',
 ]);
+const POLICY_CONFIG_KEYS = new Set([
+    'v',
+    'version',
+    'hash',
+    'updatedAt',
+    'policies',
+    'signerId',
+    'ed25519Sig',
+    'mlDsa87Sig',
+]);
+const ACCOUNT_PAYLOAD_KEYS = new Set([
+    'accountId',
+    'username',
+    'vaultId',
+    'publicKeys',
+    'displayName',
+    'ed25519SecretKey',
+    'mlDsa87SecretKey',
+    'x25519SecretKey',
+    'mlKem1024SecretKey',
+    'totpSecret',
+    'totpLastStepUsed',
+    'trustedDevices',
+    'secrets',
+    'notes',
+]);
+const MAX_TRUSTED_DEVICES = 64;
+const MAX_ACCOUNT_SECRETS = 5_000;
+const MAX_ACCOUNT_SECRET_KEY_LEN = 128;
+const MAX_ACCOUNT_SECRET_VAL_LEN = 64 * 1024;
+const MAX_ACCOUNT_NOTES_LEN = 64 * 1024;
+const MAX_PERSISTED_POLICIES = 512;
+const DEVICE_ID_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
+const BASE32_SECRET_PATTERN = /^[A-Z2-7]+=*$/i;
 const AUDIT_ENTRY_KEYS = new Set([
     'index',
     'timestamp',
@@ -209,6 +251,86 @@ export function validateCipherEnvelopeShape(env, label = 'غلاف التشفي�
     }
     if (typeof env.ct !== 'string' || env.ct.length < 22 || !BASE64URL_PATTERN.test(env.ct)) {
         throw new HisnError('CRYPTO_INTEGRITY', `النص المشفر داخل ${label} تالف أو ناقص.`);
+    }
+    const ctBytes = strictBase64UrlToBytes(env.ct);
+    if (ctBytes.length < 16 || ctBytes.length > MAX_VAULT_FILE_BYTES) {
+        throw new HisnError('CRYPTO_INTEGRITY', `طول النص المشفر داخل ${label} غير صالح أو يتجاوز الحد المسموح.`);
+    }
+}
+/**
+ * Strictly validates every field, type, size bound, and cryptographic key length
+ * of a decrypted `AccountPrivatePayload` before trusting it in memory.
+ */
+export function validateAccountPrivatePayloadSchema(raw, expected) {
+    if (!isPlainObject(raw)) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'الحمولة الخاصة للحساب تالفة أو ليست كائناً صالحاً.');
+    }
+    assertStrictKeys(raw, ACCOUNT_PAYLOAD_KEYS, 'accountPrivatePayload');
+    if (raw.accountId !== expected.accountId ||
+        raw.username !== expected.username ||
+        raw.vaultId !== expected.vaultId) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'تم اكتشاف تعديل في معرّف الحساب أو معرّف الخزنة داخل الحمولة المشفّرة.');
+    }
+    validatePublicKeyLengths(raw.publicKeys, 'accountPrivatePayload.publicKeys');
+    const pk = raw.publicKeys;
+    if (pk.ed25519 !== expected.publicKeys.ed25519 ||
+        pk.mlDsa87 !== expected.publicKeys.mlDsa87 ||
+        pk.x25519 !== expected.publicKeys.x25519 ||
+        pk.mlKem1024 !== expected.publicKeys.mlKem1024) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'تم اكتشاف تعديل في المفاتيح العامة للحساب داخل الحمولة المشفّرة.');
+    }
+    if (typeof raw.displayName !== 'string' || raw.displayName.length > 120) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'الاسم المعروض داخل الحمولة الخاصة غير صالح.');
+    }
+    assertBase64UrlLength(raw.ed25519SecretKey, CRYPTO_KEY_LENGTHS.ed25519Secret, 'ed25519SecretKey');
+    assertBase64UrlLength(raw.mlDsa87SecretKey, CRYPTO_KEY_LENGTHS.mlDsa87Secret, 'mlDsa87SecretKey');
+    assertBase64UrlLength(raw.x25519SecretKey, CRYPTO_KEY_LENGTHS.x25519Secret, 'x25519SecretKey');
+    assertBase64UrlLength(raw.mlKem1024SecretKey, CRYPTO_KEY_LENGTHS.mlKem1024Secret, 'mlKem1024SecretKey');
+    if (raw.totpSecret !== null &&
+        (typeof raw.totpSecret !== 'string' ||
+            raw.totpSecret.length < 16 ||
+            raw.totpSecret.length > 128 ||
+            !BASE32_SECRET_PATTERN.test(raw.totpSecret))) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'سر TOTP داخل الحمولة المشفّرة غير صالح.');
+    }
+    if (typeof raw.totpLastStepUsed !== 'number' ||
+        !Number.isSafeInteger(raw.totpLastStepUsed) ||
+        raw.totpLastStepUsed < -1) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'عدّاد totpLastStepUsed داخل الحمولة المشفّرة غير صالح.');
+    }
+    if (raw.trustedDevices !== undefined) {
+        if (!isPlainObject(raw.trustedDevices)) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'جدول الأجهزة الموثوقة داخل الحمولة المشفّرة تالف.');
+        }
+        const devEntries = Object.entries(raw.trustedDevices);
+        if (devEntries.length > MAX_TRUSTED_DEVICES) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'عدد الأجهزة الموثوقة يتجاوز الحد المسموح.');
+        }
+        for (const [deviceId, pubKey] of devEntries) {
+            if (FORBIDDEN_PROTO_KEYS.has(deviceId) || !DEVICE_ID_PATTERN.test(deviceId)) {
+                throw new HisnError('CRYPTO_INTEGRITY', 'معرّف جهاز موثوق غير صالح داخل الحمولة المشفّرة.');
+            }
+            assertBase64UrlLength(pubKey, CRYPTO_KEY_LENGTHS.ed25519Public, `trustedDevices.${deviceId}`);
+        }
+    }
+    if (!isPlainObject(raw.secrets)) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'جدول الأسرار داخل الحمولة المشفّرة تالف.');
+    }
+    const secretEntries = Object.entries(raw.secrets);
+    if (secretEntries.length > MAX_ACCOUNT_SECRETS) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'عدد الأسرار يتجاوز الحد المسموح.');
+    }
+    for (const [k, v] of secretEntries) {
+        if (FORBIDDEN_PROTO_KEYS.has(k) ||
+            k.length === 0 ||
+            k.length > MAX_ACCOUNT_SECRET_KEY_LEN ||
+            typeof v !== 'string' ||
+            v.length > MAX_ACCOUNT_SECRET_VAL_LEN) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'عنصر غير صالح داخل جدول أسرار الحساب المشفّر.');
+        }
+    }
+    if (typeof raw.notes !== 'string' || raw.notes.length > MAX_ACCOUNT_NOTES_LEN) {
+        throw new HisnError('CRYPTO_INTEGRITY', 'حقل الملاحظات داخل الحمولة المشفّرة غير صالح.');
     }
 }
 export function validateTokenFormat(token) {
@@ -534,6 +656,44 @@ export function validateVaultStateSchema(raw) {
                 exp <= 0) {
                 throw new HisnError('CRYPTO_INTEGRITY', 'عنصر غير صالح في سجل تحديات الأجهزة.');
             }
+        }
+    }
+    if (raw.policyConfig !== undefined && raw.policyConfig !== null) {
+        if (!isPlainObject(raw.policyConfig)) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'إعدادات سياسات ABAC المحفوظة تالفة.');
+        }
+        const pc = raw.policyConfig;
+        assertStrictKeys(pc, POLICY_CONFIG_KEYS, 'policyConfig');
+        if (pc.v !== 1 ||
+            typeof pc.version !== 'number' ||
+            !Number.isSafeInteger(pc.version) ||
+            pc.version < 1 ||
+            !isValidIsoDate(pc.updatedAt) ||
+            !Array.isArray(pc.policies) ||
+            pc.policies.length > MAX_PERSISTED_POLICIES) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'بنية إعدادات سياسات ABAC المحفوظة غير صالحة.');
+        }
+        assertBase64UrlLength(pc.hash, 64, 'policyConfig.hash');
+        const seenIds = new Set();
+        for (const p of pc.policies) {
+            const validated = validateAndClonePolicy(p);
+            if (seenIds.has(validated.id)) {
+                throw new HisnError('CRYPTO_INTEGRITY', `معرّف سياسة مكرر داخل policyConfig: ${validated.id}`);
+            }
+            seenIds.add(validated.id);
+        }
+        const hasEd = pc.ed25519Sig !== undefined;
+        const hasPq = pc.mlDsa87Sig !== undefined;
+        const hasSigner = pc.signerId !== undefined;
+        if (hasEd !== hasPq || hasEd !== hasSigner) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'توقيع إعدادات سياسات ABAC غير مكتمل.');
+        }
+        if (hasEd) {
+            if (typeof pc.signerId !== 'string' || !UUID_V4_PATTERN.test(pc.signerId)) {
+                throw new HisnError('CRYPTO_INTEGRITY', 'معرّف موقّع policyConfig غير صالح.');
+            }
+            assertBase64UrlLength(pc.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature, 'policyConfig.ed25519Sig');
+            assertBase64UrlLength(pc.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature, 'policyConfig.mlDsa87Sig');
         }
     }
     if (!isPlainObject(raw.archivedPublicKeys)) {

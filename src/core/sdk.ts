@@ -20,10 +20,12 @@ import { AbacPolicy, AccessDecision } from './policy.ts';
 import {
   AccountRole,
   BackupBundle,
+  BackupImportOptions,
   CipherSuiteId,
   KdfProfileId,
   OwnerApprovalToken,
   Permission,
+  PolicyConfigSnapshot,
   SealedMessageBundle,
   SignedAuditCheckpoint,
   StorageAdapter,
@@ -37,6 +39,7 @@ export interface HisnCreateOptions {
     minPasswordLength?: number;
     expectedRootFingerprint?: string;
     minManifestVersion?: number;
+    requirePolicyConfig?: boolean;
   };
   challengeStore?: ChallengeStore;
   policies?: AbacPolicy[];
@@ -125,6 +128,10 @@ export interface HisnPlatform {
     addPolicy: (policy: AbacPolicy) => void;
     removePolicy: (policyId: string) => boolean;
     listPolicies: () => AbacPolicy[];
+    persistPolicies: (
+      ownerAuth: AuthorityCredentials,
+      policies?: readonly AbacPolicy[],
+    ) => Promise<PolicyConfigSnapshot>;
   };
   /** Multi-Factor Authentication (TOTP RFC 6238) */
   readonly totp: {
@@ -161,7 +168,11 @@ export interface HisnPlatform {
       totpCode?: string,
       options?: VaultOperationOptions,
     ) => ReturnType<HisnCore['deleteSecret']>;
-    sealFor: (recipientUsername: string, message: string) => ReturnType<HisnCore['sealForAccount']>;
+    sealFor: (
+      recipientUsername: string,
+      message: string,
+      options?: { version?: 1 | 2; senderAuth?: AuthorityCredentials },
+    ) => ReturnType<HisnCore['sealForAccount']>;
     unseal: (
       username: string,
       password: string,
@@ -169,6 +180,13 @@ export interface HisnPlatform {
       totpCode?: string,
       options?: VaultOperationOptions,
     ) => ReturnType<HisnCore['unsealMessage']>;
+    unsealWithMetadata: (
+      username: string,
+      password: string,
+      bundle: SealedMessageBundle,
+      totpCode?: string,
+      options?: VaultOperationOptions,
+    ) => ReturnType<HisnCore['unsealMessageWithMetadata']>;
   };
   /** Recovery Engine */
   readonly recovery: {
@@ -186,12 +204,14 @@ export interface HisnPlatform {
       bundle: BackupBundle,
       passphrase: string,
       ownerAuth?: AuthorityCredentials,
+      optionsOrExternalCheckpoint?: SignedAuditCheckpoint | BackupImportOptions,
     ) => ReturnType<HisnCore['importBackup']>;
   };
   /** Audit Engine */
   readonly audit: {
     list: () => ReturnType<HisnCore['getAuditLog']>;
     checkpoint: () => ReturnType<HisnCore['getAuditCheckpoint']>;
+    createCheckpoint: (signerAuth: AuthorityCredentials) => ReturnType<HisnCore['createAuditCheckpoint']>;
     verify: (externalCheckpoint?: SignedAuditCheckpoint) => ReturnType<HisnCore['verifyAuditLog']>;
     simulateTamper: () => ReturnType<HisnCore['simulateAuditTamper']>;
     exportReport: (externalCheckpoint?: SignedAuditCheckpoint) => ReturnType<HisnCore['exportAuditReport']>;
@@ -214,6 +234,7 @@ export const Hisn = {
       minPasswordLength: options.security?.minPasswordLength,
       expectedRootFingerprint: options.security?.expectedRootFingerprint,
       minManifestVersion: options.security?.minManifestVersion,
+      requirePolicyConfig: options.security?.requirePolicyConfig,
       challengeStore: options.challengeStore,
     });
     if (options.policies) {
@@ -260,6 +281,7 @@ export const Hisn = {
         addPolicy: (policy) => core.addPolicy(policy),
         removePolicy: (policyId) => core.removePolicy(policyId),
         listPolicies: () => core.policy.listPolicies(),
+        persistPolicies: (ownerAuth, policies) => core.persistPolicies(ownerAuth, policies),
       },
       totp: {
         enable: (username, password, existingTotp) => core.enableTotp(username, password, existingTotp),
@@ -274,9 +296,12 @@ export const Hisn = {
           core.setSecret(username, password, key, value, totpCode, opOptions),
         deleteSecret: (username, password, key, totpCode, opOptions) =>
           core.deleteSecret(username, password, key, totpCode, opOptions),
-        sealFor: (recipientUsername, message) => core.sealForAccount(recipientUsername, message),
+        sealFor: (recipientUsername, message, sealOptions) =>
+          core.sealForAccount(recipientUsername, message, sealOptions),
         unseal: (username, password, bundle, totpCode, opOptions) =>
           core.unsealMessage(username, password, bundle, totpCode, opOptions),
+        unsealWithMetadata: (username, password, bundle, totpCode, opOptions) =>
+          core.unsealMessageWithMetadata(username, password, bundle, totpCode, opOptions),
       },
       recovery: {
         recover: (username, recoveryKey, newPassword, allowWeak) =>
@@ -284,11 +309,13 @@ export const Hisn = {
       },
       backup: {
         export: (passphrase, profile) => core.exportBackup(passphrase, profile),
-        import: (bundle, passphrase, ownerAuth) => core.importBackup(bundle, passphrase, ownerAuth),
+        import: (bundle, passphrase, ownerAuth, optionsOrExternalCheckpoint) =>
+          core.importBackup(bundle, passphrase, ownerAuth, optionsOrExternalCheckpoint),
       },
       audit: {
         list: () => core.getAuditLog(),
         checkpoint: () => core.getAuditCheckpoint(),
+        createCheckpoint: (signerAuth) => core.createAuditCheckpoint(signerAuth),
         verify: (externalCheckpoint) => core.verifyAuditLog(externalCheckpoint),
         simulateTamper: () => core.simulateAuditTamper(),
         exportReport: (externalCheckpoint) => core.exportAuditReport(externalCheckpoint),

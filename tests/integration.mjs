@@ -279,10 +279,11 @@ async function main() {
         assert.equal(reg.account.username, 'idb_u');
 
         // Case B: aborted write rejects
+        const validState = okMock.storeData.get('primary');
         const abortWriteMock = createMockIndexedDb({ delayWriteCommit: true, abortWrite: true });
         globalThis.indexedDB = abortWriteMock.mockIndexedDB;
         const abortAdapter = new IndexedDbStorageAdapter('hisn_test_abort_w');
-        await assert.rejects(() => abortAdapter.write({}), /abort/i);
+        await assert.rejects(() => abortAdapter.write(validState), /abort/i);
 
         // Case C: aborted clear rejects
         const abortClearMock = createMockIndexedDb({ abortClear: true });

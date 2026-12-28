@@ -161,7 +161,9 @@ export type AuditEventType =
   | 'OWNER_APPROVAL_USED'
   | 'OWNER_APPROVAL_DENIED'
   | 'DEVICE_REGISTERED'
-  | 'DEVICE_REVOKED';
+  | 'DEVICE_REVOKED'
+  | 'POLICY_CONFIG_UPDATED'
+  | 'AUDIT_CHECKPOINT_CREATED';
 
 export interface AuditEntry {
   index: number;
@@ -233,7 +235,48 @@ export interface VaultState {
   usedApprovalIds?: Record<string, number>;
   /** Single-use consumed device proof challenge digests -> expiry epoch seconds (optional for backwards compat) */
   usedDeviceChallenges?: Record<string, number>;
+  /** Optional persisted ABAC policy configuration with canonical SHA-512 hash and optional root-owner hybrid signatures */
+  policyConfig?: PolicyConfigSnapshot | null;
   auditLog: AuditEntry[];
+}
+
+export type PolicyEffect = 'allow' | 'deny';
+
+export interface AbacPolicy {
+  id: string;
+  description?: string;
+  effect: PolicyEffect;
+  /** Optional role filter */
+  roles?: AccountRole[];
+  /** Optional explicit account id filter */
+  accountIds?: string[];
+  /** Optional explicit username filter */
+  usernames?: string[];
+  /** Matches built-in or custom permission strings (supports trailing wildcard e.g. 'vault:*') */
+  permissions?: string[];
+  /** Optional resource filter (e.g. 'vault:finance', supports trailing wildcard) */
+  resources?: string[];
+  /** Optional action filter (e.g. 'read', 'write', 'delete') */
+  actions?: string[];
+  /** Optional trusted device filter (must match verified token deviceId claim) */
+  deviceIds?: string[];
+  /** Requires MFA/TOTP-verified session claim (`claims.mfa === true`) */
+  requireMfa?: boolean;
+  /** Optional ISO expiry timestamp for temporary grants */
+  expiresAt?: string;
+  /** Blocks execution with `PENDING_OWNER_APPROVAL` until a signed single-use owner approval token is presented */
+  requireOwnerApproval?: boolean;
+}
+
+export interface PolicyConfigSnapshot {
+  v: 1;
+  version: number;
+  hash: string; // base64url SHA-512 of canonical sorted policies
+  updatedAt: string;
+  policies: AbacPolicy[];
+  signerId?: string;
+  ed25519Sig?: string;
+  mlDsa87Sig?: string;
 }
 
 export interface AccountSummary {
@@ -337,10 +380,18 @@ export interface VaultIntegrityResult {
   pinnedMatch: boolean | null;
   manifestValid: boolean;
   auditValid: boolean;
+  /** True only when the audit log is valid AND has zero unanchored tail entries after the latest verified checkpoint. */
+  anchored: boolean;
+  /** Index of the latest verified hybrid-signed audit checkpoint, or null if none. */
+  latestCheckpointIndex: number | null;
+  /** Number of audit entries appended after the latest verified checkpoint. */
+  unanchoredTailCount: number;
+  /** Non-fatal integrity warnings (for example, unanchored audit tail entries). */
+  warnings: string[];
   issues: string[];
 }
 
-export interface SealedMessageBundle {
+export interface SealedMessageBundleV1 {
   schema: 'hisn-pq-sealed/v1';
   recipientUsername: string;
   recipientId: string;
@@ -348,6 +399,41 @@ export interface SealedMessageBundle {
   mlKem1024Ciphertext: string;
   envelope: CipherEnvelope;
   createdAt: string;
+}
+
+export interface SealedSenderSignature {
+  senderId: string;
+  senderUsername: string;
+  ed25519Sig: string;
+  mlDsa87Sig: string;
+}
+
+export interface SealedMessageBundleV2 {
+  schema: 'hisn-pq-sealed/v2';
+  recipientUsername: string;
+  recipientId: string;
+  ephemeralX25519Public: string;
+  mlKem1024Ciphertext: string;
+  envelope: CipherEnvelope;
+  createdAt: string;
+  /** Optional hybrid sender signature binding schema, recipient, KEM fields, envelope, and timestamp. */
+  senderSignature?: SealedSenderSignature;
+}
+
+export type SealedMessageBundle = SealedMessageBundleV1 | SealedMessageBundleV2;
+
+export interface UnsealResult {
+  message: string;
+  schema: 'hisn-pq-sealed/v1' | 'hisn-pq-sealed/v2';
+  senderVerified: boolean;
+  senderId: string | null;
+  senderUsername: string | null;
+}
+
+export interface BackupImportOptions {
+  externalCheckpoint?: SignedAuditCheckpoint;
+  minManifestVersion?: number;
+  expectedRootFingerprint?: string;
 }
 
 export interface BackupBundle {

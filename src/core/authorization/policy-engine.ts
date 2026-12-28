@@ -24,36 +24,20 @@
  * can never mutate stored rules after insertion.
  */
 
-import { AccountRole, HisnError, Permission, ROLE_PERMISSIONS } from '../types.ts';
+import { sha512Base64Url, utf8ToBytes } from '../crypto.ts';
+import {
+  AbacPolicy,
+  AccountRole,
+  HisnError,
+  Permission,
+  PolicyConfigSnapshot,
+  PolicyEffect,
+  ROLE_PERMISSIONS,
+} from '../types.ts';
 
-export type PolicyEffect = 'allow' | 'deny';
+export type { AbacPolicy, PolicyEffect };
 export type AccessDecisionStatus = 'ALLOW' | 'DENY' | 'PENDING_OWNER_APPROVAL';
 
-export interface AbacPolicy {
-  id: string;
-  description?: string;
-  effect: PolicyEffect;
-  /** Optional role filter */
-  roles?: AccountRole[];
-  /** Optional explicit account id filter */
-  accountIds?: string[];
-  /** Optional explicit username filter */
-  usernames?: string[];
-  /** Matches built-in or custom permission strings (supports trailing wildcard e.g. 'vault:*') */
-  permissions?: string[];
-  /** Optional resource filter (e.g. 'vault:finance', supports trailing wildcard) */
-  resources?: string[];
-  /** Optional action filter (e.g. 'read', 'write', 'delete') */
-  actions?: string[];
-  /** Optional trusted device filter (must match verified token deviceId claim) */
-  deviceIds?: string[];
-  /** Requires MFA/TOTP-verified session claim (`claims.mfa === true`) */
-  requireMfa?: boolean;
-  /** Optional ISO expiry timestamp for temporary grants */
-  expiresAt?: string;
-  /** Blocks execution with `PENDING_OWNER_APPROVAL` until a signed single-use owner approval token is presented */
-  requireOwnerApproval?: boolean;
-}
 
 export interface AccessRequest {
   accountId: string;
@@ -122,7 +106,7 @@ function cloneStringArray(value: unknown, field: string, allowTrailingWildcard =
   });
 }
 
-function validateAndClonePolicy(raw: AbacPolicy): AbacPolicy {
+export function validateAndClonePolicy(raw: AbacPolicy): AbacPolicy {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new HisnError('INVALID_INPUT', 'تعريف السياسة يجب أن يكون كائناً صالحاً.');
   }
@@ -231,6 +215,38 @@ function matchesPolicyTarget(policy: AbacPolicy, request: AccessRequest): boolea
   return true;
 }
 
+function canonicalizePolicyValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizePolicyValue);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        out[key] = canonicalizePolicyValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Computes a deterministic SHA-512 Base64URL digest over a sorted, canonicalized
+ * representation of an ABAC policy set.
+ */
+export function computePolicyConfigHash(policies: readonly AbacPolicy[]): string {
+  const sorted = [...policies]
+    .map((p) => canonicalizePolicyValue(clonePolicyForExport(p)))
+    .sort((a, b) => {
+      const ai = String((a as { id?: string }).id ?? '');
+      const bi = String((b as { id?: string }).id ?? '');
+      return ai < bi ? -1 : ai > bi ? 1 : 0;
+    });
+  return sha512Base64Url(utf8ToBytes(JSON.stringify(sorted)));
+}
+
 export class PolicyEngine {
   private readonly policies = new Map<string, AbacPolicy>();
 
@@ -245,6 +261,32 @@ export class PolicyEngine {
 
   listPolicies(): AbacPolicy[] {
     return [...this.policies.values()].map(clonePolicyForExport);
+  }
+
+  replacePolicies(policies: readonly AbacPolicy[]): void {
+    const next = new Map<string, AbacPolicy>();
+    for (const p of policies) {
+      const validated = validateAndClonePolicy(p);
+      if (next.has(validated.id)) {
+        throw new HisnError('INVALID_INPUT', `معرّف السياسة مكرر داخل قائمة السياسات: ${validated.id}`);
+      }
+      next.set(validated.id, validated);
+    }
+    this.policies.clear();
+    for (const [k, v] of next) {
+      this.policies.set(k, v);
+    }
+  }
+
+  exportPolicySnapshot(version: number, updatedAt: string = new Date().toISOString()): PolicyConfigSnapshot {
+    const list = this.listPolicies().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return {
+      v: 1,
+      version,
+      hash: computePolicyConfigHash(list),
+      updatedAt,
+      policies: list,
+    };
   }
 
   clearPolicies(): void {

@@ -362,6 +362,7 @@ export class FileStorageAdapter {
     }
     async write(state) {
         await this.ensureParentDir();
+        validateVaultStateSchema(state);
         const payload = JSON.stringify(state, null, 2);
         if (Buffer.byteLength(payload, 'utf8') > MAX_VAULT_FILE_BYTES) {
             throw new HisnError('CAPACITY_EXCEEDED', 'حجم الخزنة يتجاوز الحد الأقصى المسموح (16 MiB).');
@@ -370,7 +371,7 @@ export class FileStorageAdapter {
         const tmpName = `.${path.basename(this.filePath)}.${bytesToHex(randomBytes(6))}.tmp`;
         const tmpPath = path.join(dir, tmpName);
         try {
-            const handle = await fs.open(tmpPath, 'w', 0o600);
+            const handle = await fs.open(tmpPath, 'wx', 0o600);
             try {
                 await handle.writeFile(payload, 'utf8');
                 await handle.sync();

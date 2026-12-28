@@ -23,34 +23,9 @@
  * Every policy is strictly validated and deep-cloned on `addPolicy()` and `listPolicies()` so callers
  * can never mutate stored rules after insertion.
  */
-import { AccountRole } from '../types.ts';
-export type PolicyEffect = 'allow' | 'deny';
+import { AbacPolicy, AccountRole, PolicyConfigSnapshot, PolicyEffect } from '../types.ts';
+export type { AbacPolicy, PolicyEffect };
 export type AccessDecisionStatus = 'ALLOW' | 'DENY' | 'PENDING_OWNER_APPROVAL';
-export interface AbacPolicy {
-    id: string;
-    description?: string;
-    effect: PolicyEffect;
-    /** Optional role filter */
-    roles?: AccountRole[];
-    /** Optional explicit account id filter */
-    accountIds?: string[];
-    /** Optional explicit username filter */
-    usernames?: string[];
-    /** Matches built-in or custom permission strings (supports trailing wildcard e.g. 'vault:*') */
-    permissions?: string[];
-    /** Optional resource filter (e.g. 'vault:finance', supports trailing wildcard) */
-    resources?: string[];
-    /** Optional action filter (e.g. 'read', 'write', 'delete') */
-    actions?: string[];
-    /** Optional trusted device filter (must match verified token deviceId claim) */
-    deviceIds?: string[];
-    /** Requires MFA/TOTP-verified session claim (`claims.mfa === true`) */
-    requireMfa?: boolean;
-    /** Optional ISO expiry timestamp for temporary grants */
-    expiresAt?: string;
-    /** Blocks execution with `PENDING_OWNER_APPROVAL` until a signed single-use owner approval token is presented */
-    requireOwnerApproval?: boolean;
-}
 export interface AccessRequest {
     accountId: string;
     username: string;
@@ -73,11 +48,19 @@ export interface AccessDecision {
     requiresOwnerApproval: boolean;
     effectSource?: AccessEffectSource;
 }
+export declare function validateAndClonePolicy(raw: AbacPolicy): AbacPolicy;
+/**
+ * Computes a deterministic SHA-512 Base64URL digest over a sorted, canonicalized
+ * representation of an ABAC policy set.
+ */
+export declare function computePolicyConfigHash(policies: readonly AbacPolicy[]): string;
 export declare class PolicyEngine {
     private readonly policies;
     addPolicy(policy: AbacPolicy): void;
     removePolicy(policyId: string): boolean;
     listPolicies(): AbacPolicy[];
+    replacePolicies(policies: readonly AbacPolicy[]): void;
+    exportPolicySnapshot(version: number, updatedAt?: string): PolicyConfigSnapshot;
     clearPolicies(): void;
     evaluate(request: AccessRequest): AccessDecision;
 }

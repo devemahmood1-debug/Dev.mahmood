@@ -43,6 +43,10 @@ const {
   hybridVerify,
   hybridKemEncapsulate,
   hybridKemDecapsulate,
+  hybridKemEncapsulateV2,
+  hybridKemDecapsulateV2,
+  validateCipherEnvelopeShape,
+  VaultEngine,
   randomBytes,
   utf8ToBytes,
 } = await import(coreUrl);
@@ -344,6 +348,113 @@ await check('fips203-fips204-deterministic-seed-keygen-consistency', () => {
   const sig = ml_dsa87.sign(msg, dA1.secretKey);
   assert.equal(ml_dsa87.verify(sig, msg, dA1.publicKey), true);
   assert.equal(ml_dsa87.verify(sig, msg, dB.publicKey), false);
+});
+
+// 11. randomBytes() chunking above Web Crypto 65,536-byte limit
+await check('randombytes-chunking-above-64kib', () => {
+  const b70 = randomBytes(70_000);
+  const b131 = randomBytes(131_072);
+  assert.equal(b70.length, 70_000);
+  assert.equal(b131.length, 131_072);
+  // Ensure the tail past 65,536 bytes was populated (extremely improbable to be all zeros)
+  assert.ok(b70.subarray(65_536).some((x) => x !== 0));
+  assert.ok(b131.subarray(65_536).some((x) => x !== 0));
+  assert.equal(constantTimeEqual(b131.subarray(0, 64), b131.subarray(65_536, 65_600)), false);
+});
+
+// 12. Strict canonical Base64URL enforcement on CipherEnvelope.ct
+await check('strict-base64url-on-envelope-ct', () => {
+  const pt = utf8ToBytes('strict-ct-check');
+  const keys = { aesSivKey: randomBytes(32), xchachaKey: randomBytes(32) };
+  const env = encryptEnvelope(pt, keys, 'strict-ct', 'cascade-aes256gcmsiv-xchacha20poly1305');
+  assert.deepEqual(decryptEnvelope(env, keys, 'strict-ct'), pt);
+
+  // Force non-canonical trailing bits in ct (replace last char when len % 4 !== 0)
+  const rawCt = strictBase64UrlToBytes(env.ct);
+  const paddedEnvCt = bytesToBase64Url(rawCt.subarray(0, rawCt.length - (rawCt.length % 3 === 1 ? 0 : 1)));
+  // Build a guaranteed non-canonical Base64URL string of length 22 (16 bytes -> last char low 4 bits must be 0)
+  const nonCanonicalCt = 'AAAAAAAAAAAAAAAAAAAAAB';
+  assert.throws(() => validateCipherEnvelopeShape({ ...env, ct: nonCanonicalCt }), (e) => e instanceof HisnError);
+  assert.throws(() => decryptEnvelope({ ...env, ct: nonCanonicalCt }, keys, 'strict-ct'), (e) => e instanceof HisnError);
+  assert.ok(paddedEnvCt.length >= 22);
+});
+
+// 13. hisn-pq-sealed/v2 full transcript binding & context/recipient swap resistance
+await check('hisn-pq-sealed-v2-transcript-binding', () => {
+  const alice = generateHybridIdentityKeys();
+  const bob = generateHybridIdentityKeys();
+
+  const enc = hybridKemEncapsulateV2(bob.x25519Public, bob.mlKem1024Public, {
+    recipientId: 'bob-id',
+    senderId: 'alice-id',
+  });
+  const decOk = hybridKemDecapsulateV2(
+    enc.ephemeralX25519Public,
+    enc.mlKem1024Ciphertext,
+    bob.x25519Secret,
+    bob.mlKem1024Secret,
+    bob.x25519Public,
+    bob.mlKem1024Public,
+    { recipientId: 'bob-id', senderId: 'alice-id' },
+  );
+  assert.deepEqual(decOk, enc.keys);
+
+  // Changing recipientId, senderId, or recipient public keys MUST change derived keys!
+  const decWrongRecipient = hybridKemDecapsulateV2(
+    enc.ephemeralX25519Public,
+    enc.mlKem1024Ciphertext,
+    bob.x25519Secret,
+    bob.mlKem1024Secret,
+    bob.x25519Public,
+    bob.mlKem1024Public,
+    { recipientId: 'eve-id', senderId: 'alice-id' },
+  );
+  assert.equal(constantTimeEqual(decWrongRecipient.aesSivKey, enc.keys.aesSivKey), false);
+
+  const decWrongSender = hybridKemDecapsulateV2(
+    enc.ephemeralX25519Public,
+    enc.mlKem1024Ciphertext,
+    bob.x25519Secret,
+    bob.mlKem1024Secret,
+    bob.x25519Public,
+    bob.mlKem1024Public,
+    { recipientId: 'bob-id', senderId: 'mallory-id' },
+  );
+  assert.equal(constantTimeEqual(decWrongSender.xchachaKey, enc.keys.xchachaKey), false);
+
+  const decWrongPk = hybridKemDecapsulateV2(
+    enc.ephemeralX25519Public,
+    enc.mlKem1024Ciphertext,
+    bob.x25519Secret,
+    bob.mlKem1024Secret,
+    alice.x25519Public,
+    bob.mlKem1024Public,
+    { recipientId: 'bob-id', senderId: 'alice-id' },
+  );
+  assert.equal(constantTimeEqual(decWrongPk.aesSivKey, enc.keys.aesSivKey), false);
+
+  // VaultEngine v2 unsigned round-trip & v1 backward compat
+  const ve = new VaultEngine();
+  const rec = {
+    id: 'bob-id',
+    username: 'bob',
+    publicKeys: {
+      ed25519: bytesToBase64Url(bob.ed25519Public),
+      mlDsa87: bytesToBase64Url(bob.mlDsa87Public),
+      x25519: bytesToBase64Url(bob.x25519Public),
+      mlKem1024: bytesToBase64Url(bob.mlKem1024Public),
+    },
+  };
+  const payload = {
+    x25519SecretKey: bytesToBase64Url(bob.x25519Secret),
+    mlKem1024SecretKey: bytesToBase64Url(bob.mlKem1024Secret),
+  };
+  const bV1 = ve.sealForRecipient(rec, 'legacy-v1-msg');
+  const bV2 = ve.sealForRecipientV2(rec, 'modern-v2-msg');
+  assert.equal(bV1.schema, 'hisn-pq-sealed/v1');
+  assert.equal(bV2.schema, 'hisn-pq-sealed/v2');
+  assert.equal(ve.unsealForAccount(rec, payload, bV1), 'legacy-v1-msg');
+  assert.equal(ve.unsealForAccount(rec, payload, bV2), 'modern-v2-msg');
 });
 
 console.log(`\nVectors & KAT suite PASSED: ${results.length}/${results.length}`);

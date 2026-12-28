@@ -30,6 +30,17 @@ export declare function utf8ToBytes(str: string): Uint8Array;
 export declare function bytesToUtf8(bytes: Uint8Array): string;
 export declare function randomBytes(length: number): Uint8Array;
 export declare function zeroize(...buffers: Array<Uint8Array | null | undefined>): void;
+/**
+ * Best-effort fixed-iteration byte-array equality check.
+ *
+ * Security note (JS/JIT timing limitations):
+ * JavaScript engines (V8, SpiderMonkey, JavaScriptCore) perform JIT optimization,
+ * garbage collection, and speculative execution; managed runtimes cannot provide
+ * hardware-enforced, formal constant-time guarantees. This helper avoids early
+ * return on byte mismatch and accumulates differences over `max(a.length, b.length)`
+ * to reduce trivial byte-by-byte timing leaks, and does not compare secrets directly
+ * with `===`.
+ */
 export declare function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean;
 export declare function bytesToBase64Url(bytes: Uint8Array): string;
 export declare function base64UrlToBytes(input: string): Uint8Array;
@@ -101,6 +112,36 @@ export declare function hybridKemEncapsulate(recipientX25519Public: Uint8Array, 
     };
 };
 export declare function hybridKemDecapsulate(ephemeralX25519Public: Uint8Array, mlKem1024Ciphertext: Uint8Array, recipientX25519Secret: Uint8Array, recipientMlKem1024Secret: Uint8Array): {
+    aesSivKey: Uint8Array;
+    xchachaKey: Uint8Array;
+};
+/**
+ * Canonical 4-byte big-endian length-prefixed concatenation used for unambiguous
+ * transcript binding in `hisn-pq-sealed/v2`.
+ */
+export declare function lengthPrefixedConcat(parts: readonly Uint8Array[]): Uint8Array;
+export interface HybridKemV2Context {
+    recipientId: string;
+    senderId?: string | null;
+}
+/**
+ * Hybrid Post-Quantum KEM v2 (X25519 + ML-KEM-1024) with full canonical transcript binding.
+ *
+ * Binds `ephX || ctKEM || pkX || pkKEM || recipientId || senderId?` into the HKDF-SHA512 salt
+ * using 4-byte big-endian length-prefixed encoding, following modern hybrid KEM combiner
+ * transcript-binding patterns (e.g. X-Wing / IETF hybrid KEM drafts).
+ *
+ * Note: requires independent cryptographic review before production 1.0.0 adoption.
+ */
+export declare function hybridKemEncapsulateV2(recipientX25519Public: Uint8Array, recipientMlKem1024Public: Uint8Array, context: HybridKemV2Context): {
+    ephemeralX25519Public: Uint8Array;
+    mlKem1024Ciphertext: Uint8Array;
+    keys: {
+        aesSivKey: Uint8Array;
+        xchachaKey: Uint8Array;
+    };
+};
+export declare function hybridKemDecapsulateV2(ephemeralX25519Public: Uint8Array, mlKem1024Ciphertext: Uint8Array, recipientX25519Secret: Uint8Array, recipientMlKem1024Secret: Uint8Array, recipientX25519Public: Uint8Array, recipientMlKem1024Public: Uint8Array, context: HybridKemV2Context): {
     aesSivKey: Uint8Array;
     xchachaKey: Uint8Array;
 };

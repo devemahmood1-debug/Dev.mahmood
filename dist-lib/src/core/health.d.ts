@@ -23,6 +23,9 @@ export interface SecurityHealthReport {
     audit: {
         totalEntries: number;
         hasCheckpoint: boolean;
+        anchored: boolean;
+        latestCheckpointIndex: number | null;
+        unanchoredTailCount: number;
     };
     recommendations: string[];
 }
