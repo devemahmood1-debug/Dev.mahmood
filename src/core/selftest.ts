@@ -1252,13 +1252,13 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
         const pw = 'Mfa!Claim#Binding2026';
         await c.register({ username: 'maya', password: pw });
-        c.addPolicy({
+        await c.persistPolicies({ username: 'maya', password: pw }, [{
           id: 'require-mfa-export',
           effect: 'allow',
           roles: ['owner'],
           permissions: ['reports:export'],
           requireMfa: true,
-        });
+        }]);
 
         // Password-only session has mfa: false
         const noMfaLogin = await c.login({ username: 'maya', password: pw });
@@ -1306,13 +1306,13 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         await c.registerDevice('omar', pw, 'laptop-01', bytesToBase64Url(devPub));
 
         // Scoped ABAC policy restricting owner's vault:write to laptop-01
-        c.addPolicy({
+        await c.persistPolicies({ username: 'omar', password: pw }, [{
           id: 'vault-write-laptop-only',
           effect: 'allow',
           roles: ['owner'],
           permissions: ['vault:write'],
           deviceIds: ['laptop-01'],
-        });
+        }]);
 
         // Login WITHOUT deviceProof -> MUST be denied (NO RBAC fallback!)
         const noDevLogin = await c.login({ username: 'omar', password: pw });
@@ -1466,12 +1466,12 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         const reg = await c.register({ username: 'nadia', password: pw });
 
         // Explicit deny overrides owner RBAC
-        c.addPolicy({
+        await c.persistPolicies({ username: 'nadia', password: pw }, [{
           id: 'deny-vault-write-nadia',
           effect: 'deny',
           usernames: ['nadia'],
           permissions: ['vault:write'],
-        });
+        }]);
         let denyBlocked = false;
         try {
           await c.verifyToken(reg.sessionToken, 'vault:write');
@@ -1480,15 +1480,14 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         }
         assert(denyBlocked, 'تجاهلت verifyToken قاعدة ABAC deny!');
 
-        // Replace with requireMfa allow
-        c.removePolicy('deny-vault-write-nadia');
-        c.addPolicy({
+        // Replace the signed policy snapshot with a requireMfa allow policy.
+        await c.persistPolicies({ username: 'nadia', password: pw }, [{
           id: 'mfa-audit-read',
           effect: 'allow',
           roles: ['owner'],
           permissions: ['audit:read'],
           requireMfa: true,
-        });
+        }]);
         let mfaBlocked = false;
         try {
           await c.verifyToken(reg.sessionToken, 'audit:read');
@@ -1515,14 +1514,14 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         await c.register({ username: 'boss_a', password: ownerPw });
         await c.register({ username: 'dev_a', password: memPw });
 
-        c.addPolicy({
+        await c.persistPolicies({ username: 'boss_a', password: ownerPw }, [{
           id: 'approve-prod-secrets',
           effect: 'allow',
           roles: ['member'],
           permissions: ['vault:write'],
           resources: ['secret:prod_*'],
           requireOwnerApproval: true,
-        });
+        }]);
 
         // Without approval -> APPROVAL_REQUIRED
         let blockedNoApproval = false;
@@ -1760,13 +1759,13 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         const pw = 'C0nfused!Deputy#Guard2026';
         await c.register({ username: 'deputy', password: pw });
 
-        c.addPolicy({
+        await c.persistPolicies({ username: 'deputy', password: pw }, [{
           id: 'deny-prod-write',
           effect: 'deny',
           usernames: ['deputy'],
           permissions: ['vault:write'],
           resources: ['secret:prod_*'],
-        });
+        }]);
 
         let spoofBlocked = false;
         try {
@@ -1801,13 +1800,13 @@ export async function runSecuritySelfTests(): Promise<SelfTestResult[]> {
         await c.setSecret('isol_u', pw, 'public_key', 'HELLO_PUBLIC');
         await c.setSecret('isol_u', pw, 'top_secret', 'NEVER_LEAK_THIS');
 
-        c.addPolicy({
+        await c.persistPolicies({ username: 'isol_u', password: pw }, [{
           id: 'deny-top-secret-read',
           effect: 'deny',
           usernames: ['isol_u'],
           permissions: ['vault:read'],
           resources: ['secret:top_secret'],
-        });
+        }]);
 
         const pubVal = await c.getSecret('isol_u', pw, 'public_key');
         assert(pubVal === 'HELLO_PUBLIC', 'فشلت قراءة المفتاح المسموح به عبر getSecret!');
