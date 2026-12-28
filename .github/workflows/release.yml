@@ -38,6 +38,8 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Verify release tag is strictly signed (fail-closed)
+        env:
+          RELEASE_ALLOWED_SIGNERS: ${{ secrets.RELEASE_ALLOWED_SIGNERS || vars.RELEASE_ALLOWED_SIGNERS }}
         run: |
           if [ "$(git cat-file -t "$GITHUB_REF_NAME")" != "tag" ]; then
             echo "ERROR: Release ref $GITHUB_REF_NAME must be an annotated, signed git tag (lightweight tags are rejected)." >&2
