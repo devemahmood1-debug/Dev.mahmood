@@ -2,7 +2,13 @@
 
 ## Upgrading to `v0.5.0` (Breaking Security Hardening)
 
-This release preserves the existing `hisn-vault/v3` storage schema and cryptographic formats. It changes policy-management APIs to close bootstrap and policy-metadata authorization gaps.
+This release preserves the `hisn-vault/v3` schema identifier and cryptographic formats, but adds an optional `policyBootstrap` field to pristine vaults. Strict readers from older releases that do not recognize this field may reject a vault while bootstrap is pending. It changes policy-management APIs to close bootstrap and policy-metadata authorization gaps.
+
+### 0. Version compatibility and downgrade
+
+- Do not downgrade while a vault contains the pending `policyBootstrap` field. Older strict-schema readers may reject that field.
+- Complete first root-owner registration first; the transaction removes `policyBootstrap` and replaces it with the root-owner hybrid-signed `policyConfig`. Only consider a downgrade to a release that explicitly supports the stored `policyConfig` format and its authorization semantics.
+- Keep a verified encrypted backup before upgrading. Existing v3 vaults without the pending field remain readable by this release.
 
 ### 1. Atomic ABAC policy bootstrap
 
