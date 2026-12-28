@@ -73,8 +73,8 @@ const hisn = await Hisn.create({
 ## 4. Migration Guide (`0.3.0` → `0.4.0`)
 
 ### Upcoming security API changes (next minor release)
-- `HisnCore.addPolicy(policy)` and `removePolicy(policyId)` are asynchronous and are permitted only while the backing storage is empty. Await these calls.
-- Bootstrap policies may be supplied through `Hisn.create({ policies })` only for a new vault. Passing bootstrap policies when storage already contains a vault is rejected, including legacy vaults without a signed `policyConfig`.
+- Standalone `HisnCore.addPolicy()` / `removePolicy()` mutators have been removed. Supply initial policies through `await core.init({ policies })`; validation, empty-storage verification, and vault creation occur atomically under the storage lock.
+- Bootstrap policies may be supplied through `Hisn.create({ policies })` or `core.init({ policies })` only for a new vault. Passing bootstrap policies when storage already contains a vault is rejected, including legacy vaults without a signed `policyConfig`.
 - To change policies on an existing vault, use `await hisn.permissions.persistPolicies(ownerAuth, policies)` (or `core.persistPolicies(ownerAuth, policies)`). This path authenticates the root owner and signs the policy snapshot.
 - `HisnCore.listPolicies(sessionToken)` is asynchronous and requires a verified session with `audit:read`. Replace unauthenticated `core.listPolicies()` calls with `await core.listPolicies(sessionToken)`.
 
