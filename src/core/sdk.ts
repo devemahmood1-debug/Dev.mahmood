@@ -291,7 +291,7 @@ export const Hisn = {
             action: input.action,
           }),
         setRole: (ownerAuth, targetUsername, role) => core.setRole(ownerAuth, targetUsername, role),
-        listPolicies: (sessionToken) => core.listPoliciesAuthorized(sessionToken),
+        listPolicies: (sessionToken) => core.listPolicies(sessionToken),
         persistPolicies: (ownerAuth, policies) => core.persistPolicies(ownerAuth, policies),
       },
       totp: {
