@@ -373,15 +373,32 @@ export class HisnCore {
     return state;
   }
 
-  async init(options?: { kdfProfile?: KdfProfileId; cipherSuite?: CipherSuiteId }): Promise<VaultState> {
+  async init(options?: {
+    kdfProfile?: KdfProfileId;
+    cipherSuite?: CipherSuiteId;
+    policies?: readonly AbacPolicy[];
+  }): Promise<VaultState> {
     return this.storage.withLock(async () => {
       const existing = await this.storage.read();
       if (existing) {
+        if (options?.policies && options.policies.length > 0) {
+          throw new HisnError(
+            'FORBIDDEN',
+            'سياسات التهيئة مسموحة فقط عند إنشاء خزنة جديدة؛ لتعديل سياسات خزنة موجودة استخدم persistPolicies() بمصادقة المالك الجذري.',
+          );
+        }
         this.assertPolicyConfigValid(existing, true);
         return existing;
       }
+
+      // Validate the complete bootstrap set in an isolated engine before writing any vault state.
+      const stagedPolicies = new PolicyEngine();
+      for (const policy of options?.policies ?? []) {
+        stagedPolicies.addPolicy(policy);
+      }
       const state = this.createInitialState(options);
       await this.storage.write(state);
+      this.policy.replacePolicies(stagedPolicies.listPolicies());
       return state;
     });
   }
@@ -1655,41 +1672,6 @@ export class HisnCore {
     this.syncPersistedPoliciesIfPresent(state);
     await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:policies');
     return this.policy.listPolicies();
-  }
-
-  /**
-   * Stages a policy only while the backing vault is truly uninitialized.
-   * Existing vaults (including legacy vaults without policyConfig) must use
-   * persistPolicies(), which authenticates the root owner and signs the snapshot.
-   */
-  async addPolicy(policy: AbacPolicy): Promise<void> {
-    await this.storage.withLock(async () => {
-      const state = await this.storage.read();
-      if (state !== null || this.loadedPolicyFingerprint !== null) {
-        throw new HisnError(
-          'FORBIDDEN',
-          'إضافة سياسة عبر مسار التهيئة مسموحة فقط قبل إنشاء الخزنة؛ استخدم persistPolicies() مع مصادقة المالك الجذري.',
-        );
-      }
-      this.policy.addPolicy(policy);
-    });
-  }
-
-  /**
-   * Removes a staged bootstrap policy only before the vault is initialized.
-   * Persisted policies can be changed only through root-owner-authenticated persistPolicies().
-   */
-  async removePolicy(policyId: string): Promise<boolean> {
-    return this.storage.withLock(async () => {
-      const state = await this.storage.read();
-      if (state !== null || this.loadedPolicyFingerprint !== null) {
-        throw new HisnError(
-          'FORBIDDEN',
-          'حذف سياسة عبر مسار التهيئة مسموح فقط قبل إنشاء الخزنة؛ استخدم persistPolicies() مع مصادقة المالك الجذري.',
-        );
-      }
-      return this.policy.removePolicy(policyId);
-    });
   }
 
   /**
