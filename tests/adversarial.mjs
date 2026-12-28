@@ -271,10 +271,12 @@ try {
     const hisn = await Hisn.create({ storage: mem, security: { kdf: 'interactive' } });
     const ownerPw = '0wner!Sdk#Full2026';
     const reg = await hisn.accounts.register({ username: 'root_sdk', password: ownerPw });
-    const { secret } = await hisn.totp.enable('root_sdk', ownerPw);
-    const code = computeTotpCode(secret, Math.floor(Date.now() / 30_000));
+    const { secret } = await hisn.totp.beginEnrollment('root_sdk', ownerPw);
+    const step0 = Math.floor(Date.now() / 30_000);
+    await hisn.totp.confirmEnrollment('root_sdk', ownerPw, computeTotpCode(secret, step0 - 1));
+    const code = computeTotpCode(secret, step0);
     await hisn.vault.setSecret('root_sdk', ownerPw, 'k1', 'v1', code);
-    const v1 = await hisn.vault.getSecret('root_sdk', ownerPw, 'k1', computeTotpCode(secret, Math.floor(Date.now() / 30_000) + 1));
+    const v1 = await hisn.vault.getSecret('root_sdk', ownerPw, 'k1', computeTotpCode(secret, step0 + 1));
     assert.equal(v1, 'v1');
     const report = await hisn.integrity.healthReport();
     assert.equal(report.integrity.valid, true);
@@ -1217,8 +1219,10 @@ try {
     const core = new HisnCore({ storage: adapter, defaultKdfProfile: 'interactive' });
     const pw = 'T0tp!Durable#Pass2026';
     await core.register({ username: 'totp_owner', password: pw });
-    const { secret } = await core.enableTotp('totp_owner', pw);
-    const codeNow = computeTotpCode(secret, Math.floor(Date.now() / 30_000));
+    const { secret } = await core.beginTotpEnrollment('totp_owner', pw);
+    const step0 = Math.floor(Date.now() / 30_000);
+    await core.confirmTotpEnrollment('totp_owner', pw, computeTotpCode(secret, step0 - 1));
+    const codeNow = computeTotpCode(secret, step0);
 
     // Trigger downstream failure AFTER valid TOTP (bogus deviceProof fails!)
     await assert.rejects(
@@ -1593,11 +1597,22 @@ try {
     const rMultiStdin = await runCli(['revoke', '--user', 'cli_user', '--token-stdin', '--password-stdin', '--json'], {}, 'x\n');
     assert.notEqual(rMultiStdin.code, 0);
 
-    // Enable TOTP & login via --totp-env
-    const rTotp = await runCli(['totp', 'enable', '--user', 'cli_user', '--password-env', 'HISN_PW', '--json'], { HISN_PW: pw });
-    assert.equal(rTotp.code, 0, rTotp.stderr);
-    const totpSecret = JSON.parse(rTotp.stdout).secret;
-    const totpCode = computeTotpCode(totpSecret, Math.floor(Date.now() / 30_000));
+    // Legacy single-step `totp enable` MUST be rejected
+    const rTotpLegacy = await runCli(['totp', 'enable', '--user', 'cli_user', '--password-env', 'HISN_PW', '--json'], { HISN_PW: pw });
+    assert.notEqual(rTotpLegacy.code, 0, 'legacy CLI totp enable must fail closed');
+
+    // Two-step TOTP enrollment (`totp begin` + `totp confirm`) & login via --totp-env
+    const rTotpBegin = await runCli(['totp', 'begin', '--user', 'cli_user', '--password-env', 'HISN_PW', '--json'], { HISN_PW: pw });
+    assert.equal(rTotpBegin.code, 0, rTotpBegin.stderr);
+    const totpSecret = JSON.parse(rTotpBegin.stdout).secret;
+    const step0 = Math.floor(Date.now() / 30_000);
+    const confirmCode = computeTotpCode(totpSecret, step0 - 1);
+    const rTotpConfirm = await runCli(
+      ['totp', 'confirm', '--user', 'cli_user', '--password-env', 'HISN_PW', '--confirm-totp-env', 'HISN_TOTP_C', '--json'],
+      { HISN_PW: pw, HISN_TOTP_C: confirmCode },
+    );
+    assert.equal(rTotpConfirm.code, 0, rTotpConfirm.stderr);
+    const totpCode = computeTotpCode(totpSecret, step0);
     const rLoginEnv = await runCli(
       ['login', '--user', 'cli_user', '--password-env', 'HISN_PW', '--totp-env', 'HISN_TOTP', '--json'],
       { HISN_PW: pw, HISN_TOTP: totpCode },
@@ -1941,6 +1956,169 @@ try {
     // Non-canonical Base64URL (with padding or whitespace) rejected by strictBase64UrlToBytes
     assert.throws(() => strictBase64UrlToBytes('YWJj='), (err) => err instanceof HisnError);
     assert.throws(() => strictBase64UrlToBytes('YWJj\n'), (err) => err instanceof HisnError);
+  });
+
+  // 41. P0: Legacy enableTotp removed & full 7-point two-step TOTP enrollment enforcement
+  await check('legacy-enable-totp-removed-and-two-step-enforced-regression', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const sdk = await Hisn.create({ storage: new MemoryStorageAdapter(), security: { kdf: 'interactive' } });
+    // (7) Neither HisnCore nor HisnPlatform exposes enableTotp / totp.enable
+    assert.equal('enableTotp' in core, false, 'HisnCore must not expose legacy enableTotp()');
+    assert.equal('enable' in sdk.totp, false, 'HisnPlatform.totp must not expose legacy enable()');
+
+    const pw = 'Enf0rce!Totp#2026';
+    const reg = await core.register({ username: 'totp_strict', password: pw });
+    const preSession = reg.sessionToken;
+
+    // (3) Confirming without pendingTotpSecret fails
+    await assert.rejects(
+      () => core.confirmTotpEnrollment('totp_strict', pw, '123456'),
+      (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+    );
+
+    // (1) After beginTotpEnrollment alone, MFA remains disabled
+    const pending = await core.beginTotpEnrollment('totp_strict', pw);
+    assert.equal((await core.listAccounts()).find((a) => a.username === 'totp_strict').totpEnabled, false);
+
+    // (2) Wrong confirmation code fails and leaves MFA disabled
+    await assert.rejects(
+      () => core.confirmTotpEnrollment('totp_strict', pw, '000000'),
+      (err) => err instanceof HisnError && err.code === 'TOTP_INVALID',
+    );
+    assert.equal((await core.listAccounts()).find((a) => a.username === 'totp_strict').totpEnabled, false);
+
+    // Confirm with valid live code
+    const step0 = Math.floor(Date.now() / 30_000);
+    const confirmCode = computeTotpCode(pending.secret, step0 - 1);
+    await core.confirmTotpEnrollment('totp_strict', pw, confirmCode);
+    assert.equal((await core.listAccounts()).find((a) => a.username === 'totp_strict').totpEnabled, true);
+
+    // (6) Prior password-only session is invalidated after confirmation
+    await assert.rejects(
+      () => core.verifyToken(preSession),
+      (err) => err instanceof HisnError && err.code === 'TOKEN_INVALID',
+    );
+
+    // (4) pendingTotpSecret is cleared and cannot be re-confirmed (with or without current TOTP)
+    await assert.rejects(
+      () => core.confirmTotpEnrollment('totp_strict', pw, computeTotpCode(pending.secret, step0)),
+      (err) => err instanceof HisnError && err.code === 'TOTP_REQUIRED',
+    );
+    await assert.rejects(
+      () =>
+        core.confirmTotpEnrollment(
+          'totp_strict',
+          pw,
+          computeTotpCode(pending.secret, step0),
+          computeTotpCode(pending.secret, step0),
+        ),
+      (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+    );
+
+    // (5) Replaying the exact confirmation code to log in fails
+    await assert.rejects(
+      () => core.login({ username: 'totp_strict', password: pw, totpCode: confirmCode }),
+      (err) => err instanceof HisnError && err.code === 'TOTP_INVALID',
+    );
+
+    // Fresh next step succeeds
+    const mfaLogin = await core.login({
+      username: 'totp_strict',
+      password: pw,
+      totpCode: computeTotpCode(pending.secret, step0 + 1),
+    });
+    assert.equal(mfaLogin.claims.mfa, true);
+  });
+
+  // 42. P1: ExternalTrustAnchorProvider anti-rollback & root fingerprint immutability
+  await check('external-trust-anchor-provider-anti-rollback-regression', async () => {
+    const coreMod = await import('../dist-lib/src/core/index.js');
+    const provider = new coreMod.InMemoryTrustAnchorProvider();
+    assert.equal(provider.isIndependent, false);
+    const initial = await provider.commit({
+      expectedRootFingerprint: 'FP_ALPHA',
+      minManifestVersion: 3,
+      externalCheckpoint: {
+        index: 5,
+        length: 6,
+        headHash: 'HEAD_6',
+        signedCount: 2,
+        signerId: 'root',
+        timestamp: new Date().toISOString(),
+        ed25519Sig: 'sig1',
+        mlDsa87Sig: 'sig2',
+      },
+    });
+    assert.equal(initial.minManifestVersion, 3);
+
+    // Reject root fingerprint replacement
+    await assert.rejects(
+      () => provider.commit({ expectedRootFingerprint: 'FP_EVIL' }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    // Reject manifest version rollback
+    await assert.rejects(
+      () => provider.commit({ minManifestVersion: 2 }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    // Reject audit checkpoint rollback
+    await assert.rejects(
+      () =>
+        provider.commit({
+          externalCheckpoint: {
+            ...initial.externalCheckpoint,
+            index: 2,
+            length: 3,
+            headHash: 'HEAD_3',
+          },
+        }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+    // Verify 4-state classifier never marks non-independent provider as 'anchored'
+    assert.equal(
+      coreMod.classifyTrustAnchorStatus({
+        anchorError: false,
+        anchorVerificationFailed: false,
+        hasAnchor: true,
+        isIndependent: false,
+        vaultAnchored: true,
+        vaultValid: true,
+      }),
+      'unanchored',
+    );
+    assert.equal(
+      coreMod.classifyTrustAnchorStatus({
+        anchorError: true,
+        anchorVerificationFailed: false,
+        hasAnchor: false,
+        isIndependent: true,
+        vaultAnchored: false,
+        vaultValid: true,
+      }),
+      'anchor-unavailable',
+    );
+    assert.equal(
+      coreMod.classifyTrustAnchorStatus({
+        anchorError: false,
+        anchorVerificationFailed: true,
+        hasAnchor: true,
+        isIndependent: true,
+        vaultAnchored: true,
+        vaultValid: true,
+      }),
+      'anchor-verification-failed',
+    );
+    assert.equal(
+      coreMod.classifyTrustAnchorStatus({
+        anchorError: false,
+        anchorVerificationFailed: false,
+        hasAnchor: true,
+        isIndependent: true,
+        vaultAnchored: true,
+        vaultValid: true,
+      }),
+      'anchored',
+    );
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);

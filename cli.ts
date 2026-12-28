@@ -154,7 +154,7 @@ async function getOptionalSensitiveValue(
   opts: {
     envFlag: string;
     stdinFlag: string;
-    legacyRawFlag: string;
+    legacyRawFlag?: string;
     label: string;
   },
 ): Promise<string | undefined> {
@@ -173,12 +173,14 @@ async function getOptionalSensitiveValue(
     stdinAlreadyConsumed = true;
     return readStdin();
   }
-  const raw = strFlag(flags, opts.legacyRawFlag);
-  if (raw !== undefined) {
-    process.stderr.write(
-      `[تحذير أمني] الخيار --${opts.legacyRawFlag} مهجور لأنه يظهر في قائمة العمليات (argv). فضّل --${opts.envFlag} أو --${opts.stdinFlag}.\n`,
-    );
-    return raw;
+  if (opts.legacyRawFlag) {
+    const raw = strFlag(flags, opts.legacyRawFlag);
+    if (raw !== undefined) {
+      process.stderr.write(
+        `[تحذير أمني] الخيار --${opts.legacyRawFlag} مهجور لأنه يظهر في قائمة العمليات (argv). فضّل --${opts.envFlag} أو --${opts.stdinFlag}.\n`,
+      );
+      return raw;
+    }
   }
   return undefined;
 }
@@ -355,8 +357,9 @@ hisn-auth (حصن) — مكتبة وأداة طرفية لإدارة الحسا�
   data del --user <u> --key <name>            حذف سر من خزنة الحساب
   seal --to <u> --msg <text> [--out <file>] [--seal-v1]   ختم رسالة (افتراضي v2: X25519 + ML-KEM-1024 + ربط السياق)
   unseal --user <u> --in <file> [--totp <6>]  فك ختم رسالة مشفّرة
-  totp enable --user <u>                      تفعيل المصادقة الثنائية TOTP (RFC 6238)
-  totp disable --user <u> --totp <6>          تعطيل المصادقة الثنائية (يتطلب الرمز الحالي)
+  totp begin --user <u>                       بدء تسجيل المصادقة الثنائية TOTP (الخطوة 1: إنشاء سر معلّق)
+  totp confirm --user <u> --totp-env <VAR>    تأكيد وتفعيل TOTP برمز حي 6 أرقام (الخطوة 2)
+  totp disable --user <u> --totp-env <VAR>    تعطيل المصادقة الثنائية (يتطلب الرمز الحالي)
   role set --owner-user <o> --user <u> --role <r>   تعديل الدور وإعادة توقيع المانيفست (يرفع الإصدار)
   endorse --owner-user <o> --user <u>         توثيق مفاتيح عضو في المانيفست الموقّع
   passwd --user <u> [--totp <6>]              تغيير كلمة المرور (إعادة تغليف DEK)
@@ -698,15 +701,31 @@ async function main(): Promise<void> {
         legacyRawFlag: 'totp',
         label: 'TOTP',
       });
-      if (subcommand === 'enable') {
-        const res = await core.enableTotp(username, password, totpCode);
+      if (subcommand === 'begin') {
+        const res = await core.beginTotpEnrollment(username, password, totpCode);
+        printOut({ ok: true, pending: true, ...res }, asJson);
+      } else if (subcommand === 'confirm') {
+        const confirmCode = await getOptionalSensitiveValue(flags, {
+          envFlag: 'confirm-totp-env',
+          stdinFlag: 'confirm-totp-stdin',
+          label: 'TOTP confirmation',
+        });
+        const codeToVerify = confirmCode ?? totpCode;
+        if (!codeToVerify) {
+          throw new HisnError(
+            'TOTP_REQUIRED',
+            'تأكيد TOTP يتطلب الرمز المكوّن من 6 أرقام عبر --confirm-totp-env/--confirm-totp-stdin أو --totp-env/--totp-stdin.',
+          );
+        }
+        const existingCode = confirmCode ? totpCode : undefined;
+        const res = await core.confirmTotpEnrollment(username, password, codeToVerify, existingCode);
         printOut({ ok: true, ...res }, asJson);
       } else if (subcommand === 'disable') {
         if (!totpCode) throw new HisnError('TOTP_REQUIRED', 'تعطيل TOTP يتطلب رمز التحقق الحالي عبر --totp-env أو --totp-stdin.');
         await core.disableTotp(username, password, totpCode);
         printOut({ ok: true, totpEnabled: false }, asJson);
       } else {
-        throw new HisnError('INVALID_INPUT', 'استخدم totp enable أو totp disable.');
+        throw new HisnError('INVALID_INPUT', 'استخدم totp begin أو totp confirm أو totp disable. تم إزالة totp enable غير المؤكّد.');
       }
       break;
     }

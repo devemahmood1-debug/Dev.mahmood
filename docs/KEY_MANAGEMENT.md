@@ -20,7 +20,7 @@
 
 - **Password change (`changePassword`):** Re-wraps DEK with new salt and increments `tokenVersion`.
 - **Account recovery (`recoverAccount`):** Validates recovery key, re-wraps DEK with a new password and rotates to a **new** recovery key, resets lockout, and increments `tokenVersion`.
-- **MFA change (`enableTotp` / `disableTotp`):** Updates encrypted payload and increments `tokenVersion`.
+- **MFA change (`beginTotpEnrollment` + `confirmTotpEnrollment` / `disableTotp`):** Updates encrypted payload only after live confirmation and increments `tokenVersion`.
 - **Deleted account keys:** Public signing keys are retained by UUID in `archivedPublicKeys` so historical audit log entries remain verifiable.
 
 ## Memory Handling Limit

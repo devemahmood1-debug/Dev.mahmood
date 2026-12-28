@@ -23,26 +23,26 @@ const ownerPw = '0wner!Example#Pass2026';
 const reg = await hisn.accounts.register({ username: 'admin', password: ownerPw });
 console.log('1. Registered owner:', reg.account.username, '| rootFingerprint:', reg.rootFingerprint.slice(0, 16) + '...');
 
-// 2. Store a secret in the owner vault, then enable TOTP MFA
+// 2. Store a secret and export an encrypted backup (authenticated with root owner)
 await hisn.vault.setSecret('admin', ownerPw, 'service_token', 'tok_example_value');
-const { secret } = await hisn.totp.enable('admin', ownerPw);
-const step0 = Math.floor(Date.now() / 30_000);
-const loginRes = await hisn.sessions.login({
-  username: 'admin',
-  password: ownerPw,
-  totpCode: computeTotpCode(secret, step0 - 1),
-});
-console.log('2. MFA login verified | claims.mfa =', loginRes.claims.mfa);
-assert.equal(loginRes.claims.mfa, true);
-
-// 3. Export an encrypted backup (authenticated with root owner + next TOTP step)
 const backupPass = 'Bkp!Archive#Pass2026';
 const bundle = await hisn.backup.export(backupPass, 'interactive', {
   username: 'admin',
   password: ownerPw,
+});
+console.log('2. Exported encrypted backup | schema =', bundle.schema);
+
+// 3. Two-step TOTP MFA enrollment (begin -> confirm with live 6-digit code)
+const { secret } = await hisn.totp.beginEnrollment('admin', ownerPw);
+const step0 = Math.floor(Date.now() / 30_000);
+await hisn.totp.confirmEnrollment('admin', ownerPw, computeTotpCode(secret, step0 - 1));
+const loginRes = await hisn.sessions.login({
+  username: 'admin',
+  password: ownerPw,
   totpCode: computeTotpCode(secret, step0),
 });
-console.log('3. Exported encrypted backup | schema =', bundle.schema);
+console.log('3. MFA confirmed & login verified | claims.mfa =', loginRes.claims.mfa);
+assert.equal(loginRes.claims.mfa, true);
 
 // 4. Signed session revocation (next TOTP step prevents replay)
 await hisn.sessions.revoke(loginRes.sessionToken, {
@@ -58,10 +58,10 @@ const recovered = await hisn.recovery.recover('admin', reg.recoveryKey, newOwner
 assert.notEqual(recovered.newRecoveryKey, reg.recoveryKey);
 console.log('5. Recovered account and rotated recovery key.');
 
-// 6. Restore backup into a fresh vault instance (backup captured totpLastStepUsed = step0) and verify integrity
+// 6. Restore backup into a fresh vault instance and verify integrity
 const restoredHisn = await Hisn.create({ storage: new MemoryStorageAdapter(), security: { kdf: 'interactive' } });
 await restoredHisn.backup.import(bundle, backupPass);
-const restoredSecret = await restoredHisn.vault.getSecret('admin', ownerPw, 'service_token', computeTotpCode(secret, step0 + 1));
+const restoredSecret = await restoredHisn.vault.getSecret('admin', ownerPw, 'service_token');
 assert.equal(restoredSecret, 'tok_example_value');
 const report = await restoredHisn.integrity.healthReport();
 assert.equal(report.integrity.valid, true);

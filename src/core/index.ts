@@ -17,6 +17,7 @@ export * from './authorization/permission-engine.ts';
 export * from './keys/key-manager.ts';
 export * from './vault/vault-engine.ts';
 export * from './integrity/integrity-engine.ts';
+export * from './integrity/anchor-provider.ts';
 export * from './engine.ts';
 export * from './sdk.ts';
 export * from './selftest.ts';

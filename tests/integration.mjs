@@ -272,7 +272,7 @@ async function main() {
         // Case A: delayed commit — storeData is only populated right before tx.oncomplete
         const okMock = createMockIndexedDb({ delayWriteCommit: true });
         globalThis.indexedDB = okMock.mockIndexedDB;
-        const adapter = new IndexedDbStorageAdapter('hisn_test_ok');
+        const adapter = new IndexedDbStorageAdapter('hisn_test_ok', { allowUnsafeSingleTabFallback: true });
         const hisn = await Hisn.create({ storage: adapter, security: { kdf: 'interactive' } });
         assert.equal(okMock.storeData.has('primary'), true, 'write() resolved before tx.oncomplete committed!');
         const reg = await hisn.accounts.register({ username: 'idb_u', password: 'Idb!Strong#Pass2026' });
@@ -282,13 +282,13 @@ async function main() {
         const validState = okMock.storeData.get('primary');
         const abortWriteMock = createMockIndexedDb({ delayWriteCommit: true, abortWrite: true });
         globalThis.indexedDB = abortWriteMock.mockIndexedDB;
-        const abortAdapter = new IndexedDbStorageAdapter('hisn_test_abort_w');
+        const abortAdapter = new IndexedDbStorageAdapter('hisn_test_abort_w', { allowUnsafeSingleTabFallback: true });
         await assert.rejects(() => abortAdapter.write(validState), /abort/i);
 
         // Case C: aborted clear rejects
         const abortClearMock = createMockIndexedDb({ abortClear: true });
         globalThis.indexedDB = abortClearMock.mockIndexedDB;
-        const abortClearAdapter = new IndexedDbStorageAdapter('hisn_test_abort_c');
+        const abortClearAdapter = new IndexedDbStorageAdapter('hisn_test_abort_c', { allowUnsafeSingleTabFallback: true });
         await assert.rejects(() => abortClearAdapter.clear(), /abort/i);
       } finally {
         globalThis.indexedDB = prevIDB;
@@ -302,7 +302,7 @@ async function main() {
         const mock = createMockIndexedDb();
         mock.storeData.set('primary', { schema: 'hisn-vault/v0-legacy', broken: true });
         globalThis.indexedDB = mock.mockIndexedDB;
-        const adapter = new IndexedDbStorageAdapter('hisn_test_schema');
+        const adapter = new IndexedDbStorageAdapter('hisn_test_schema', { allowUnsafeSingleTabFallback: true });
 
         await assert.rejects(
           () => adapter.read(),
@@ -404,6 +404,78 @@ async function main() {
         (err) => err && err.code === 'INVALID_INPUT',
       );
       assert.equal(await fs.readFile(outsideWrite, 'utf8'), '{"safe":true}');
+    });
+
+    // 9. IndexedDbStorageAdapter: fails closed without Web Locks & serializes via navigator.locks
+    await test('IndexedDbStorageAdapter: fail-closed without Web Locks + serialized navigator.locks contention', async () => {
+      const prevDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      try {
+        Object.defineProperty(globalThis, 'navigator', {
+          value: {},
+          configurable: true,
+          writable: true,
+        });
+        const strictAdapter = new IndexedDbStorageAdapter('hisn_test_nolocks');
+        await assert.rejects(
+          () => strictAdapter.withLock(async () => 'should-not-run'),
+          (err) => err && err.code === 'LOCK_TIMEOUT',
+        );
+
+        // Mock Web Locks API and verify two concurrent calls never overlap
+        let chain = Promise.resolve();
+        let active = 0;
+        let maxActive = 0;
+        const lockNames = [];
+        Object.defineProperty(globalThis, 'navigator', {
+          value: {
+            locks: {
+              request(name, cb) {
+                lockNames.push(name);
+                const run = chain.then(async () => {
+                  active += 1;
+                  maxActive = Math.max(maxActive, active);
+                  try {
+                    return await cb();
+                  } finally {
+                    active -= 1;
+                  }
+                });
+                chain = run.then(
+                  () => undefined,
+                  () => undefined,
+                );
+                return run;
+              },
+            },
+          },
+          configurable: true,
+          writable: true,
+        });
+
+        const lockedAdapter = new IndexedDbStorageAdapter('hisn_test_weblocks');
+        const order = [];
+        await Promise.all([
+          lockedAdapter.withLock(async () => {
+            order.push('a-start');
+            await new Promise((r) => setTimeout(r, 20));
+            order.push('a-end');
+          }),
+          lockedAdapter.withLock(async () => {
+            order.push('b-start');
+            await new Promise((r) => setTimeout(r, 10));
+            order.push('b-end');
+          }),
+        ]);
+        assert.equal(maxActive, 1, 'Web Locks must serialize concurrent callers');
+        assert.deepEqual(order, ['a-start', 'a-end', 'b-start', 'b-end']);
+        assert.ok(lockNames.every((n) => n === 'hisn-vault:hisn_test_weblocks'));
+      } finally {
+        if (prevDesc) {
+          Object.defineProperty(globalThis, 'navigator', prevDesc);
+        } else {
+          delete globalThis.navigator;
+        }
+      }
     });
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });

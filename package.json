@@ -4,9 +4,33 @@
   "description": "Local zero-knowledge user accounts & auth core for offline-first apps (Argon2id + HKDF-SHA512 + AES-256-GCM-SIV + XChaCha20-Poly1305 + Ed25519/ML-DSA-87 + X25519/ML-KEM-1024)",
   "license": "MIT",
   "type": "module",
+  "packageManager": "bun@1.4.5",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/devemahmood1-debug/Dev.mahmood.git"
+  },
+  "bugs": {
+    "url": "https://github.com/devemahmood1-debug/Dev.mahmood/issues"
+  },
+  "homepage": "https://github.com/devemahmood1-debug/Dev.mahmood#readme",
+  "keywords": [
+    "auth",
+    "zero-knowledge",
+    "post-quantum",
+    "argon2id",
+    "ml-dsa-87",
+    "ml-kem-1024",
+    "ed25519",
+    "x25519",
+    "totp",
+    "vault",
+    "offline-first",
+    "abac",
+    "rbac"
+  ],
   "exports": {
     ".": {
       "types": "./dist-lib/src/core/index.d.ts",
@@ -31,6 +55,7 @@
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "dev:local": "vite --port=3000 --host=127.0.0.1",
+    "dev:studio": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "build:lib": "tsc -p tsconfig.lib.json && chmod +x dist-lib/cli.js",
     "preview": "vite preview",

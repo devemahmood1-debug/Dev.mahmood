@@ -63,7 +63,7 @@ Both classical and post-quantum signatures must verify for any session token (`h
 - **Password rotation (`changePassword`):** Re-wraps the existing `DEK` under a fresh 32-byte salt and increments `tokenVersion` to invalidate previous sessions.
 - **Account recovery (`recoverAccount`):** Unwraps `DEK` with checksummed 256-bit recovery key, rotates password wrap, and increments `tokenVersion`.
 - **Device key revocation (`revokeDevice`):** Removes device Ed25519 public key from encrypted `payload.trustedDevices` and increments `tokenVersion`.
-- **MFA rotation (`enableTotp` / `disableTotp`):** Updates encrypted `payload.totpSecret` and increments `tokenVersion`.
+- **MFA rotation (`beginTotpEnrollment` + `confirmTotpEnrollment` / `disableTotp`):** Updates encrypted `payload.totpSecret` only after live 6-digit confirmation (legacy `enableTotp` removed) and increments `tokenVersion`.
 - **Persisted ABAC policy snapshot (`persistPolicies`):** Root-owner-signed `policyConfig` with monotonic `version`, canonical SHA-512 hash, and hybrid `Ed25519 + ML-DSA-87` signatures.
 
 ## 7. Known Answer Tests & Vectors

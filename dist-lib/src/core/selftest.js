@@ -153,7 +153,8 @@ export async function runSecuritySelfTests() {
         const totpCore = new HisnCore({ storage: totpStore, defaultKdfProfile: 'interactive' });
         const pw = 'T0tp$Strong!Guard#2026';
         await totpCore.register({ username: 'carol', password: pw });
-        const { secret } = await totpCore.enableTotp('carol', pw);
+        const { secret } = await totpCore.beginTotpEnrollment('carol', pw);
+        await totpCore.confirmTotpEnrollment('carol', pw, computeTotpCode(secret, Math.floor(Date.now() / 30_000) - 1));
         // Verify getSecrets & disableTotp cannot bypass TOTP
         let bypassedGet = false;
         try {
@@ -447,7 +448,8 @@ export async function runSecuritySelfTests() {
         const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
         const pw = 'T0tp$Encrypted!Payload#2026';
         await c.register({ username: 'zara', password: pw });
-        const { secret } = await c.enableTotp('zara', pw);
+        const { secret } = await c.beginTotpEnrollment('zara', pw);
+        await c.confirmTotpEnrollment('zara', pw, computeTotpCode(secret, Math.floor(Date.now() / 30_000) - 1));
         // Tamper plaintext display hint in vault.json
         const snap = await mem.read();
         assert(snap !== null, 'الخزنة فارغة');
@@ -608,7 +610,8 @@ export async function runSecuritySelfTests() {
         const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
         const pw = 'T0tp$Dos!Immunity#2026';
         await c.register({ username: 'nora', password: pw });
-        const { secret } = await c.enableTotp('nora', pw);
+        const { secret } = await c.beginTotpEnrollment('nora', pw);
+        await c.confirmTotpEnrollment('nora', pw, computeTotpCode(secret, Math.floor(Date.now() / 30_000) - 1));
         // Attacker writes MAX_SAFE_INTEGER to plaintext hint in vault.json
         const snap = await mem.read();
         assert(snap !== null, 'الخزنة فارغة');
@@ -1030,9 +1033,11 @@ export async function runSecuritySelfTests() {
         // Even if an attacker tries passing mfaAuthenticated via untyped object, it MUST be ignored
         const spoofAttempt = await c.checkPermission(noMfaLogin.sessionToken, 'reports:export', { mfaAuthenticated: true });
         assert(!spoofAttempt.allowed && spoofAttempt.status === 'DENY', 'تم تجاوز شرط MFA بتمرير boolean من المستدعي!');
-        // Enable TOTP and login with real TOTP code -> signed mfa: true
-        const { secret } = await c.enableTotp('maya', pw);
-        const code = computeTotpCode(secret, Math.floor(Date.now() / 30_000));
+        // Two-step TOTP enrollment and login with real TOTP code -> signed mfa: true
+        const { secret } = await c.beginTotpEnrollment('maya', pw);
+        const step0 = Math.floor(Date.now() / 30_000);
+        await c.confirmTotpEnrollment('maya', pw, computeTotpCode(secret, step0 - 1));
+        const code = computeTotpCode(secret, step0);
         const mfaLogin = await c.login({ username: 'maya', password: pw, totpCode: code });
         assert(mfaLogin.claims.mfa === true, 'لم يُختم claims.mfa=true بعد نجاح TOTP الفعلي!');
         const allowed = await c.checkPermission(mfaLogin.sessionToken, 'reports:export');
@@ -1506,9 +1511,11 @@ export async function runSecuritySelfTests() {
             devTokRevoked = e.code === 'TOKEN_INVALID';
         }
         assert(devTokRevoked, 'بقي رمز الجهاز الملغى صالحاً بعد revokeDevice!');
-        // enableTotp invalidates prior password-only session
+        // Two-step TOTP confirmation invalidates prior password-only session
         const preMfaLogin = await c.login({ username: 'rot_u', password: pw });
-        const { secret } = await c.enableTotp('rot_u', pw);
+        const { secret } = await c.beginTotpEnrollment('rot_u', pw);
+        const step = Math.floor(Date.now() / 30_000);
+        await c.confirmTotpEnrollment('rot_u', pw, computeTotpCode(secret, step - 1));
         let preMfaRevoked = false;
         try {
             await c.verifyToken(preMfaLogin.sessionToken);
@@ -1516,16 +1523,15 @@ export async function runSecuritySelfTests() {
         catch (e) {
             preMfaRevoked = e.code === 'TOKEN_INVALID';
         }
-        assert(preMfaRevoked, 'بقيت الجلسة بدون MFA صالحة بعد enableTotp!');
+        assert(preMfaRevoked, 'بقيت الجلسة بدون MFA صالحة بعد confirmTotpEnrollment!');
         // disableTotp invalidates prior mfa:true session
-        const step = Math.floor(Date.now() / 30_000);
         const mfaLogin = await c.login({
             username: 'rot_u',
             password: pw,
-            totpCode: computeTotpCode(secret, step - 1),
+            totpCode: computeTotpCode(secret, step),
         });
         assert(mfaLogin.claims.mfa === true, 'يجب أن تحمل الجلسة mfa=true');
-        await c.disableTotp('rot_u', pw, computeTotpCode(secret, step));
+        await c.disableTotp('rot_u', pw, computeTotpCode(secret, step + 1));
         let mfaTokRevoked = false;
         try {
             await c.verifyToken(mfaLogin.sessionToken);
@@ -1687,11 +1693,13 @@ export async function runSecuritySelfTests() {
         const c = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
         const pw = 'Mfa!Timestamp#Vec2026';
         await c.register({ username: 'mfa_vec', password: pw });
-        const { secret } = await c.enableTotp('mfa_vec', pw);
+        const { secret } = await c.beginTotpEnrollment('mfa_vec', pw);
+        const step0 = Math.floor(Date.now() / 30_000);
+        await c.confirmTotpEnrollment('mfa_vec', pw, computeTotpCode(secret, step0 - 1));
         const login = await c.login({
             username: 'mfa_vec',
             password: pw,
-            totpCode: computeTotpCode(secret, Math.floor(Date.now() / 30_000)),
+            totpCode: computeTotpCode(secret, step0),
         });
         assert(login.claims.mfa === true &&
             typeof login.claims.mfaAt === 'number' &&

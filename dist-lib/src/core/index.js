@@ -16,6 +16,7 @@ export * from './authorization/permission-engine.js';
 export * from './keys/key-manager.js';
 export * from './vault/vault-engine.js';
 export * from './integrity/integrity-engine.js';
+export * from './integrity/anchor-provider.js';
 export * from './engine.js';
 export * from './sdk.js';
 export * from './selftest.js';

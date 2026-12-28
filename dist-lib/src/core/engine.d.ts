@@ -279,10 +279,6 @@ export declare class HisnCore {
     confirmTotpEnrollment(username: string, password: string, confirmationCode: string, currentTotpCode?: string): Promise<{
         totpEnabled: true;
     }>;
-    enableTotp(username: string, password: string, currentTotpCode?: string): Promise<{
-        secret: string;
-        otpAuthUri: string;
-    }>;
     disableTotp(username: string, password: string, totpCode: string): Promise<void>;
     changePassword(username: string, oldPassword: string, newPassword: string, totpCode?: string, allowWeak?: boolean): Promise<void>;
     recoverAccount(username: string, recoveryKeyFormatted: string, newPassword: string, allowWeak?: boolean): Promise<{

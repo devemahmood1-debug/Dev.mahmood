@@ -1,0 +1,12 @@
+# Code Owners for security-critical paths in HISN (hisn-auth).
+# Replace `@devemahmood1-debug` with any additional security reviewers/maintainers
+# and enable "Require review from Code Owners" in GitHub Branch Protection / Rulesets.
+
+/src/core/crypto.ts                   @devemahmood1-debug
+/src/core/keys/                       @devemahmood1-debug
+/src/core/authentication/             @devemahmood1-debug
+/src/core/authorization/              @devemahmood1-debug
+/src/core/integrity/                  @devemahmood1-debug
+/src/core/storage/                    @devemahmood1-debug
+/.github/workflows/                   @devemahmood1-debug
+/scripts/verify-supply-chain.mjs      @devemahmood1-debug

@@ -51,7 +51,7 @@
 | Malformed Serialization / Prototype Pollution | Strict schema key allowlists, `__proto__`/`constructor`/`prototype` rejection, strict canonical Base64URL | `adversarial.mjs` (#1, #9), `selftest` |
 | Resource Exhaustion (DoS) | `MAX_VAULT_FILE_BYTES` (16 MiB) pre-read `lstat`, `KDF_LIMITS`, `CAPACITY_EXCEEDED` without silent eviction | `integration.mjs` (#2, #6), `adversarial.mjs` (#13) |
 | Storage Symlink / Traversal | `FileStorageAdapter` `realpath` confinement + `lstat` on vault, lock, and breaker files | `integration.mjs` (#1), `adversarial.mjs` (#4), `vectors.mjs` (#6) |
-| Session Invalidation Gap | `tokenVersion` incremented on `revokeDevice`, `enableTotp`, `disableTotp`, `changePassword`, `recoverAccount`, `setRole` | `selftest`, `adversarial.mjs` (#16) |
+| Session Invalidation Gap | `tokenVersion` incremented on `revokeDevice`, `confirmTotpEnrollment`, `disableTotp`, `changePassword`, `recoverAccount`, `setRole` | `selftest`, `adversarial.mjs` (#16, #41) |
 | Audit Secret Leakage | Recursive JSON + free-text redaction (`snake_case`/`kebab-case`/`camelCase`, `cookie`, `challenge`, `PEM`, `hisn1.*`, `Bearer`) + export re-redaction | `selftest`, `adversarial.mjs` (#16) |
 
 ## 5. Failure Modes & Core Security Invariants

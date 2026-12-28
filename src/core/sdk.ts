@@ -143,7 +143,6 @@ export interface HisnPlatform {
       confirmationCode: string,
       existingTotp?: string,
     ) => ReturnType<HisnCore['confirmTotpEnrollment']>;
-    enable: (username: string, password: string, existingTotp?: string) => ReturnType<HisnCore['enableTotp']>;
     disable: (username: string, password: string, totpCode: string) => ReturnType<HisnCore['disableTotp']>;
   };
   /** Isolated Encrypted Vault Engine (core-enforced RBAC/ABAC/MFA/device/approval) */
@@ -298,7 +297,6 @@ export const Hisn = {
           core.beginTotpEnrollment(username, password, existingTotp),
         confirmEnrollment: (username, password, confirmationCode, existingTotp) =>
           core.confirmTotpEnrollment(username, password, confirmationCode, existingTotp),
-        enable: (username, password, existingTotp) => core.enableTotp(username, password, existingTotp),
         disable: (username, password, totpCode) => core.disableTotp(username, password, totpCode),
       },
       vault: {

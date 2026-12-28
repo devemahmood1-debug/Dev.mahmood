@@ -58,7 +58,6 @@ export const Hisn = {
             totp: {
                 beginEnrollment: (username, password, existingTotp) => core.beginTotpEnrollment(username, password, existingTotp),
                 confirmEnrollment: (username, password, confirmationCode, existingTotp) => core.confirmTotpEnrollment(username, password, confirmationCode, existingTotp),
-                enable: (username, password, existingTotp) => core.enableTotp(username, password, existingTotp),
                 disable: (username, password, totpCode) => core.disableTotp(username, password, totpCode),
             },
             vault: {

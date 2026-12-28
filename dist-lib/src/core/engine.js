@@ -1621,32 +1621,6 @@ export class HisnCore {
             }
         });
     }
-    async enableTotp(username, password, currentTotpCode) {
-        return this.storage.withLock(async () => {
-            const state = await this.ensureStateUnlocked();
-            const unlocked = await this.authenticateAndUnlock(state, username, password, currentTotpCode, Date.now());
-            try {
-                const secret = generateTotpSecret();
-                unlocked.payload.totpSecret = secret;
-                unlocked.payload.pendingTotpSecret = null;
-                unlocked.payload.totpLastStepUsed = -1;
-                unlocked.record.encryptedPayload = this.encryptPayload(unlocked.dek, unlocked.payload, unlocked.record.id, unlocked.record.encryptedPayload.suite);
-                unlocked.record.totp = { enabled: true, lastStepUsed: -1 };
-                // Invalidate prior password-only sessions when MFA is newly enabled/rotated
-                unlocked.record.tokenVersion += 1;
-                unlocked.record.updatedAt = new Date().toISOString();
-                this.appendAudit(state, 'TOTP_ENABLED', unlocked.record.id, `username=${unlocked.record.username} tokenVersion=${unlocked.record.tokenVersion}`, {
-                    ed25519Secret: unlocked.edSecret,
-                    mlDsa87Secret: unlocked.pqSecret,
-                });
-                await this.storage.write(state);
-                return { secret, otpAuthUri: buildOtpAuthUri(secret, unlocked.record.username) };
-            }
-            finally {
-                this.disposeUnlocked(unlocked);
-            }
-        });
-    }
     async disableTotp(username, password, totpCode) {
         await this.storage.withLock(async () => {
             const state = await this.ensureStateUnlocked();

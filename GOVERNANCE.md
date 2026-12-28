@@ -17,3 +17,14 @@
 - Triage bug reports and private security advisories promptly.
 - Keep `CHANGELOG.md`, `SECURITY.md`, and `docs/STANDARDS_MAPPING.md` factually accurate.
 - Publish releases only via reviewed, signed Git tags and draft release verification (never silently republishing artifacts).
+
+## Required GitHub Repository Settings (Pending Admin Enablement)
+
+Repository maintainers/admins should enable the following settings on `main` (tracked under `HISN-FINDING-029` & `HISN-FINDING-030` — **not verified automatically from this workspace**):
+
+- Require pull requests before merging (no direct pushes to `main`).
+- Require review from **Code Owners** (`.github/CODEOWNERS` protects `crypto.ts`, `keys/`, `authentication/`, `authorization/`, `integrity/`, `storage/`, `.github/workflows/`, and `scripts/verify-supply-chain.mjs`).
+- Require passing CI status checks across **Ubuntu, Windows, and macOS × Node.js 22, 24, and 26** plus `Dependency Review` and `CodeQL`.
+- Require signed commits and signed annotated release tags (`RELEASE_ALLOWED_SIGNERS` configured in GitHub Secrets/Variables; `release.yml` fails closed without it).
+- Block force pushes and branch deletions on `main`.
+- Enable GitHub Secret Scanning, Push Protection, Dependency Graph, and Dependabot alerts.

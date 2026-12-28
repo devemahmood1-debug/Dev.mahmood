@@ -14,7 +14,7 @@
   - `FileStorageAdapter(filePath, options?)` — atomic temp+rename writes, `0o600` mode, symlink rejection on read/write/clear, `16 MiB` limit, PID lockfile with stale-lock recovery.
   - Cross-platform path helpers: `normalizeExtendedPathPrefix(filePath, platform?)`, `isPathWithinBase(base, candidate, platform?)`, `resolveNearestRealPath(targetPath, platform?)`.
 - **CLI (`hisn-auth`)**:
-  - `init`, `register`, `login`, `verify`, `revoke`, `verify-vault`, `list`, `data set|get|del`, `seal`, `unseal`, `totp enable|disable`, `role set`, `endorse`, `passwd`, `recover`, `export`, `import`, `audit`, `health`, `selftest`.
+  - `init`, `register`, `login`, `verify`, `revoke`, `verify-vault`, `list`, `data set|get|del`, `seal`, `unseal`, `totp begin|confirm|disable`, `role set`, `endorse`, `passwd`, `recover`, `export`, `import`, `audit`, `health`, `selftest`.
   - Secret input flags: `--password-env`/`--password-stdin`, `--totp-env`/`--totp-stdin`, `--owner-totp-env`/`--owner-totp-stdin`, `--token-env`/`--token-stdin`, `--msg-env`/`--msg-stdin` (max one `*-stdin` per command; raw argv secret flags warn on stderr).
   - Anti-rollback & sealed v2 flags: `--checkpoint <file>` on `verify-vault`, `import`, `audit`, `health`; `--seal-v2` on `seal`.
   - Strict validation: unknown `--kdf`, `--suite`, invalid `--ttl`, `--min-manifest-version`, prototype keys, symlink/traversal paths (`resolveSafeFile`, `O_NOFOLLOW`, atomic `wx` `0o600` writes), and malformed JSON fail closed.

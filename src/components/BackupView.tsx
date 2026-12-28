@@ -7,16 +7,41 @@ import { useState } from 'react';
 import { Download, Upload } from 'lucide-react';
 import { HisnCore } from '../core/engine.ts';
 import { BackupBundle, KdfProfileId, SignedAuditCheckpoint } from '../core/types.ts';
+import { ExternalTrustAnchorStatus } from '../core/integrity/anchor-provider.ts';
 import { ExternalTrustAnchors } from '../lib/external-anchors.ts';
 
 interface BackupViewProps {
   core: HisnCore;
   externalAnchors: ExternalTrustAnchors | null;
+  trustAnchorStatus: ExternalTrustAnchorStatus;
   onVaultUpdated: () => Promise<void>;
   notify: (kind: 'ok' | 'err', text: string) => void;
 }
 
-export function BackupView({ core, externalAnchors, onVaultUpdated, notify }: BackupViewProps) {
+const ANCHOR_STATUS_LABEL: Record<ExternalTrustAnchorStatus, { label: string; style: string; detail: string }> = {
+  anchored: {
+    label: 'Anchored',
+    style: 'border-emerald-200 bg-emerald-50 text-emerald-900',
+    detail: 'مثبتة عبر مزوّد مرساة ثقة مستقل خارج تخزين الخزنة.',
+  },
+  unanchored: {
+    label: 'Unanchored',
+    style: 'border-amber-200 bg-amber-50 text-amber-900',
+    detail: 'لا توجد مرساة ثقة مستقلة في هذا العرض التجريبي: تخزين localStorage يشارك نفس الأصل (same-origin) مع IndexedDB ولا يحمي وحده من التراجع (rollback).',
+  },
+  'anchor-unavailable': {
+    label: 'Anchor unavailable',
+    style: 'border-slate-300 bg-slate-100 text-slate-900',
+    detail: 'تعذر الوصول إلى مزوّد مرساة الثقة الخارجي حالياً.',
+  },
+  'anchor-verification-failed': {
+    label: 'Anchor verification failed',
+    style: 'border-red-200 bg-red-50 text-red-900',
+    detail: 'فشلت مطابقة الخزنة مع مرساة الثقة (احتمال استبدال جذر أو إرجاع إصدار أو تلف السجل).',
+  },
+};
+
+export function BackupView({ core, externalAnchors, trustAnchorStatus, onVaultUpdated, notify }: BackupViewProps) {
   const [exportPass, setExportPass] = useState('');
   const [exportProfile, setExportProfile] = useState<KdfProfileId>('standard');
   const [exportOwnerUser, setExportOwnerUser] = useState('');
@@ -109,12 +134,22 @@ export function BackupView({ core, externalAnchors, onVaultUpdated, notify }: Ba
 
   return (
     <div className="space-y-6">
-      <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600 leading-relaxed">
-        <span className="font-semibold text-slate-800">نقاط التثبيت المحلية للعرض التجريبي:</span>{' '}
-        يحتفظ التطبيق التجريبي ببصمة المالك الجذري وأعلى إصدار للمانيفست ونقطة تثبيت التدقيق في{' '}
-        <span className="font-mono">localStorage</span> منفصلاً عن قاعدة <span className="font-mono">IndexedDB</span>.
-        في الإنتاج يجب حفظ هذه المراسي خارج المتصفح (ملف مستقل أو سجل شفافية موقّع).
-      </div>
+      {(() => {
+        const meta = ANCHOR_STATUS_LABEL[trustAnchorStatus];
+        return (
+          <div className={`rounded-lg border px-4 py-3 text-xs leading-relaxed ${meta.style}`}>
+            <span className="font-semibold" dir="ltr">
+              {meta.label}
+            </span>
+            {' — '}
+            {meta.detail} في الإنتاج يجب حقن مزوّد{' '}
+            <span className="font-mono" dir="ltr">
+              ExternalTrustAnchorProvider
+            </span>{' '}
+            مستقل خارج المتصفح (مفتاح عتادي، سجل شفافية موقّع، أو ملف مثبت خارج الخزنة).
+          </div>
+        );
+      })()}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <form onSubmit={handleExport} className="rounded-lg border border-slate-200 bg-white p-6 space-y-4">

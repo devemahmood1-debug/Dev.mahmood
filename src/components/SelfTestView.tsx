@@ -23,6 +23,7 @@ export function SelfTestView() {
   };
 
   const passedCount = results.filter((r) => r.passed).length;
+  const failedCount = results.length - passedCount;
   const totalMs = results.reduce((sum, r) => sum + r.durationMs, 0);
 
   return (
@@ -31,7 +32,7 @@ export function SelfTestView() {
         <div>
           <h2 className="text-base font-semibold text-slate-900">مختبر الاختبارات الأمنية ومقاومة الهجمات</h2>
           <p className="text-xs text-slate-500 mt-1">
-            يشغّل 46 اختباراً حقيقياً على خزنة معزولة بالذاكرة للتحقق من التشفير الهجين ومتجهات RFC 6238، ومنع Confused Deputy، وعزل getSecret، وتحديات الأجهزة أحادية الاستخدام، وإبطال الجلسات عند إلغاء الجهاز أو تغيير TOTP، وفحص النزاهة الشامل في importBackup، وتنقيح snake/kebab/camelCase، وحساب الذيل غير المثبّت بعد checkpoint.
+            يشغّل حزمة الفحص الذاتي (`selftest`) على خزنة معزولة بالذاكرة (التشفير الهجين، RFC 6238، منع Confused Deputy، عزل الأسرار، وتكامل المانيفست وسجل التدقيق). ملاحظة: هذه الحزمة منفصلة عن اختبارات `vectors` و`integration` و`adversarial` و`fuzz`.
           </p>
         </div>
         <button
@@ -41,19 +42,19 @@ export function SelfTestView() {
           className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
         >
           <Play className="h-4 w-4" />
-          <span>{running ? 'جارٍ تشغيل الاختبارات...' : 'تشغيل الاختبارات (30)'}</span>
+          <span>{running ? 'جارٍ تشغيل الاختبارات...' : 'تشغيل الاختبارات الذاتية'}</span>
         </button>
       </div>
 
       {results.length > 0 && (
-        <div className="text-sm font-semibold text-slate-800 tabular-nums">
-          النتيجة: {passedCount}/{results.length} اختبار ناجح · الزمن الإجمالي: {totalMs} مللي ثانية
+        <div className={`text-sm font-semibold tabular-nums ${failedCount > 0 ? 'text-red-700' : 'text-slate-800'}`}>
+          النتيجة: {passedCount}/{results.length} اختبار ناجح{failedCount > 0 ? ` · ${failedCount} فشل` : ''} · الزمن الإجمالي: {totalMs} مللي ثانية
         </div>
       )}
 
       {results.length === 0 ? (
         <div className="rounded-lg border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
-          اضغط على «تشغيل الاختبارات (30)» للتحقق الحي من جميع الطبقات التشفيرية والحمايات داخل المتصفح،
+          اضغط على «تشغيل الاختبارات الذاتية» للتحقق الحي من جميع الطبقات التشفيرية والحمايات داخل المتصفح،
           أو نفّذ <code className="font-mono text-slate-800">npm run -s hisn -- selftest</code> من الطرفية.
         </div>
       ) : (

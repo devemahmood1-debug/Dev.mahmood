@@ -6,3 +6,21 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local vaults, backups & test artifacts
+.hisn-vault/
+*.hisn.json
+*.tgz
+coverage-summary.json
+sbom.cdx.json
+hisn-auth.cdx.json
+SHA256SUMS.txt
+
+# Private keys & secrets (never commit)
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore

@@ -67,11 +67,13 @@ export class IndexedDbStorageAdapter {
     dbName;
     storeName = 'vaults';
     key = 'primary';
-    constructor(dbName = 'hisn_local_auth_db') {
+    allowUnsafeSingleTabFallback;
+    constructor(dbName = 'hisn_local_auth_db', options = {}) {
         if (typeof dbName !== 'string' || !dbName.trim() || dbName.length > 128) {
             throw new HisnError('INVALID_INPUT', 'اسم قاعدة بيانات IndexedDB غير صالح.');
         }
         this.dbName = dbName.trim();
+        this.allowUnsafeSingleTabFallback = options.allowUnsafeSingleTabFallback === true;
     }
     openDb() {
         return new Promise((resolve, reject) => {
@@ -196,8 +198,9 @@ export class IndexedDbStorageAdapter {
         }
     }
     /**
-     * Serializes access within the current page via AsyncMutex and across tabs via Web Locks API
-     * when supported by the browser. Note: browsers without Web Locks fall back to single-tab locking only.
+     * Serializes access within the current page via AsyncMutex and across tabs via Web Locks API.
+     * Fails closed if Web Locks API (`navigator.locks.request`) is unavailable unless the caller
+     * explicitly sets `{ allowUnsafeSingleTabFallback: true }` in the constructor.
      */
     async withLock(fn) {
         const localRun = () => getDbMutex(this.dbName).run(fn);
@@ -206,6 +209,9 @@ export class IndexedDbStorageAdapter {
             : undefined;
         if (navLocks && typeof navLocks.request === 'function') {
             return navLocks.request(`hisn-vault:${this.dbName}`, localRun);
+        }
+        if (!this.allowUnsafeSingleTabFallback) {
+            throw new HisnError('LOCK_TIMEOUT', 'واجهة Web Locks API (navigator.locks) غير متاحة في هذه البيئة؛ تم إيقاف الكتابة لمنع تلف البيانات بين التبويبات (fail-closed).');
         }
         return localRun();
     }

@@ -19,8 +19,8 @@ const SNIPPETS: CliSnippet[] = [
     cmd: 'npm install github:USERNAME/REPO',
   },
   {
-    title: '02. تشغيل الاختبارات الأمنية (46 اختباراً)',
-    desc: 'يشمل التشفير المزدوج، حدود Argon2id الصارمة، فحص المخطط، إبطال الرموز الموقّعة، محرك السياسات ABAC، وتنقيح التدقيق.',
+    title: '02. تشغيل حزمة الفحص الذاتي الأمني (selftest)',
+    desc: 'يشمل التشفير المزدوج، حدود Argon2id الصارمة، فحص المخطط، إبطال الرموز الموقّعة، محرك السياسات ABAC، وتنقيح التدقيق (منفصل عن vectors/integration/adversarial/fuzz).',
     cmd: 'npm run -s hisn -- selftest',
   },
   {

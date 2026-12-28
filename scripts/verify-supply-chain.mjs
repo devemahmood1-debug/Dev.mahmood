@@ -57,6 +57,44 @@ async function walk(dir) {
 
 const sbomArgIdx = process.argv.indexOf('--sbom');
 const sbomOut = sbomArgIdx !== -1 ? process.argv[sbomArgIdx + 1] : null;
+const runSecretSelfTest = process.argv.includes('--self-test-secrets');
+
+if (runSecretSelfTest) {
+  const syntheticCases = [
+    { name: 'AWS Access Key', sample: 'AK' + 'IA' + '0123456789ABCDEF' },
+    { name: 'GitHub Token', sample: 'gh' + 'p_' + 'a'.repeat(36) },
+    { name: 'GitHub Fine-Grained Token', sample: 'github' + '_pat_' + 'b'.repeat(24) },
+    { name: 'Google API Key', sample: 'AI' + 'za' + 'C'.repeat(35) },
+    { name: 'Slack Token', sample: 'xo' + 'xb-' + '1234567890-abcdef' },
+    { name: 'npm Automation/Access Token', sample: 'np' + 'm_' + 'd'.repeat(36) },
+    { name: 'Cloudflare API Token', sample: 'cf' + '_' + 'e'.repeat(32) },
+    {
+      name: 'GCP Service Account Key JSON',
+      sample: '{"type":"service_account","private_key":"-----BEGIN ' + 'PRIVATE KEY-----\\nFAKE"}',
+    },
+    {
+      name: 'PEM Private Key Body',
+      sample: '-----BEGIN ' + 'PRIVATE KEY-----\n' + 'M'.repeat(28),
+    },
+  ];
+  const missed = [];
+  for (const tc of syntheticCases) {
+    const pat = SECRET_PATTERNS.find((p) => p.name === tc.name);
+    if (!pat) {
+      missed.push(`Missing pattern: ${tc.name}`);
+      continue;
+    }
+    pat.regex.lastIndex = 0;
+    if (!pat.regex.test(tc.sample)) {
+      missed.push(`Pattern failed to match synthetic dummy: ${tc.name}`);
+    }
+  }
+  if (missed.length > 0) {
+    console.error('Secret scanner self-test FAILED:', missed.join('; '));
+    process.exit(1);
+  }
+  console.log(`Secret scanner synthetic self-test PASSED (${syntheticCases.length}/${syntheticCases.length} patterns triggered; zero real secrets printed).`);
+}
 
 const pkg = JSON.parse(await fs.readFile('package.json', 'utf8'));
 const failures = [];

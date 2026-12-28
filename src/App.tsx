@@ -26,7 +26,12 @@ import {
   SignedAuditCheckpoint,
 } from './core/types.ts';
 import {
+  ExternalTrustAnchorStatus,
+  classifyTrustAnchorStatus,
+} from './core/integrity/anchor-provider.ts';
+import {
   ExternalTrustAnchors,
+  demoAnchorProvider,
   loadExternalAnchors,
   saveExternalAnchors,
 } from './lib/external-anchors.ts';
@@ -76,6 +81,7 @@ export default function App() {
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [revokedCount, setRevokedCount] = useState(0);
   const [auditCheck, setAuditCheck] = useState<AuditVerificationResult | null>(null);
+  const [trustAnchorStatus, setTrustAnchorStatus] = useState<ExternalTrustAnchorStatus>('unanchored');
   const [activeToken, setActiveToken] = useState<string | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -97,7 +103,7 @@ export default function App() {
         (typeof next.minManifestVersion === 'number' && next.minManifestVersion >= 1) ||
         Boolean(next.externalCheckpoint);
       if (!hasAny) return;
-      saveExternalAnchors({
+      const res = saveExternalAnchors({
         expectedRootFingerprint: next.expectedRootFingerprint ?? undefined,
         minManifestVersion:
           typeof next.minManifestVersion === 'number' && next.minManifestVersion >= 1
@@ -106,21 +112,33 @@ export default function App() {
         externalCheckpoint: next.externalCheckpoint ?? undefined,
         updatedAt: new Date().toISOString(),
       });
+      if (!res.ok && res.error) {
+        setTrustAnchorStatus('anchor-verification-failed');
+        notify('err', res.error);
+        return;
+      }
       setAnchors(loadExternalAnchors());
     },
-    [],
+    [notify],
   );
 
   const refreshVault = useCallback(async () => {
     try {
       setInitError(null);
       await core.init();
+      let anchorError = false;
+      let loadedAnchor: ExternalTrustAnchors | null = null;
+      try {
+        loadedAnchor = await demoAnchorProvider.load();
+      } catch {
+        anchorError = true;
+      }
       const [summary, list, logs, checkpoint, verify] = await Promise.all([
         core.getVaultSummary(),
         core.listAccounts(),
         core.getAuditLog(),
         core.getAuditCheckpoint(),
-        core.verifyAuditLog(anchors?.externalCheckpoint),
+        core.verifyAuditLog(loadedAnchor?.externalCheckpoint ?? anchors?.externalCheckpoint),
       ]);
       setVaultId(summary.vaultId);
       setKdfProfile(summary.defaultKdfProfile);
@@ -129,7 +147,28 @@ export default function App() {
       setAccounts(list);
       setAuditEntries(logs);
       setAuditCheck(verify);
-      if (verify.valid) {
+      const hasAnchor = Boolean(
+        loadedAnchor?.expectedRootFingerprint ||
+          loadedAnchor?.minManifestVersion ||
+          loadedAnchor?.externalCheckpoint,
+      );
+      const rootMismatch =
+        Boolean(loadedAnchor?.expectedRootFingerprint && summary.rootFingerprint) &&
+        loadedAnchor?.expectedRootFingerprint !== summary.rootFingerprint;
+      const manifestRollback =
+        typeof loadedAnchor?.minManifestVersion === 'number' &&
+        typeof summary.manifestVersion === 'number' &&
+        summary.manifestVersion < loadedAnchor.minManifestVersion;
+      const nextStatus = classifyTrustAnchorStatus({
+        anchorError,
+        anchorVerificationFailed: rootMismatch || manifestRollback || !verify.valid,
+        hasAnchor,
+        isIndependent: demoAnchorProvider.isIndependent,
+        vaultAnchored: (verify.unanchoredTailCount ?? 0) === 0 && verify.checkpointVerified,
+        vaultValid: verify.valid,
+      });
+      setTrustAnchorStatus(nextStatus);
+      if (verify.valid && !anchorError && !rootMismatch && !manifestRollback) {
         persistExternalAnchorUpdate({
           expectedRootFingerprint: summary.rootFingerprint,
           minManifestVersion: summary.manifestVersion,
@@ -138,6 +177,7 @@ export default function App() {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'تعذر تهيئة الخزنة المحلية أو التحقق من سلامتها.';
+      setTrustAnchorStatus('anchor-verification-failed');
       setInitError(msg);
     }
   }, [core, anchors?.externalCheckpoint, persistExternalAnchorUpdate]);
@@ -355,6 +395,7 @@ export default function App() {
                 <BackupView
                   core={core}
                   externalAnchors={anchors}
+                  trustAnchorStatus={trustAnchorStatus}
                   onVaultUpdated={refreshVault}
                   notify={notify}
                 />
