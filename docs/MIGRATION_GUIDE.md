@@ -1,5 +1,40 @@
 # Migration Guide — `hisn-auth`
 
+## Upgrading to `v0.5.0` (Breaking Security Hardening)
+
+This release preserves the existing `hisn-vault/v3` storage schema and cryptographic formats. It changes policy-management APIs to close bootstrap and policy-metadata authorization gaps.
+
+### 1. Atomic ABAC policy bootstrap
+
+- Standalone `HisnCore.addPolicy()` and `HisnCore.removePolicy()` methods have been removed.
+- For a new vault, pass the initial policy set to `await core.init({ policies })`. Policy validation and empty-storage verification run atomically with vault creation under the storage lock.
+- `Hisn.create({ policies })` remains supported only when backing storage is empty. It rejects non-empty storage, including legacy vaults without a signed `policyConfig`.
+- For an existing vault, add, replace, or remove policies only through `await core.persistPolicies(ownerAuth, policies)` or `await hisn.permissions.persistPolicies(ownerAuth, policies)`. This path authenticates the root owner and signs the policy snapshot.
+- Do not use bootstrap policies to repair or override an existing vault.
+
+### 2. Authenticated policy inspection
+
+- `HisnCore.listPolicies(sessionToken)` is asynchronous and requires a valid session with `audit:read`.
+- Replace unauthenticated `core.listPolicies()` calls with `await core.listPolicies(sessionToken)`.
+- The SDK method `hisn.permissions.listPolicies(sessionToken)` remains the recommended application-facing API.
+
+### 3. Vault-switch isolation
+
+In-memory policy state is bound to every observed vault ID, including vaults that have no persisted policy snapshot. Switching vaults clears the previous vault's unpersisted policy state. No vault-schema migration is required.
+
+### 4. Local development server binding
+
+- `npm run dev` now binds to `127.0.0.1` by default.
+- Use `npm run dev:studio` only when an external preview/iframe environment explicitly requires a network-reachable development server.
+
+### 5. Compatibility
+
+- Existing `hisn-vault/v3` vaults remain readable and writable.
+- Existing vault policies must be migrated through root-owner-authenticated `persistPolicies()`; do not recreate or wipe a vault to apply the API change.
+- This is a pre-1.0 breaking API change and is versioned as `0.5.0`.
+
+## Upgrading to `v0.4.0`
+
 ## Upgrading to `v0.4.0`
 
 See also `docs/API_AND_MIGRATION.md` for full error codes and background.
