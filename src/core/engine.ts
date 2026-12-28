@@ -312,6 +312,7 @@ export class HisnCore {
   private readonly requirePolicyConfig: boolean;
   private loadedPolicyFingerprint: string | null = null;
   private loadedPolicyVaultId: string | null = null;
+  private activePolicyVaultId: string | null = null;
   private readonly observedPolicyVaultIds = new Set<string>();
   private readonly policy: PolicyEngine = new PolicyEngine();
   private readonly permissionEngine: PermissionEngine = new PermissionEngine(this.policy);
@@ -398,6 +399,7 @@ export class HisnCore {
       }
       const state = this.createInitialState(options);
       await this.storage.write(state);
+      this.observePolicyVault(state);
       this.policy.replacePolicies(stagedPolicies.listPolicies());
       return state;
     });
@@ -410,6 +412,7 @@ export class HisnCore {
       return existing;
     }
     const state = this.createInitialState();
+    this.observePolicyVault(state);
     await this.storage.write(state);
     return state;
   }
@@ -721,12 +724,22 @@ export class HisnCore {
     this.loadedPolicyVaultId = null;
     if (clearObserved) {
       this.observedPolicyVaultIds.clear();
+      this.activePolicyVaultId = null;
     }
   }
 
+  private observePolicyVault(state: VaultState): void {
+    // Track even vaults without policyConfig: bootstrap-only in-memory policies must
+    // never bleed into a different vault that happens to have no persisted policy snapshot.
+    if (this.activePolicyVaultId !== null && this.activePolicyVaultId !== state.vaultId) {
+      this.resetPolicyState(false);
+    }
+    this.activePolicyVaultId = state.vaultId;
+  }
+
   private syncPersistedPoliciesIfPresent(state: VaultState): void {
-    // Switching to a different vault on the same HisnCore instance must never carry over
-    // in-memory ABAC policies from the previously loaded vault.
+    this.observePolicyVault(state);
+    // Switching to a different persisted policy snapshot must never carry over its rules.
     if (this.loadedPolicyVaultId !== null && this.loadedPolicyVaultId !== state.vaultId) {
       this.resetPolicyState(false);
     }
@@ -752,6 +765,7 @@ export class HisnCore {
   }
 
   private assertPolicyConfigValid(state: VaultState, forceReload = false): void {
+    this.observePolicyVault(state);
     if (this.loadedPolicyVaultId !== null && this.loadedPolicyVaultId !== state.vaultId) {
       this.resetPolicyState(false);
     }
@@ -2914,8 +2928,9 @@ export class HisnCore {
         zeroize(salt, plaintext, derived.aesSivKey, derived.xchachaKey, derived.authVerifier);
       }
       await this.storage.write(restoredToWrite);
+      this.resetPolicyState(true);
+      this.activePolicyVaultId = restoredToWrite.vaultId;
       if (restoredToWrite.policyConfig) {
-        this.resetPolicyState(true);
         this.policy.replacePolicies(restoredToWrite.policyConfig.policies);
         this.observedPolicyVaultIds.add(restoredToWrite.vaultId);
         this.loadedPolicyVaultId = restoredToWrite.vaultId;
