@@ -1363,8 +1363,8 @@ try {
       resources: ['secret:restricted'],
     };
 
-    // Fresh storage: staging is allowed before initialization, but staged policies are not readable yet.
-    await core.addPolicy(stagedPolicy);
+    // Fresh storage: policy bootstrap is atomic with vault initialization.
+    await core.init({ policies: [stagedPolicy] });
     await assert.rejects(
       () => core.listPolicies(''),
       (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
@@ -1386,7 +1386,7 @@ try {
     await legacyCore.register({ username: 'legacy_owner', password: ownerPassword });
     const reopened = new HisnCore({ storage: legacyStorage, defaultKdfProfile: 'interactive' });
     await assert.rejects(
-      () => reopened.addPolicy({ ...stagedPolicy, id: 'unauthorized-allow', effect: 'allow' }),
+      () => reopened.init({ policies: [{ ...stagedPolicy, id: 'unauthorized-allow', effect: 'allow' }] }),
       (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
     );
 
@@ -1813,11 +1813,7 @@ try {
       { id: 'base-allow', effect: 'allow', roles: ['member'], permissions: ['vault:read'], resources: ['secret:pub'] },
     ]);
     await assert.rejects(
-      () => core.addPolicy({ id: 'sneaky', effect: 'allow', roles: ['member'], resources: ['secret:*'] }),
-      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
-    );
-    await assert.rejects(
-      () => core.removePolicy('base-allow'),
+      () => core.init({ policies: [{ id: 'sneaky', effect: 'allow', roles: ['member'], resources: ['secret:*'] }] }),
       (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
     );
     await assert.rejects(
