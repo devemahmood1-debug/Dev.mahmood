@@ -1,4 +1,4 @@
-name: Temporary dist-lib regeneration (security branch only)
+name: Temporary dist-lib regeneration (security branch only; one-time)
 
 on:
   push:
