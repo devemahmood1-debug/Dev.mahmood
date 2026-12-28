@@ -1376,15 +1376,40 @@ try {
     assert.equal(persistedBootstrap.policyConfig.signerId, persistedBootstrap.rootOwnerId);
     assert.equal(persistedBootstrap.policyConfig.policies.length, 1);
     assert.equal(persistedBootstrap.policyConfig.policies[0].id, stagedPolicy.id);
-    assert.ok(
-      persistedBootstrap.auditLog.some((entry) => entry.type === 'POLICY_CONFIG_UPDATED' && entry.expectSig),
-      'Bootstrap policy persistence must add a signed POLICY_CONFIG_UPDATED audit event.',
-    );
+    const accountEventIndex = persistedBootstrap.auditLog.findIndex((entry) => entry.type === 'ACCOUNT_REGISTER');
+    const policyEventIndex = persistedBootstrap.auditLog.findIndex((entry) => entry.type === 'POLICY_CONFIG_UPDATED');
+    assert.ok(accountEventIndex >= 0 && policyEventIndex > accountEventIndex, 'Account registration must precede policy activation in audit chronology.');
+    assert.equal(persistedBootstrap.auditLog[policyEventIndex].expectSig, true, 'Bootstrap policy update must be signed.');
+    const bootstrapIntegrity = await core.verifyVaultIntegrity();
+    assert.equal(bootstrapIntegrity.valid, true, `Atomic bootstrap must leave a valid signed audit chain: ${bootstrapIntegrity.issues.join(', ')}`);
     const policiesViaRegistrationSession = await core.listPolicies(registration.sessionToken);
     assert.equal(policiesViaRegistrationSession.length, 1);
     assert.equal(policiesViaRegistrationSession[0].id, stagedPolicy.id);
     await core.setSecret('boot_owner', ownerPassword, 'bootstrap-committed', 'yes');
     assert.equal(await core.getSecret('boot_owner', ownerPassword, 'bootstrap-committed'), 'yes');
+
+    // If the single account+policy snapshot write fails, neither half may reach durable storage.
+    const failureBase = new MemoryStorageAdapter();
+    let failRegistrationWrite = false;
+    const failureAdapter = {
+      read: () => failureBase.read(),
+      write: async (state) => {
+        if (failRegistrationWrite) throw new Error('injected atomic registration write failure');
+        return failureBase.write(state);
+      },
+      withLock: (fn) => failureBase.withLock(fn),
+    };
+    const failureCore = new HisnCore({ storage: failureAdapter, defaultKdfProfile: 'interactive' });
+    await failureCore.init({ policies: [stagedPolicy] });
+    failRegistrationWrite = true;
+    await assert.rejects(
+      () => failureCore.register({ username: 'atomic_fail_owner', password: ownerPassword }),
+      /injected atomic registration write failure/,
+    );
+    const failedState = await failureBase.read();
+    assert.ok(failedState);
+    assert.equal(Object.keys(failedState.accounts).length, 0, 'Failed registration must not persist a partial root account.');
+    assert.equal(failedState.policyConfig, undefined, 'Failed registration must not persist an orphan policy snapshot.');
 
     // Existing legacy vault without policyConfig: bootstrap injection must be rejected.
     const legacyStorage = new MemoryStorageAdapter();

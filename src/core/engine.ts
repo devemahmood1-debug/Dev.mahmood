@@ -1237,6 +1237,7 @@ export class HisnCore {
         state.accounts[username] = record;
 
         let rootFp: string | null = null;
+        let bootstrapPolicySnapshot: PolicyConfigSnapshot | null = null;
         if (isFirstAccount) {
           state.rootOwnerId = accountId;
           state.rootOwnerPublicKeys = { ...publicKeys };
@@ -1272,16 +1273,7 @@ export class HisnCore {
               mlDsa87Sig: bytesToBase64Url(signatures.mlDsa87Sig),
             };
             state.policyConfig = snapshot;
-            this.appendAudit(
-              state,
-              'POLICY_CONFIG_UPDATED',
-              accountId,
-              `version=${snapshot.version} count=${snapshot.policies.length} hash=${snapshot.hash.slice(0, 16)}`,
-              {
-                ed25519Secret: identity.ed25519Secret,
-                mlDsa87Secret: identity.mlDsa87Secret,
-              },
-            );
+            bootstrapPolicySnapshot = snapshot;
           }
         } else if (rootSigner) {
           state.manifest = this.signManifest(state, {
@@ -1301,6 +1293,18 @@ export class HisnCore {
           `username=${username} role=${role} kdf=${kdfProfile} suite=${cipherSuite}`,
           { ed25519Secret: identity.ed25519Secret, mlDsa87Secret: identity.mlDsa87Secret },
         );
+        if (bootstrapPolicySnapshot) {
+          this.appendAudit(
+            state,
+            'POLICY_CONFIG_UPDATED',
+            accountId,
+            `version=${bootstrapPolicySnapshot.version} count=${bootstrapPolicySnapshot.policies.length} hash=${bootstrapPolicySnapshot.hash.slice(0, 16)}`,
+            {
+              ed25519Secret: identity.ed25519Secret,
+              mlDsa87Secret: identity.mlDsa87Secret,
+            },
+          );
+        }
         await this.storage.write(state);
         if (state.policyConfig) {
           this.observedPolicyVaultIds.add(state.vaultId);
