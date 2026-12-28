@@ -1246,6 +1246,43 @@ export class HisnCore {
             pqSecret: identity.mlDsa87Secret,
           }, [username]);
           rootFp = rootOwnerFingerprint(publicKeys.ed25519, publicKeys.mlDsa87);
+
+          // Persist bootstrap ABAC policies atomically with the first root-owner account.
+          // This prevents a registered vault from carrying an unsigned, memory-only policy set.
+          const bootstrapPolicies = this.policy.listPolicies();
+          if (bootstrapPolicies.length > 0) {
+            const bootstrapEngine = new PolicyEngine();
+            bootstrapEngine.replacePolicies(bootstrapPolicies);
+            const base = bootstrapEngine.exportPolicySnapshot(1);
+            const unsignedSnapshot: PolicyConfigSnapshot = {
+              ...base,
+              signerId: accountId,
+              ed25519Sig: '',
+              mlDsa87Sig: '',
+            };
+            const signatures = hybridSign(
+              canonicalPolicyConfigContent(unsignedSnapshot, state.vaultId),
+              identity.ed25519Secret,
+              identity.mlDsa87Secret,
+            );
+            const snapshot: PolicyConfigSnapshot = {
+              ...base,
+              signerId: accountId,
+              ed25519Sig: bytesToBase64Url(signatures.ed25519Sig),
+              mlDsa87Sig: bytesToBase64Url(signatures.mlDsa87Sig),
+            };
+            state.policyConfig = snapshot;
+            this.appendAudit(
+              state,
+              'POLICY_CONFIG_UPDATED',
+              accountId,
+              `version=${snapshot.version} count=${snapshot.policies.length} hash=${snapshot.hash.slice(0, 16)}`,
+              {
+                ed25519Secret: identity.ed25519Secret,
+                mlDsa87Secret: identity.mlDsa87Secret,
+              },
+            );
+          }
         } else if (rootSigner) {
           state.manifest = this.signManifest(state, {
             id: rootSigner.record.id,
@@ -1265,6 +1302,11 @@ export class HisnCore {
           { ed25519Secret: identity.ed25519Secret, mlDsa87Secret: identity.mlDsa87Secret },
         );
         await this.storage.write(state);
+        if (state.policyConfig) {
+          this.observedPolicyVaultIds.add(state.vaultId);
+          this.loadedPolicyVaultId = state.vaultId;
+          this.loadedPolicyFingerprint = `${state.vaultId}:${state.policyConfig.version}:${state.policyConfig.hash}`;
+        }
 
         const { token } = this.issueToken(state, record, payload, input.ttlSeconds);
         return {

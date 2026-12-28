@@ -1369,16 +1369,22 @@ try {
       () => core.listPolicies(''),
       (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
     );
-    await core.register({ username: 'boot_owner', password: ownerPassword });
-    const snapshot = await core.persistPolicies({ username: 'boot_owner', password: ownerPassword });
-    assert.equal(snapshot.policies.length, 1);
-    assert.equal(snapshot.policies[0].id, stagedPolicy.id);
-    await assert.rejects(
-      () => core.listPolicies(''),
-      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    const registration = await core.register({ username: 'boot_owner', password: ownerPassword });
+    const persistedBootstrap = await storage.read();
+    assert.ok(persistedBootstrap?.policyConfig, 'First root-owner registration must persist bootstrap policies atomically.');
+    assert.equal(persistedBootstrap.policyConfig.version, 1);
+    assert.equal(persistedBootstrap.policyConfig.signerId, persistedBootstrap.rootOwnerId);
+    assert.equal(persistedBootstrap.policyConfig.policies.length, 1);
+    assert.equal(persistedBootstrap.policyConfig.policies[0].id, stagedPolicy.id);
+    assert.ok(
+      persistedBootstrap.auditLog.some((entry) => entry.type === 'POLICY_CONFIG_UPDATED' && entry.expectSig),
+      'Bootstrap policy persistence must add a signed POLICY_CONFIG_UPDATED audit event.',
     );
-    const ownerToken = (await core.login({ username: 'boot_owner', password: ownerPassword })).sessionToken;
-    assert.equal((await core.listPolicies(ownerToken))[0].id, stagedPolicy.id);
+    const policiesViaRegistrationSession = await core.listPolicies(registration.sessionToken);
+    assert.equal(policiesViaRegistrationSession.length, 1);
+    assert.equal(policiesViaRegistrationSession[0].id, stagedPolicy.id);
+    await core.setSecret('boot_owner', ownerPassword, 'bootstrap-committed', 'yes');
+    assert.equal(await core.getSecret('boot_owner', ownerPassword, 'bootstrap-committed'), 'yes');
 
     // Existing legacy vault without policyConfig: bootstrap injection must be rejected.
     const legacyStorage = new MemoryStorageAdapter();
@@ -1399,12 +1405,12 @@ try {
     // SDK bootstrap remains functional for genuinely new storage.
     const sdkStorage = new MemoryStorageAdapter();
     const sdk = await Hisn.create({ storage: sdkStorage, policies: [stagedPolicy] });
-    await sdk.accounts.register({ username: 'sdk_boot_owner', password: ownerPassword });
-    // Bootstrap policies are staged in memory until the new root owner signs and persists them.
-    const sdkSnapshot = await sdk.permissions.persistPolicies({ username: 'sdk_boot_owner', password: ownerPassword });
-    assert.equal(sdkSnapshot.policies[0].id, stagedPolicy.id);
-    const sdkLogin = await sdk.sessions.login({ username: 'sdk_boot_owner', password: ownerPassword });
-    const sdkPolicies = await sdk.permissions.listPolicies(sdkLogin.sessionToken);
+    const sdkRegistration = await sdk.accounts.register({ username: 'sdk_boot_owner', password: ownerPassword });
+    const sdkStoredState = await sdkStorage.read();
+    assert.ok(sdkStoredState?.policyConfig, 'SDK first-owner registration must persist bootstrap policies.');
+    assert.equal(sdkStoredState.policyConfig.signerId, sdkStoredState.rootOwnerId);
+    assert.equal(sdkStoredState.policyConfig.policies[0].id, stagedPolicy.id);
+    const sdkPolicies = await sdk.permissions.listPolicies(sdkRegistration.sessionToken);
     assert.equal(sdkPolicies.length, 1);
     assert.equal(sdkPolicies[0].id, stagedPolicy.id);
 
