@@ -173,6 +173,13 @@ export declare class HisnCore {
     }): Promise<OwnerApprovalToken>;
     verifyToken(token: string, requiredPermission?: Permission | string, context?: AuthorizationContext): Promise<VerifiedSession>;
     /**
+     * Verifies a session while the caller owns the storage transaction lock.
+     * Keeping state read, policy synchronization, authorization, and approval consumption
+     * inside one transaction prevents a concurrent vault replacement from validating a
+     * token against one vault and returning a decision/data snapshot from another.
+     */
+    private verifyTokenUnlocked;
+    /**
      * P0 FIX: Extracts `mfaAuthenticated` and `deviceId` EXCLUSIVELY from verified, hybrid-signed
      * `SessionClaims`. Callers can no longer spoof MFA or device identity via arguments!
      */

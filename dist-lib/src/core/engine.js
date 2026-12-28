@@ -1193,6 +1193,15 @@ export class HisnCore {
         });
     }
     async verifyToken(token, requiredPermission, context) {
+        return this.storage.withLock(() => this.verifyTokenUnlocked(token, requiredPermission, context));
+    }
+    /**
+     * Verifies a session while the caller owns the storage transaction lock.
+     * Keeping state read, policy synchronization, authorization, and approval consumption
+     * inside one transaction prevents a concurrent vault replacement from validating a
+     * token against one vault and returning a decision/data snapshot from another.
+     */
+    async verifyTokenUnlocked(token, requiredPermission, context) {
         const state = await this.storage.read();
         if (!state) {
             throw new HisnError('TOKEN_INVALID', 'الخزنة غير مهيّأة.');
@@ -1233,33 +1242,33 @@ export class HisnCore {
                 if (!context?.ownerApproval) {
                     throw new HisnError('APPROVAL_REQUIRED', decision.reason);
                 }
-                await this.storage.withLock(async () => {
-                    const lockedState = await this.ensureStateUnlocked();
-                    this.assertPolicyConfigValid(lockedState);
-                    const recheck = this.permissionEngine.evaluate({
-                        accountId: record.id,
-                        username: record.username,
-                        role: record.role,
-                        permission: requiredPermission,
-                        resource: context?.resource,
-                        action: context?.action,
-                        deviceId: claims.deviceId,
-                        mfaAuthenticated: claims.mfa === true,
-                    });
-                    if (recheck.status !== 'PENDING_OWNER_APPROVAL') {
-                        if (recheck.status !== 'ALLOW') {
-                            throw new HisnError('FORBIDDEN', recheck.reason);
-                        }
-                        return;
+                // The entire verification already runs under the storage lock. Re-check the
+                // decision against this exact state before consuming the single-use approval.
+                this.assertPolicyConfigValid(state);
+                const recheck = this.permissionEngine.evaluate({
+                    accountId: record.id,
+                    username: record.username,
+                    role: record.role,
+                    permission: requiredPermission,
+                    resource: context?.resource,
+                    action: context?.action,
+                    deviceId: claims.deviceId,
+                    mfaAuthenticated: claims.mfa === true,
+                });
+                if (recheck.status !== 'PENDING_OWNER_APPROVAL') {
+                    if (recheck.status !== 'ALLOW') {
+                        throw new HisnError('FORBIDDEN', recheck.reason);
                     }
-                    this.permissionEngine.verifyAndConsumeOwnerApproval(lockedState, context.ownerApproval, {
+                }
+                else {
+                    this.permissionEngine.verifyAndConsumeOwnerApproval(state, context.ownerApproval, {
                         requesterId: record.id,
                         permission: requiredPermission,
                         resource: context.resource,
                         action: context.action,
                     });
-                    await this.storage.write(lockedState);
-                });
+                    await this.storage.write(state);
+                }
             }
             else if (decision.status !== 'ALLOW') {
                 throw new HisnError('FORBIDDEN', decision.reason);
@@ -1279,16 +1288,18 @@ export class HisnCore {
      * `SessionClaims`. Callers can no longer spoof MFA or device identity via arguments!
      */
     async checkPermission(token, permission, context) {
-        const verified = await this.verifyToken(token);
-        return this.permissionEngine.evaluate({
-            accountId: verified.account.id,
-            username: verified.account.username,
-            role: verified.account.role,
-            permission,
-            resource: context?.resource,
-            action: context?.action,
-            deviceId: verified.claims.deviceId,
-            mfaAuthenticated: verified.claims.mfa === true,
+        return this.storage.withLock(async () => {
+            const verified = await this.verifyTokenUnlocked(token);
+            return this.permissionEngine.evaluate({
+                accountId: verified.account.id,
+                username: verified.account.username,
+                role: verified.account.role,
+                permission,
+                resource: context?.resource,
+                action: context?.action,
+                deviceId: verified.claims.deviceId,
+                mfaAuthenticated: verified.claims.mfa === true,
+            });
         });
     }
     /**
@@ -1302,13 +1313,15 @@ export class HisnCore {
      * Authenticated read of active ABAC policies (enforces `audit:read` on populated vaults).
      */
     async listPoliciesAuthorized(sessionToken) {
-        const state = await this.storage.read();
-        if (!state || (Object.keys(state.accounts).length === 0 && state.rootOwnerId === null)) {
-            throw new HisnError('FORBIDDEN', 'قراءة سياسات ABAC تتطلب خزنة مهيّأة وجلسة موثقة تملك audit:read.');
-        }
-        this.syncPersistedPoliciesIfPresent(state);
-        await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:policies');
-        return this.policy.listPolicies();
+        return this.storage.withLock(async () => {
+            const state = await this.storage.read();
+            if (!state || (Object.keys(state.accounts).length === 0 && state.rootOwnerId === null)) {
+                throw new HisnError('FORBIDDEN', 'قراءة سياسات ABAC تتطلب خزنة مهيّأة وجلسة موثقة تملك audit:read.');
+            }
+            this.syncPersistedPoliciesIfPresent(state);
+            await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:policies');
+            return this.policy.listPolicies();
+        });
     }
     /**
      * Persists the active (or provided) ABAC policy set inside the vault state with a
@@ -1407,7 +1420,8 @@ export class HisnCore {
         if (!sessionToken || typeof sessionToken !== 'string' || sessionToken.trim().length === 0) {
             throw new HisnError('FORBIDDEN', `قراءة (${resource}) تتطلب رمز جلسة صالح يملك صلاحية ${permission}.`);
         }
-        const verified = await this.verifyToken(sessionToken, permission, { resource, action: 'read' });
+        // All callers of this helper hold the storage transaction lock.
+        const verified = await this.verifyTokenUnlocked(sessionToken, permission, { resource, action: 'read' });
         if (!verified.valid) {
             throw new HisnError('FORBIDDEN', `صلاحية ${permission} مرفوضة.`);
         }
@@ -1417,13 +1431,15 @@ export class HisnCore {
      * On populated vaults, strictly requires a verified session with `accounts:read` (`owner`/`admin`).
      */
     async listAccounts(sessionToken) {
-        const state = await this.storage.read();
-        if (!state)
-            return [];
-        await this.assertAuthorizedRead(state, sessionToken, 'accounts:read', 'vault:accounts');
-        return Object.values(state.accounts)
-            .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-            .map(toSummary);
+        return this.storage.withLock(async () => {
+            const state = await this.storage.read();
+            if (!state)
+                return [];
+            await this.assertAuthorizedRead(state, sessionToken, 'accounts:read', 'vault:accounts');
+            return Object.values(state.accounts)
+                .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+                .map(toSummary);
+        });
     }
     async getVaultSummary() {
         return this.storage.withLock(async () => {
@@ -1482,11 +1498,13 @@ export class HisnCore {
      * On populated vaults, strictly requires a verified session with `audit:read` (`owner`/`admin`).
      */
     async exportAuditReport(externalCheckpoint, sessionToken) {
-        const state = await this.storage.read();
-        if (!state)
-            return null;
-        await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:audit');
-        return buildAuditExportReport(state, externalCheckpoint);
+        return this.storage.withLock(async () => {
+            const state = await this.storage.read();
+            if (!state)
+                return null;
+            await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:audit');
+            return buildAuditExportReport(state, externalCheckpoint);
+        });
     }
     /**
      * @deprecated Prefer `getDiagnostics()` or `getSecurityHealthReport()`.
@@ -1518,11 +1536,13 @@ export class HisnCore {
      * On populated vaults, strictly requires a verified session with `audit:read` (`owner`/`admin`).
      */
     async getAuditLog(sessionToken) {
-        const state = await this.storage.read();
-        if (!state)
-            return [];
-        await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:audit');
-        return [...state.auditLog];
+        return this.storage.withLock(async () => {
+            const state = await this.storage.read();
+            if (!state)
+                return [];
+            await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:audit');
+            return [...state.auditLog];
+        });
     }
     async getAuditCheckpoint() {
         const state = await this.storage.read();
