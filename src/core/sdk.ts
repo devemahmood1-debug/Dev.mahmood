@@ -253,7 +253,7 @@ export const Hisn = {
     });
     if (options.policies) {
       for (const p of options.policies) {
-        core.addPolicy(p);
+        await core.addPolicy(p);
       }
     }
     await core.init();
