@@ -38,7 +38,7 @@ jobs:
       - name: Scan all Git refs and history for secrets
         run: |
           go version
-          go run github.com/gitleaks/gitleaks/v8@v8.30.1 git --redact --gitleaks-ignore-path . --log-opts="--all" .
+          go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --gitleaks-ignore-path . --log-opts="--all" .
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
