@@ -22,6 +22,8 @@
 
 Repository maintainers/admins should enable the following settings on `main` (tracked under `HISN-FINDING-029` & `HISN-FINDING-030` — **not verified automatically from this workspace**):
 
+The CODEOWNERS file now covers the core engine, authorization, authentication, cryptography, audit and validation layers; adversarial/fuzz/vector/integration tests; supply-chain workflows and scripts; package/lock metadata; and the Gitleaks allowlist. The repository currently lists one owner. Add at least one independent maintainer/reviewer before enforcing Code Owner review: GitHub does not count a PR author's self-approval as an independent approval.
+
 - Require pull requests before merging (no direct pushes to `main`).
 - Require review from **Code Owners** (`.github/CODEOWNERS` protects `crypto.ts`, `keys/`, `authentication/`, `authorization/`, `integrity/`, `storage/`, `.github/workflows/`, and `scripts/verify-supply-chain.mjs`).
 - Require passing CI status checks across **Ubuntu, Windows, and macOS × Node.js 22, 24, and 26** plus `Dependency Review` and `CodeQL`.
