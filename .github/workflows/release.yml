@@ -24,6 +24,22 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Ensure release commit is reachable from main
+        run: |
+          git show-ref --verify --quiet refs/remotes/origin/main || {
+            echo "origin/main was not fetched; refusing to release."
+            exit 1
+          }
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || {
+            echo "Release tag must point to a commit already reachable from main."
+            exit 1
+          }
+
+      - name: Scan all Git refs and history for secrets
+        run: |
+          go version
+          go run github.com/gitleaks/gitleaks/v8@v8.30.1 git --redact --gitleaks-ignore-path . --log-opts="--all" .
+
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -66,9 +82,10 @@ jobs:
             exit 1
           fi
 
-      - name: Typecheck & build
+      - name: Typecheck, verify committed dist-lib, and build
         run: |
           bun run lint
+          node scripts/verify-dist-parity.mjs
           bun run build:lib
           bun run build
 
