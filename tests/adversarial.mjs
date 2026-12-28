@@ -1404,6 +1404,40 @@ try {
     const sdkPolicies = await sdk.permissions.listPolicies(sdkLogin.sessionToken);
     assert.equal(sdkPolicies.length, 1);
     assert.equal(sdkPolicies[0].id, stagedPolicy.id);
+
+    // Concurrent initialization on one adapter must never let a second policy set attach to an existing vault.
+    const raceStorage = new MemoryStorageAdapter();
+    const race = await Promise.allSettled([
+      new HisnCore({ storage: raceStorage, defaultKdfProfile: 'interactive' }).init({ policies: [stagedPolicy] }),
+      new HisnCore({ storage: raceStorage, defaultKdfProfile: 'interactive' }).init({
+        policies: [{ ...stagedPolicy, id: 'racing-injected-policy', effect: 'allow' }],
+      }),
+    ]);
+    assert.equal(race.filter((item) => item.status === 'fulfilled').length, 1);
+    assert.equal(race.filter((item) => item.status === 'rejected').length, 1);
+
+    // An unpersisted bootstrap policy must not leak when the same core sees a different vault.
+    const memA = new MemoryStorageAdapter();
+    const coreA = new HisnCore({ storage: memA, defaultKdfProfile: 'interactive' });
+    await coreA.init({
+      policies: [{
+        id: 'bootstrap-vault-a-deny',
+        effect: 'deny',
+        roles: ['owner'],
+        permissions: ['vault:write'],
+        resources: ['secret:*'],
+      }],
+    });
+    await coreA.register({ username: 'boot_vault_a', password: ownerPassword });
+
+    const memB = new MemoryStorageAdapter();
+    const coreB = new HisnCore({ storage: memB, defaultKdfProfile: 'interactive' });
+    await coreB.register({ username: 'boot_vault_b', password: ownerPassword });
+    const stateB = await memB.read();
+    assert.ok(stateB);
+    await memA.write(stateB);
+    await coreA.setSecret('boot_vault_b', ownerPassword, 'cross-vault', 'must-be-allowed');
+    assert.equal(await coreA.getSecret('boot_vault_b', ownerPassword, 'cross-vault'), 'must-be-allowed');
   });
 
   // 26. Backup externalCheckpoint, rootPin & minManifestVersion rollback protection
