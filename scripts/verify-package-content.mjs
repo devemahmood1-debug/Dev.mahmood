@@ -79,8 +79,6 @@ const forbidden = [...packaged].filter((file) =>
   /\.(?:pem|key|p8|ppk|p12|pfx|jks|keystore|der|crt|cer|asc|gpg|sqlite|db|bak|backup|tmp)$/i.test(file),
 );
 
-if (missing.length || forbidden.length)
-
 if (missing.length || forbidden.length || invalidTargets.length) {
   console.error('[verify-package-content] FAILED');
   if (missing.length) console.error('Missing required package files or declared export/bin targets:', missing);
