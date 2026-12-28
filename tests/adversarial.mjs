@@ -1476,6 +1476,26 @@ try {
       (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
     );
 
+    // A rewritten policy list with a recomputed hash is still rejected by a core that pinned the original descriptor.
+    const replacementStorage = new MemoryStorageAdapter();
+    const replacementCore = new HisnCore({ storage: replacementStorage, defaultKdfProfile: 'interactive' });
+    await replacementCore.init({ policies: [stagedPolicy] });
+    const replacedPending = await replacementStorage.read();
+    assert.ok(replacedPending?.policyBootstrap);
+    const replacementEngine = new PolicyEngine();
+    replacementEngine.replacePolicies([{ ...stagedPolicy, id: 'rewritten-policy' }]);
+    const replacementSnapshot = replacementEngine.exportPolicySnapshot(1);
+    replacedPending.policyBootstrap = {
+      v: 1,
+      hash: replacementSnapshot.hash,
+      policies: replacementSnapshot.policies,
+    };
+    await replacementStorage.write(replacedPending);
+    await assert.rejects(
+      () => replacementCore.register({ username: 'rewritten_pending_owner', password: ownerPassword }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+
     // The same live core detects deletion of the pending bootstrap descriptor before first-owner registration.
     const removalStorage = new MemoryStorageAdapter();
     const removalCore = new HisnCore({ storage: removalStorage, defaultKdfProfile: 'interactive' });

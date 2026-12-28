@@ -865,7 +865,7 @@ export class HisnCore {
     const pending = state.policyBootstrap;
     const pc = state.policyConfig;
     if (pending) {
-      this.observedBootstrapPolicyVaultIds.add(state.vaultId);
+      this.observedBootstrapPolicyHashes.set(state.vaultId, pending.hash);
       const fp = `${state.vaultId}:bootstrap:${pending.hash}`;
       if (forceReload || this.loadedPolicyFingerprint !== fp) {
         this.policy.replacePolicies(pending.policies);
