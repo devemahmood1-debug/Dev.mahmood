@@ -103,6 +103,9 @@ jobs:
       - name: Supply chain checks & SBOM
         run: node scripts/verify-supply-chain.mjs --sbom hisn-auth.cdx.json
 
+      - name: Verify published package contents
+        run: node scripts/verify-package-content.mjs
+
       - name: Pack tarball and generate SHA-256 checksums
         run: |
           TARBALL="$(npm pack --silent)"
