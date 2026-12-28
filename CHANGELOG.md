@@ -17,6 +17,9 @@ This project follows [Semantic Versioning](https://semver.org/) (note: in `0.x.y
 - Added adversarial regression coverage for fresh-vault bootstrap, atomic root-owner policy signing, existing/legacy vault rejection, SDK bootstrap, policy persistence across reload, authenticated policy inspection, idempotent SDK reopen with an identical signed policy set, and rejection of mismatches without storage mutation.
 - Serialized `verifyToken`, permission evaluation, and protected account/policy/audit reads with vault replacement through one storage lock; owner approvals are rechecked and consumed inside that transaction to prevent cross-vault snapshot races.
 - Added a deterministic gated-storage adversarial test that attempts `importBackup()` between a protected read's snapshot and authorization, and asserts both lock serialization and cross-vault token rejection.
+- Added a pre-enrollment external-configuration pin regression: a new core rejects a rewritten pending policy descriptor when the host re-supplies its expected bootstrap policy list.
+- Strengthened npm archive verification to require `package.json` and every declared export/bin target, and to reject additional private-key, database, backup, temporary, test, tooling, and CI artifacts.
+- Expanded CodeQL pull-request analysis to stacked and feature-target PRs, not only PRs targeting `main`.
 - Added full-history Gitleaks scanning across fetched refs; ten reviewed `generic-api-key` false positives are allowlisted by exact fingerprint only and documented in `docs/GITLEAKS_ALLOWLIST.md`.
 - Pinned 16 third-party GitHub Actions to full commit SHAs and added CI enforcement, expanded 30 CODEOWNERS patterns, and documented the independent-review prerequisite.
 - Moved committed `dist-lib` parity verification before the build and added release gates for main-branch ancestry, full-history secret scanning, and pre-build distribution parity.

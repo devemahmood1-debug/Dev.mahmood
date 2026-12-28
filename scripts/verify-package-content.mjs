@@ -8,6 +8,7 @@
  * omitted from the published archive by npm packaging rules.
  */
 import { execFileSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 
 const REQUIRED_FILES = [
   'package.json',
@@ -45,13 +46,13 @@ const packaged = new Set(
     .filter((entry) => typeof entry?.path === 'string')
     .map((entry) => entry.path.replace(/\\/g, '/')),
 );
-const packageJson = JSON.parse(await (await import('node:fs/promises')).readFile('package.json', 'utf8'));
+const packageJson = JSON.parse(await readFile('package.json', 'utf8'));
 const declaredTargets = new Set();
+const invalidTargets = [];
 const collectTargets = (value, label) => {
   if (typeof value === 'string') {
-    if (!value.startsWith('./')) {
-      console.error(`[verify-package-content] Invalid non-relative package target in ${label}: ${value}`);
-      process.exitCode = 1;
+    if (!value.startsWith('./') || value.includes('*')) {
+      invalidTargets.push(`${label}: ${value}`);
       return;
     }
     declaredTargets.add(value.slice(2));
@@ -73,14 +74,17 @@ const missing = [
   ...missingDeclaredTargets.filter((file) => !REQUIRED_FILES.includes(file)),
 ];
 const forbidden = [...packaged].filter((file) =>
-  /(?:^|\\/)(?:tests?|node_modules|\\.git|\\.hisn-vault|secrets|coverage|\\.github|scripts)(?:\\/|$)/i.test(file) ||
-  /(?:^|\\/)\\.env(?:\\.|$)/i.test(file) ||
-  /\\.(?:pem|key|p8|ppk|p12|pfx|jks|keystore|der|crt|cer|asc|gpg|sqlite|db|bak|backup|tmp)$/i.test(file),
+  /(?:^|\/)(?:tests?|node_modules|\.git|\.hisn-vault|secrets|coverage|\.github|scripts)(?:\/|$)/i.test(file) ||
+  /(?:^|\/)\.env(?:\.|$)/i.test(file) ||
+  /\.(?:pem|key|p8|ppk|p12|pfx|jks|keystore|der|crt|cer|asc|gpg|sqlite|db|bak|backup|tmp)$/i.test(file),
 );
 
-if (missing.length || forbidden.length) {
+if (missing.length || forbidden.length)
+
+if (missing.length || forbidden.length || invalidTargets.length) {
   console.error('[verify-package-content] FAILED');
   if (missing.length) console.error('Missing required package files or declared export/bin targets:', missing);
+  if (invalidTargets.length) console.error('Invalid or unsupported package export/bin targets:', invalidTargets);
   if (forbidden.length) console.error('Forbidden files in package archive:', forbidden);
   process.exit(1);
 }
