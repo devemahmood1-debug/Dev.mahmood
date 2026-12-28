@@ -14,11 +14,22 @@ export const DEFAULT_TOKEN_TTL_SECONDS = 3600;
 export const DEFAULT_DEVICE_CHALLENGE_TTL_SECONDS = 120;
 export const MAX_DEVICE_CHALLENGE_TTL_SECONDS = 300;
 export const MIN_DEVICE_CHALLENGE_TTL_SECONDS = 15;
+export const DEFAULT_MAX_CHALLENGES_PER_ACCOUNT = 16;
+export const DEFAULT_MAX_CHALLENGES_PER_DEVICE = 8;
+const CHALLENGE_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function assertValidNowSec(nowSec) {
     if (typeof nowSec !== 'number' || !Number.isSafeInteger(nowSec) || nowSec <= 0) {
         throw new HisnError('INVALID_INPUT', 'طابع الوقت الحالي (nowSec) غير صالح.');
     }
     return nowSec;
+}
+function assertValidQuota(value, fallback, name) {
+    if (value === undefined)
+        return fallback;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+        throw new HisnError('INVALID_INPUT', `حد السعة (${name}) يجب أن يكون عدداً صحيحاً موجباً.`);
+    }
+    return value;
 }
 function assertValidChallengeStore(store) {
     if (!store ||
@@ -37,10 +48,20 @@ function assertValidChallengeStore(store) {
  * - Already-consumed challenges are separately recorded in `VaultState.usedDeviceChallenges`
  *   (persisted by the vault's `StorageAdapter`) to prevent cross-restart replays even when
  *   paired with a custom persistent `ChallengeStore`.
- * - Unexpired entries are never silently evicted; when full, `save()` fails closed with `CAPACITY_EXCEEDED`.
+ * - Enforces global, per-account, and per-device active challenge quotas (prunes expired entries first;
+ *   unexpired entries are never silently evicted; fails closed with `CAPACITY_EXCEEDED`).
+ * - Host applications exposing network challenge endpoints MUST add transport-layer rate limiting.
  */
 export class MemoryChallengeStore {
     entries = new Map();
+    maxTotal;
+    maxPerAccount;
+    maxPerDevice;
+    constructor(options) {
+        this.maxTotal = assertValidQuota(options?.maxTotal, MAX_USED_DEVICE_CHALLENGES, 'maxTotal');
+        this.maxPerAccount = assertValidQuota(options?.maxPerAccount, DEFAULT_MAX_CHALLENGES_PER_ACCOUNT, 'maxPerAccount');
+        this.maxPerDevice = assertValidQuota(options?.maxPerDevice, DEFAULT_MAX_CHALLENGES_PER_DEVICE, 'maxPerDevice');
+    }
     prune(nowSec) {
         for (const [k, v] of this.entries.entries()) {
             if (!Number.isSafeInteger(v.expiresAt) || v.expiresAt <= nowSec) {
@@ -53,6 +74,8 @@ export class MemoryChallengeStore {
             throw new HisnError('INVALID_INPUT', 'بصمة تحدي الجهاز غير صالحة.');
         }
         if (!meta ||
+            typeof meta.challengeId !== 'string' ||
+            !CHALLENGE_UUID_PATTERN.test(meta.challengeId) ||
             typeof meta.vaultId !== 'string' ||
             meta.vaultId.length === 0 ||
             typeof meta.accountId !== 'string' ||
@@ -74,8 +97,24 @@ export class MemoryChallengeStore {
         if (this.entries.has(digest)) {
             throw new HisnError('AUTH_FAILED', 'تحدي الجهاز هذا مسجّل مسبقاً ولا يمكن إعادة إصداره.');
         }
-        if (this.entries.size >= MAX_USED_DEVICE_CHALLENGES) {
+        if (this.entries.size >= this.maxTotal) {
             throw new HisnError('CAPACITY_EXCEEDED', 'سجل تحديات الأجهزة النشطة ممتلئ مؤقتاً. حاول بعد قليل.');
+        }
+        let accountActive = 0;
+        let deviceActive = 0;
+        for (const existing of this.entries.values()) {
+            if (existing.vaultId === meta.vaultId && existing.accountId === meta.accountId) {
+                accountActive += 1;
+                if (existing.deviceId === meta.deviceId) {
+                    deviceActive += 1;
+                }
+            }
+        }
+        if (deviceActive >= this.maxPerDevice) {
+            throw new HisnError('CAPACITY_EXCEEDED', 'تم بلوغ الحد الأقصى للتحديات النشطة لهذا الجهاز مؤقتاً.');
+        }
+        if (accountActive >= this.maxPerAccount) {
+            throw new HisnError('CAPACITY_EXCEEDED', 'تم بلوغ الحد الأقصى للتحديات النشطة لهذا الحساب مؤقتاً.');
         }
         this.entries.set(digest, { ...meta });
     }
@@ -103,11 +142,11 @@ export class MemoryChallengeStore {
         return snapshot;
     }
 }
-export function computeDeviceChallengeDigest(vaultId, accountId, deviceId, challenge, expiresAt) {
-    return sha512Base64Url(utf8ToBytes(`hisn-device-challenge/v2:${vaultId}:${accountId}:${deviceId}:${challenge}:${expiresAt}`));
+export function computeDeviceChallengeDigest(vaultId, challengeId, accountId, deviceId, challenge, expiresAt) {
+    return sha512Base64Url(utf8ToBytes(`hisn-device-challenge/v3:${vaultId}:${challengeId}:${accountId}:${deviceId}:${challenge}:${expiresAt}`));
 }
-export function canonicalDeviceProofMessage(vaultId, accountId, deviceId, challenge, expiresAt) {
-    return utf8ToBytes(`hisn-device-auth/v2:${vaultId}:${accountId}:${deviceId}:${challenge}:${expiresAt}`);
+export function canonicalDeviceProofMessage(vaultId, challengeId, deviceId, challenge, expiresAt) {
+    return utf8ToBytes(`hisn-device-auth/v3:${vaultId}:${challengeId}:${deviceId}:${challenge}:${expiresAt}`);
 }
 export class SessionEngine {
     challengeStore;
@@ -116,7 +155,9 @@ export class SessionEngine {
             challengeStore === undefined ? new MemoryChallengeStore() : assertValidChallengeStore(challengeStore);
     }
     /**
-     * Issues a short-lived, single-use 32-byte CSPRNG challenge bound to `(vaultId, accountId, deviceId, expiresAt)`.
+     * Issues a short-lived, single-use 32-byte CSPRNG challenge internally bound to
+     * `(vaultId, challengeId, accountId, deviceId, expiresAt)` without exposing `accountId`
+     * in the returned public `DeviceChallenge`.
      * Rejects non-finite or non-positive `ttlSeconds` and invalid `nowSec`.
      * Finite positive `ttlSeconds` values are clamped to `[MIN_DEVICE_CHALLENGE_TTL_SECONDS, MAX_DEVICE_CHALLENGE_TTL_SECONDS]`.
      */
@@ -138,41 +179,47 @@ export class SessionEngine {
         if (!Number.isSafeInteger(expiresAt) || expiresAt <= nowSec) {
             throw new HisnError('INVALID_INPUT', 'تعذّر حساب وقت انتهاء صلاحية تحدي الجهاز بأمان.');
         }
+        const challengeId = uuidV4();
         const challenge = bytesToBase64Url(randomBytes(32));
-        const meta = {
+        const publicChallenge = {
+            challengeId,
             vaultId,
-            accountId,
             deviceId,
             challenge,
             issuedAt: nowSec,
             expiresAt,
         };
         if (options?.persistInStore !== false) {
-            const digest = computeDeviceChallengeDigest(vaultId, accountId, deviceId, challenge, expiresAt);
-            this.challengeStore.save(digest, meta);
+            const storedMeta = {
+                ...publicChallenge,
+                accountId,
+            };
+            const digest = computeDeviceChallengeDigest(vaultId, challengeId, accountId, deviceId, challenge, expiresAt);
+            this.challengeStore.save(digest, storedMeta);
         }
-        return meta;
+        return publicChallenge;
     }
     /**
      * Verifies that a caller genuinely holds the Ed25519 private key of a previously enrolled trusted device.
      *
      * Ordering & atomic single-use guarantees:
-     * 1. Validates `nowSec`, proof structure, expiry bounds, exact 32-byte canonical Base64URL challenge,
-     *    enrolled device public key, and canonical Base64URL Ed25519 signature.
-     * 2. Rejects digests already recorded in persisted `state.usedDeviceChallenges` and fails closed on
+     * 1. Validates `nowSec`, proof structure (including UUID v4 `challengeId`), expiry bounds,
+     *    exact 32-byte canonical Base64URL challenge, enrolled device public key, and canonical Ed25519 signature.
+     * 2. Computes digest binding `(vaultId, challengeId, record.id, deviceId, challenge, expiresAt)` so proofs
+     *    cannot be transferred across accounts, vaults, or devices even though `accountId` is omitted publicly.
+     * 3. Rejects digests already recorded in persisted `state.usedDeviceChallenges` and fails closed on
      *    `CAPACITY_EXCEEDED` BEFORE touching the active challenge store.
-     * 3. Calls `challengeStore.consumeIf(digest, nowSec, predicate)` as a SINGLE atomic operation where
-     *    both metadata binding AND Ed25519 signature verification run inside `predicate` BEFORE removal.
-     *    Invalid signatures return `false`, leaving valid challenges unconsumed (no Challenge DoS).
-     * 4. Double-checks post-conditions to fail closed against misbehaving custom `ChallengeStore` implementations
-     *    (e.g., ignoring `false`, invoking `predicate` multiple times, or returning mismatched/non-object values).
-     * 5. Records the consumed digest in `state.usedDeviceChallenges` (expiration-only pruning; fails closed if full).
-     *    (Note: `MemoryChallengeStore` itself is in-memory only; cross-restart replay protection of
-     *    consumed challenges relies on persisting `state.usedDeviceChallenges` via the `StorageAdapter`.)
+     * 4. Calls `challengeStore.consumeIf(digest, nowSec, predicate)` as a SINGLE atomic operation where
+     *    both metadata binding (including internal `meta.accountId === record.id`) AND Ed25519 signature verification
+     *    run inside `predicate` BEFORE removal. Invalid signatures leave valid challenges unconsumed.
+     * 5. Double-checks post-conditions to fail closed against misbehaving custom `ChallengeStore` implementations.
+     * 6. Records the consumed digest in `state.usedDeviceChallenges` (expiration-only pruning; fails closed if full).
      */
     verifyDeviceProof(state, record, payload, proof, nowSec = Math.floor(Date.now() / 1000)) {
         assertValidNowSec(nowSec);
         if (!proof ||
+            typeof proof.challengeId !== 'string' ||
+            !CHALLENGE_UUID_PATTERN.test(proof.challengeId) ||
             typeof proof.deviceId !== 'string' ||
             proof.deviceId.length === 0 ||
             typeof proof.challenge !== 'string' ||
@@ -180,7 +227,7 @@ export class SessionEngine {
             typeof proof.expiresAt !== 'number' ||
             typeof proof.signature !== 'string' ||
             proof.signature.length === 0) {
-            throw new HisnError('AUTH_FAILED', 'إثبات ملكية الجهاز غير مكتمل أو يفتقد إلى تحدي الاستخدام الواحد (challenge).');
+            throw new HisnError('AUTH_FAILED', 'إثبات ملكية الجهاز غير مكتمل أو يفتقد إلى تحدي الاستخدام الواحد (challengeId / challenge).');
         }
         if (!Number.isSafeInteger(proof.expiresAt) || proof.expiresAt <= nowSec) {
             throw new HisnError('AUTH_FAILED', 'انتهت صلاحية تحدي إثبات ملكية الجهاز.');
@@ -215,7 +262,7 @@ export class SessionEngine {
             sig.length !== CRYPTO_KEY_LENGTHS.ed25519Signature) {
             throw new HisnError('AUTH_FAILED', 'مفتاح أو توقيع إثبات الجهاز غير صالح.');
         }
-        const digest = computeDeviceChallengeDigest(state.vaultId, record.id, proof.deviceId, proof.challenge, proof.expiresAt);
+        const digest = computeDeviceChallengeDigest(state.vaultId, proof.challengeId, record.id, proof.deviceId, proof.challenge, proof.expiresAt);
         if (state.usedDeviceChallenges && Object.hasOwn(state.usedDeviceChallenges, digest)) {
             throw new HisnError('AUTH_FAILED', 'تم استخدام تحدي الجهاز هذا مسبقاً (حماية ضد إعادة التشغيل Replay).');
         }
@@ -227,7 +274,8 @@ export class SessionEngine {
             if (!issued || typeof issued !== 'object')
                 return false;
             const meta = issued;
-            return (meta.vaultId === state.vaultId &&
+            return (meta.challengeId === proof.challengeId &&
+                meta.vaultId === state.vaultId &&
                 meta.accountId === record.id &&
                 meta.deviceId === proof.deviceId &&
                 meta.challenge === proof.challenge &&
@@ -236,7 +284,7 @@ export class SessionEngine {
                 meta.expiresAt === proof.expiresAt &&
                 meta.expiresAt > nowSec);
         };
-        const message = canonicalDeviceProofMessage(state.vaultId, record.id, proof.deviceId, proof.challenge, proof.expiresAt);
+        const message = canonicalDeviceProofMessage(state.vaultId, proof.challengeId, proof.deviceId, proof.challenge, proof.expiresAt);
         const verifySig = () => {
             try {
                 return ed25519.verify(sig, message, pubKey);
@@ -263,6 +311,7 @@ export class SessionEngine {
             }
             predicateAccepted = true;
             acceptedSnapshot = {
+                challengeId: candidate.challengeId,
                 vaultId: candidate.vaultId,
                 accountId: candidate.accountId,
                 deviceId: candidate.deviceId,
@@ -280,6 +329,7 @@ export class SessionEngine {
             !predicateAccepted ||
             !verifiedSnapshot ||
             !matchesIssued(consumed) ||
+            consumed.challengeId !== verifiedSnapshot.challengeId ||
             consumed.vaultId !== verifiedSnapshot.vaultId ||
             consumed.accountId !== verifiedSnapshot.accountId ||
             consumed.deviceId !== verifiedSnapshot.deviceId ||

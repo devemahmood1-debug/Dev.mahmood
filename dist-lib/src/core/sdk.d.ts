@@ -28,7 +28,7 @@ export interface HisnPlatform {
     /** Identity Engine */
     readonly accounts: {
         register: (input: RegisterInput) => ReturnType<HisnCore['register']>;
-        list: () => ReturnType<HisnCore['listAccounts']>;
+        list: (sessionToken?: string) => ReturnType<HisnCore['listAccounts']>;
         endorse: (ownerAuth: AuthorityCredentials, username: string) => ReturnType<HisnCore['endorseAccount']>;
         delete: (username: string, password: string, totpCode?: string, ownerAuth?: AuthorityCredentials) => ReturnType<HisnCore['deleteAccount']>;
     };
@@ -64,7 +64,7 @@ export interface HisnPlatform {
             action?: string;
         }) => Promise<AccessDecision>;
         setRole: (ownerAuth: AuthorityCredentials, targetUsername: string, role: AccountRole) => ReturnType<HisnCore['setRole']>;
-        listPolicies: () => AbacPolicy[];
+        listPolicies: (sessionToken: string) => ReturnType<HisnCore['listPoliciesAuthorized']>;
         persistPolicies: (ownerAuth: AuthorityCredentials, policies?: readonly AbacPolicy[]) => Promise<PolicyConfigSnapshot>;
     };
     /** Multi-Factor Authentication (TOTP RFC 6238) */
@@ -99,12 +99,11 @@ export interface HisnPlatform {
     };
     /** Audit Engine */
     readonly audit: {
-        list: () => ReturnType<HisnCore['getAuditLog']>;
+        list: (sessionToken?: string) => ReturnType<HisnCore['getAuditLog']>;
         checkpoint: () => ReturnType<HisnCore['getAuditCheckpoint']>;
         createCheckpoint: (signerAuth: AuthorityCredentials) => ReturnType<HisnCore['createAuditCheckpoint']>;
         verify: (externalCheckpoint?: SignedAuditCheckpoint) => ReturnType<HisnCore['verifyAuditLog']>;
-        simulateTamper: () => ReturnType<HisnCore['simulateAuditTamper']>;
-        exportReport: (externalCheckpoint?: SignedAuditCheckpoint) => ReturnType<HisnCore['exportAuditReport']>;
+        exportReport: (externalCheckpoint?: SignedAuditCheckpoint, sessionToken?: string) => ReturnType<HisnCore['exportAuditReport']>;
     };
     /** Integrity & Diagnostics Engine */
     readonly integrity: {

@@ -6,7 +6,7 @@
 
 ```bash
 # بعد رفع المستودع على GitHub:
-npm install github:USERNAME/REPO
+npm install github:devemahmood1-debug/Dev.mahmood
 
 # أو للبناء والتشغيل المحلي من هذا المجلد:
 npm run build:lib
@@ -113,7 +113,7 @@ const health = await hisn.integrity.healthReport();
 ## تغييرات أمنية غير متوافقة مع الإصدارات الأقدم (Breaking Security Upgrades)
 
 1. **إزالة `resource` و`action` من خيارات عمليات الخزنة:** لم تعد دوال `getSecret` و`getSecrets` و`setSecret` و`deleteSecret` و`unsealMessage` تقبل `resource` أو `action` من المستدعي؛ تُشتق الموارد والأفعال داخلياً فقط لمنع تجاوز سياسات الصلاحيات (Confused Deputy).
-2. **تحديات CSPRNG أحادية الاستخدام لإثبات الجهاز (`DeviceProof`):** لم يعد يُقبل إثبات الجهاز المبني على طابع الزمن وحده. يجب أولاً طلب تحدٍ عبر `core.issueDeviceChallenge(username, deviceId)` أو `hisn.devices.challenge(username, deviceId)`، ثم توقيع رسالة `hisn-device-auth/v2:...` بمفتاح Ed25519 الخاص بالجهاز. تُرفَض إعادة استخدام أي تحدٍ داخل الذاكرة وعبر إعادة التشغيل (`usedDeviceChallenges`).
+2. **تحديات CSPRNG أحادية الاستخدام لإثبات الجهاز (`DeviceProof`):** لم يعد يُقبل إثبات الجهاز المبني على طابع الزمن وحده. يجب أولاً طلب تحدٍ عبر `core.issueDeviceChallenge(username, deviceId)` أو `hisn.devices.challenge(username, deviceId)` (يعيد `challengeId` معتم دون كشف `accountId` لمنع تعداد أسماء المستخدمين)، ثم توقيع رسالة `hisn-device-auth/v3:${vaultId}:${challengeId}:${deviceId}:${challenge}:${expiresAt}` بمفتاح Ed25519 الخاص بالجهاز مع إرسال `challengeId`. تُرفَض إعادة استخدام أي تحدٍ داخل الذاكرة وعبر إعادة التشغيل (`usedDeviceChallenges`).
 3. **إبطال الجلسات فوراً عند إلغاء الجهاز أو تغيير MFA:** تقوم `revokeDevice()` و`confirmTotpEnrollment()` (الخطوة الثانية بعد `beginTotpEnrollment()`) و`disableTotp()` الآن برفع `tokenVersion` فوراً، فتُبطَل جميع الرموز الصادرة مسبقاً تلقائياً. تم إزالة `enableTotp()` غير المؤكّد.
 4. **قراءة سر واحد معزول:** أُضيفت `getSecret(username, password, key, totpCode?, options?)` و`data get --key <name>` لتطبيق سياسات القراءة على `secret:<key>` منفرداً، كما تفشل `getSecrets()` بشكل آمن (`FORBIDDEN`) إذا وُجد منع صريح على أي مفتاح داخل الخزنة.
 5. **إلزامية `ChallengeStore.consumeIf()` الذرّية (`0.4.0`):** تمت إزالة مسار التوافق القديم الذي كان يستهلك التحدي عبر `consume()` قبل التحقق من توقيع `Ed25519` وكذلك نمط `peek()` ثم `consume()` المنفصل. يجب على أي تنفيذ مخصّص لواجهة `ChallengeStore` توفير الدالتين `save(digest, meta)` و`consumeIf(digest, nowSec, predicate)` بحيث يُقيَّم `predicate` (المتضمن مطابقة البيانات والتوقيع) ويُحذَف التحدي **ذرّياً** فقط إذا عادت `predicate` بـ `true`. يرفض `SessionEngine` أي تخزين مخصّص لا يحقق هذا العقد فوراً بـ `INVALID_INPUT`.

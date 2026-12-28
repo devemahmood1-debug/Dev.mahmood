@@ -10,13 +10,14 @@ import { AuditEntry, AuditVerificationResult } from '../core/types.ts';
 
 interface AuditViewProps {
   core: HisnCore;
+  activeToken?: string | null;
   entries: AuditEntry[];
   auditCheck: AuditVerificationResult | null;
   onVerified: (result: AuditVerificationResult) => void;
   notify: (kind: 'ok' | 'err', text: string) => void;
 }
 
-export function AuditView({ core, entries, auditCheck, onVerified, notify }: AuditViewProps) {
+export function AuditView({ core, activeToken, entries, auditCheck, onVerified, notify }: AuditViewProps) {
   const [simResult, setSimResult] = useState<AuditVerificationResult | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -55,7 +56,7 @@ export function AuditView({ core, entries, auditCheck, onVerified, notify }: Aud
   const handleExportReport = async () => {
     setBusy(true);
     try {
-      const report = await core.exportAuditReport();
+      const report = await core.exportAuditReport(undefined, activeToken ?? undefined);
       if (!report) {
         notify('err', 'لا توجد خزنة مهيأة لتصدير تقرير التدقيق.');
         return;

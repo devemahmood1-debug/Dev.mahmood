@@ -51,7 +51,7 @@ export interface HisnPlatform {
   /** Identity Engine */
   readonly accounts: {
     register: (input: RegisterInput) => ReturnType<HisnCore['register']>;
-    list: () => ReturnType<HisnCore['listAccounts']>;
+    list: (sessionToken?: string) => ReturnType<HisnCore['listAccounts']>;
     endorse: (ownerAuth: AuthorityCredentials, username: string) => ReturnType<HisnCore['endorseAccount']>;
     delete: (
       username: string,
@@ -124,7 +124,7 @@ export interface HisnPlatform {
       targetUsername: string,
       role: AccountRole,
     ) => ReturnType<HisnCore['setRole']>;
-    listPolicies: () => AbacPolicy[];
+    listPolicies: (sessionToken: string) => ReturnType<HisnCore['listPoliciesAuthorized']>;
     persistPolicies: (
       ownerAuth: AuthorityCredentials,
       policies?: readonly AbacPolicy[],
@@ -221,12 +221,14 @@ export interface HisnPlatform {
   };
   /** Audit Engine */
   readonly audit: {
-    list: () => ReturnType<HisnCore['getAuditLog']>;
+    list: (sessionToken?: string) => ReturnType<HisnCore['getAuditLog']>;
     checkpoint: () => ReturnType<HisnCore['getAuditCheckpoint']>;
     createCheckpoint: (signerAuth: AuthorityCredentials) => ReturnType<HisnCore['createAuditCheckpoint']>;
     verify: (externalCheckpoint?: SignedAuditCheckpoint) => ReturnType<HisnCore['verifyAuditLog']>;
-    simulateTamper: () => ReturnType<HisnCore['simulateAuditTamper']>;
-    exportReport: (externalCheckpoint?: SignedAuditCheckpoint) => ReturnType<HisnCore['exportAuditReport']>;
+    exportReport: (
+      externalCheckpoint?: SignedAuditCheckpoint,
+      sessionToken?: string,
+    ) => ReturnType<HisnCore['exportAuditReport']>;
   };
   /** Integrity & Diagnostics Engine */
   readonly integrity: {
@@ -259,7 +261,7 @@ export const Hisn = {
     return {
       accounts: {
         register: (input) => core.register(input),
-        list: () => core.listAccounts(),
+        list: (sessionToken) => core.listAccounts(sessionToken),
         endorse: (ownerAuth, username) => core.endorseAccount(ownerAuth, username),
         delete: (username, password, totpCode, ownerAuth) =>
           core.deleteAccount(username, password, totpCode, ownerAuth),
@@ -289,7 +291,7 @@ export const Hisn = {
             action: input.action,
           }),
         setRole: (ownerAuth, targetUsername, role) => core.setRole(ownerAuth, targetUsername, role),
-        listPolicies: () => core.listPolicies(),
+        listPolicies: (sessionToken) => core.listPoliciesAuthorized(sessionToken),
         persistPolicies: (ownerAuth, policies) => core.persistPolicies(ownerAuth, policies),
       },
       totp: {
@@ -326,12 +328,11 @@ export const Hisn = {
           core.importBackup(bundle, passphrase, ownerAuth, optionsOrExternalCheckpoint),
       },
       audit: {
-        list: () => core.getAuditLog(),
+        list: (sessionToken) => core.getAuditLog(sessionToken),
         checkpoint: () => core.getAuditCheckpoint(),
         createCheckpoint: (signerAuth) => core.createAuditCheckpoint(signerAuth),
         verify: (externalCheckpoint) => core.verifyAuditLog(externalCheckpoint),
-        simulateTamper: () => core.simulateAuditTamper(),
-        exportReport: (externalCheckpoint) => core.exportAuditReport(externalCheckpoint),
+        exportReport: (externalCheckpoint, sessionToken) => core.exportAuditReport(externalCheckpoint, sessionToken),
       },
       integrity: {
         verify: (externalCheckpoint) => core.verifyVaultIntegrity(externalCheckpoint),

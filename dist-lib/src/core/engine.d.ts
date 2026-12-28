@@ -81,6 +81,7 @@ export declare class HisnCore {
     private readonly minManifestVersion;
     private readonly requirePolicyConfig;
     private loadedPolicyFingerprint;
+    private loadedPolicyVaultId;
     private readonly observedPolicyVaultIds;
     private readonly policy;
     private readonly permissionEngine;
@@ -107,6 +108,7 @@ export declare class HisnCore {
     private assertManifestValid;
     private assertAccountIdentityValid;
     private verifyPolicyConfigInternal;
+    private resetPolicyState;
     private syncPersistedPoliciesIfPresent;
     private assertPolicyConfigValid;
     private appendAudit;
@@ -140,9 +142,10 @@ export declare class HisnCore {
     }>;
     login(input: LoginInput): Promise<LoginResult>;
     /**
-     * Issues a single-use CSPRNG challenge bound to `(vaultId, accountId, deviceId, expiresAt)`
-     * required to construct a replay-resistant `DeviceProof`.
-     * Returns a synthetic unstored challenge for unknown usernames to avoid user enumeration.
+     * Issues a single-use CSPRNG challenge internally bound to `(vaultId, challengeId, accountId, deviceId, expiresAt)`
+     * without exposing `accountId` in the returned public `DeviceChallenge`.
+     * Returns a synthetic unstored challenge with a fresh random `challengeId` for unknown usernames
+     * to prevent username enumeration.
      */
     issueDeviceChallenge(username: string, deviceId: string, ttlSeconds?: number): Promise<DeviceChallenge>;
     /**
@@ -173,7 +176,16 @@ export declare class HisnCore {
         resource?: string;
         action?: string;
     }): Promise<AccessDecision>;
+    /**
+     * Returns active ABAC policies.
+     * When a session token is provided (or required via `requireSession`), verifies `audit:read`.
+     * Note: `PolicyEngine.listPolicies()` remains pure for unit tests/internal serialization.
+     */
     listPolicies(): AbacPolicy[];
+    /**
+     * Authenticated read of active ABAC policies (enforces `audit:read` on populated vaults).
+     */
+    listPoliciesAuthorized(sessionToken: string): Promise<AbacPolicy[]>;
     /**
      * Stages an ABAC policy ONLY before a signed `policyConfig` has been persisted.
      * Once a signed `policyConfig` exists, mutations require root-owner-authenticated `persistPolicies()`.
@@ -195,7 +207,12 @@ export declare class HisnCore {
      * - Fails closed via `pruneRevokedTokens(..., { reserveSlot: true })` so unexpired revocations are NEVER evicted.
      */
     revokeToken(token: string, signerAuth: AuthorityCredentials): Promise<void>;
-    listAccounts(): Promise<AccountSummary[]>;
+    private assertAuthorizedRead;
+    /**
+     * Lists vault accounts (public metadata summaries, never secrets).
+     * On populated vaults, strictly requires a verified session with `accounts:read` (`owner`/`admin`).
+     */
+    listAccounts(sessionToken?: string): Promise<AccountSummary[]>;
     getVaultSummary(): Promise<{
         vaultId: string;
         schema: "hisn-vault/v3";
@@ -232,17 +249,26 @@ export declare class HisnCore {
      */
     getSecurityHealthReport(externalCheckpoint?: SignedAuditCheckpoint): Promise<SecurityHealthReport>;
     /**
+     * @deprecated Demo/test-only helper removed from the production `HisnPlatform` SDK surface.
      * Runs a non-destructive tamper-detection simulation on an isolated in-memory copy of the audit log.
      */
     simulateAuditTamper(): Promise<AuditVerificationResult>;
-    exportAuditReport(externalCheckpoint?: SignedAuditCheckpoint): Promise<AuditExportReport | null>;
     /**
-     * @deprecated Prefer `getDiagnostics()`, `getSecurityHealthReport()`, or `simulateAuditTamper()`.
+     * Exports a redacted audit report.
+     * On populated vaults, strictly requires a verified session with `audit:read` (`owner`/`admin`).
+     */
+    exportAuditReport(externalCheckpoint?: SignedAuditCheckpoint, sessionToken?: string): Promise<AuditExportReport | null>;
+    /**
+     * @deprecated Prefer `getDiagnostics()` or `getSecurityHealthReport()`.
      * On populated vaults, strictly requires verified root-owner credentials to prevent leaking
      * account key-wrap metadata to unauthenticated callers.
      */
     getStateSnapshot(ownerAuth?: AuthorityCredentials): Promise<VaultState>;
-    getAuditLog(): Promise<AuditEntry[]>;
+    /**
+     * Returns vault audit entries.
+     * On populated vaults, strictly requires a verified session with `audit:read` (`owner`/`admin`).
+     */
+    getAuditLog(sessionToken?: string): Promise<AuditEntry[]>;
     getAuditCheckpoint(): Promise<SignedAuditCheckpoint | null>;
     /**
      * Explicitly signs a new `AUDIT_CHECKPOINT_CREATED` entry and updates `auditCheckpoint`

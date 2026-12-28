@@ -53,8 +53,9 @@ const devPub = bytesToBase64Url(ed25519.getPublicKey(devPriv));
 await core.registerDevice('bob', pw, 'workstation', devPub);
 
 const ch = await core.issueDeviceChallenge('bob', 'workstation');
-const msg = canonicalDeviceProofMessage(ch.vaultId, ch.accountId, ch.deviceId, ch.challenge, ch.expiresAt);
+const msg = canonicalDeviceProofMessage(ch.vaultId, ch.challengeId, ch.deviceId, ch.challenge, ch.expiresAt);
 const proof = {
+  challengeId: ch.challengeId,
   deviceId: 'workstation',
   challenge: ch.challenge,
   expiresAt: ch.expiresAt,

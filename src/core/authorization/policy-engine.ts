@@ -91,7 +91,12 @@ const VALID_ROLES = new Set<AccountRole>(['owner', 'admin', 'member', 'viewer'])
 
 function cloneStringArray(value: unknown, field: string, allowTrailingWildcard = false): string[] | undefined {
   if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.length > 256 || !value.every((v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 128)) {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > 256 ||
+    !value.every((v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 128)
+  ) {
     throw new HisnError('INVALID_INPUT', `حقل السياسة (${field}) يجب أن يكون مصفوفة نصوص غير فارغة.`);
   }
   return value.map((v) => {
@@ -182,7 +187,8 @@ function clonePolicyForExport(p: AbacPolicy): AbacPolicy {
 }
 
 function matchesPattern(value: string | undefined, patterns: readonly string[] | undefined): boolean {
-  if (!patterns || patterns.length === 0) return true;
+  if (patterns === undefined) return true;
+  if (patterns.length === 0) return false;
   if (!value) return false;
   return patterns.some((p) => {
     if (p === '*' || p === value) return true;
@@ -194,14 +200,14 @@ function matchesPattern(value: string | undefined, patterns: readonly string[] |
 }
 
 function matchesPolicyTarget(policy: AbacPolicy, request: AccessRequest): boolean {
-  if (policy.roles && policy.roles.length > 0 && !policy.roles.includes(request.role)) {
-    return false;
+  if (policy.roles !== undefined) {
+    if (policy.roles.length === 0 || !policy.roles.includes(request.role)) return false;
   }
-  if (policy.accountIds && policy.accountIds.length > 0 && !policy.accountIds.includes(request.accountId)) {
-    return false;
+  if (policy.accountIds !== undefined) {
+    if (policy.accountIds.length === 0 || !policy.accountIds.includes(request.accountId)) return false;
   }
-  if (policy.usernames && policy.usernames.length > 0 && !policy.usernames.includes(request.username)) {
-    return false;
+  if (policy.usernames !== undefined) {
+    if (policy.usernames.length === 0 || !policy.usernames.includes(request.username)) return false;
   }
   if (!matchesPattern(request.permission, policy.permissions)) {
     return false;

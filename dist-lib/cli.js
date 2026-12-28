@@ -539,7 +539,13 @@ async function main() {
             break;
         }
         case 'list': {
-            const accounts = await core.listAccounts();
+            const token = await getOptionalSensitiveValue(flags, {
+                envFlag: 'token-env',
+                stdinFlag: 'token-stdin',
+                legacyRawFlag: 'token',
+                label: 'Session token',
+            });
+            const accounts = await core.listAccounts(token);
             printOut({ ok: true, count: accounts.length, accounts }, asJson);
             break;
         }

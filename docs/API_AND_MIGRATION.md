@@ -6,7 +6,7 @@
 - **`hisn-auth/node`** (`dist-lib/src/core/node-storage.js`): `FileStorageAdapter` (Node.js only).
 - **CLI (`hisn-auth` binary / `npm run hisn`):** Local vault management and `selftest`.
 
-> Note on testing helpers: `HisnPlatform.audit.simulateTamper()` and `HisnCore.simulateAuditTamper()` are retained for demo UI / self-test backwards compatibility and are **not** intended for production application workflows.
+> Note on testing helpers: `HisnPlatform.audit.simulateTamper()` has been removed from the production SDK surface. `HisnCore.simulateAuditTamper()` remains deprecated for demo UI use only and is **not** intended for production application workflows.
 
 ## 2. Secure Defaults
 

@@ -36,7 +36,28 @@ When `navigator.locks.request` (Web Locks API) is unavailable, `IndexedDbStorage
 
 Host applications should inject an independent `ExternalTrustAnchorProvider` (OS keychain, HSM/TPM, signed remote transparency log, or out-of-band file). The demo UI adapter (`DemoLocalStorageAnchorProvider`) explicitly marks `isIndependent: false` and surfaces `Unanchored`.
 
-### 7. Backward Compatibility
+### 7. Opaque `DeviceChallenge` (`challengeId`, Breaking Security Change)
+
+To prevent username enumeration via `issueDeviceChallenge()`, public `DeviceChallenge` responses no longer expose `accountId` and instead include a fresh per-call opaque UUID v4 `challengeId`.
+
+- Signing transcript changed to `hisn-device-auth/v3:${vaultId}:${challengeId}:${deviceId}:${challenge}:${expiresAt}` (`canonicalDeviceProofMessage(vaultId, challengeId, deviceId, challenge, expiresAt)`).
+- Callers MUST include `challengeId` in `DeviceProof`.
+- Custom `ChallengeStore` implementations receive `StoredDeviceChallenge` (which retains `accountId` internally).
+- `MemoryChallengeStore` now enforces configurable `maxTotal`, `maxPerAccount` (default `16`), and `maxPerDevice` (default `8`) quotas without evicting unexpired challenges.
+
+### 8. Strict `getSecrets()` Authorization & Empty Policy Scope Rejection
+
+- `getSecrets()` now fails closed on **every** non-`ALLOW` per-secret ABAC decision (`abac-constraint-failed`, `default-deny`, `explicit-deny` -> `FORBIDDEN`; `owner-approval-required` -> `APPROVAL_REQUIRED`).
+- `PolicyEngine` now rejects empty scope arrays (`[]`) for all 7 fields (`roles`, `accountIds`, `usernames`, `permissions`, `resources`, `actions`, `deviceIds`) with `INVALID_INPUT`.
+- Policy state in memory is automatically cleared on `wipeVault()`, `importBackup()` (without `policyConfig`, only after storage write succeeds), and switching vault IDs on the same `HisnCore` instance.
+
+### 9. Authenticated Read APIs & SDK Surface Cleanup
+
+- On populated vaults, `listAccounts(sessionToken)`, `getAuditLog(sessionToken)`, `exportAuditReport(externalCheckpoint?, sessionToken)`, and `listPoliciesAuthorized(sessionToken)` / `sdk.permissions.listPolicies(sessionToken)` enforce `accounts:read` or `audit:read` (`owner`/`admin`).
+- CLI `list` accepts `--token-env` / `--token-stdin` on populated vaults.
+- `HisnPlatform.audit.simulateTamper()` has been removed from the production SDK surface (`HisnCore.simulateAuditTamper()` remains deprecated for demo UI only).
+
+### 10. Backward Compatibility
 
 - Existing `hisn-vault/v3` vaults remain compatible.
 - `Hisn.create()`, `HisnCore`, and the `hisn-auth` CLI retain compatible public interfaces for standard callers (aside from the explicit breaking security changes above).

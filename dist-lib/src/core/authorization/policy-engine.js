@@ -45,7 +45,10 @@ const VALID_ROLES = new Set(['owner', 'admin', 'member', 'viewer']);
 function cloneStringArray(value, field, allowTrailingWildcard = false) {
     if (value === undefined)
         return undefined;
-    if (!Array.isArray(value) || value.length > 256 || !value.every((v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 128)) {
+    if (!Array.isArray(value) ||
+        value.length === 0 ||
+        value.length > 256 ||
+        !value.every((v) => typeof v === 'string' && v.trim().length > 0 && v.length <= 128)) {
         throw new HisnError('INVALID_INPUT', `حقل السياسة (${field}) يجب أن يكون مصفوفة نصوص غير فارغة.`);
     }
     return value.map((v) => {
@@ -128,8 +131,10 @@ function clonePolicyForExport(p) {
     };
 }
 function matchesPattern(value, patterns) {
-    if (!patterns || patterns.length === 0)
+    if (patterns === undefined)
         return true;
+    if (patterns.length === 0)
+        return false;
     if (!value)
         return false;
     return patterns.some((p) => {
@@ -142,14 +147,17 @@ function matchesPattern(value, patterns) {
     });
 }
 function matchesPolicyTarget(policy, request) {
-    if (policy.roles && policy.roles.length > 0 && !policy.roles.includes(request.role)) {
-        return false;
+    if (policy.roles !== undefined) {
+        if (policy.roles.length === 0 || !policy.roles.includes(request.role))
+            return false;
     }
-    if (policy.accountIds && policy.accountIds.length > 0 && !policy.accountIds.includes(request.accountId)) {
-        return false;
+    if (policy.accountIds !== undefined) {
+        if (policy.accountIds.length === 0 || !policy.accountIds.includes(request.accountId))
+            return false;
     }
-    if (policy.usernames && policy.usernames.length > 0 && !policy.usernames.includes(request.username)) {
-        return false;
+    if (policy.usernames !== undefined) {
+        if (policy.usernames.length === 0 || !policy.usernames.includes(request.username))
+            return false;
     }
     if (!matchesPattern(request.permission, policy.permissions)) {
         return false;

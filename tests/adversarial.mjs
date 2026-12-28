@@ -246,8 +246,9 @@ try {
     await coreA.registerDevice('alice', pw, 'workstation', bytesToBase64Url(devPub));
 
     const ch = await coreA.issueDeviceChallenge('alice', 'workstation');
-    const msg = canonicalDeviceProofMessage(ch.vaultId, ch.accountId, ch.deviceId, ch.challenge, ch.expiresAt);
+    const msg = canonicalDeviceProofMessage(ch.vaultId, ch.challengeId, ch.deviceId, ch.challenge, ch.expiresAt);
     const proof = {
+      challengeId: ch.challengeId,
       deviceId: 'workstation',
       challenge: ch.challenge,
       expiresAt: ch.expiresAt,
@@ -378,13 +379,14 @@ try {
     // Reject 31-byte and 33-byte challenges
     for (const badLen of [31, 33]) {
       const badChallenge = bytesToBase64Url(randomBytes(badLen));
+      const badChallengeId = '77777777-7777-4777-8777-77777777777' + (badLen === 31 ? '1' : '2');
       const expiresAt = nowSec + 60;
-      const digest = computeDeviceChallengeDigest(vaultId, accountId, 'dev1', badChallenge, expiresAt);
-      store.save(digest, { vaultId, accountId, deviceId: 'dev1', challenge: badChallenge, issuedAt: nowSec, expiresAt });
-      const msg = canonicalDeviceProofMessage(vaultId, accountId, 'dev1', badChallenge, expiresAt);
+      const digest = computeDeviceChallengeDigest(vaultId, badChallengeId, accountId, 'dev1', badChallenge, expiresAt);
+      store.save(digest, { challengeId: badChallengeId, vaultId, accountId, deviceId: 'dev1', challenge: badChallenge, issuedAt: nowSec, expiresAt });
+      const msg = canonicalDeviceProofMessage(vaultId, badChallengeId, 'dev1', badChallenge, expiresAt);
       const sig = bytesToBase64Url(ed25519.sign(msg, devPriv));
       assert.throws(
-        () => se.verifyDeviceProof(state, record, payload, { deviceId: 'dev1', challenge: badChallenge, expiresAt, signature: sig }, nowSec),
+        () => se.verifyDeviceProof(state, record, payload, { challengeId: badChallengeId, deviceId: 'dev1', challenge: badChallenge, expiresAt, signature: sig }, nowSec),
         (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
         `Expected AUTH_FAILED for ${badLen}-byte challenge`,
       );
@@ -399,7 +401,7 @@ try {
     assert.throws(() => strictBase64UrlToBytes(nonCanonicalChallenge), (err) => err instanceof HisnError);
     assert.throws(() => strictBase64UrlToBytes(`${ch.challenge}=`), (err) => err instanceof HisnError);
     assert.throws(() => strictBase64UrlToBytes(` ${ch.challenge}`), (err) => err instanceof HisnError);
-    const msgValid = canonicalDeviceProofMessage(vaultId, accountId, 'dev1', ch.challenge, ch.expiresAt);
+    const msgValid = canonicalDeviceProofMessage(vaultId, ch.challengeId, 'dev1', ch.challenge, ch.expiresAt);
     const validSig = bytesToBase64Url(ed25519.sign(msgValid, devPriv));
     assert.throws(
       () =>
@@ -407,7 +409,7 @@ try {
           state,
           record,
           payload,
-          { deviceId: 'dev1', challenge: nonCanonicalChallenge, expiresAt: ch.expiresAt, signature: validSig },
+          { challengeId: ch.challengeId, deviceId: 'dev1', challenge: nonCanonicalChallenge, expiresAt: ch.expiresAt, signature: validSig },
           nowSec,
         ),
       (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
@@ -421,7 +423,7 @@ try {
           state,
           record,
           payload,
-          { deviceId: 'dev1', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: nonCanonicalSig },
+          { challengeId: ch.challengeId, deviceId: 'dev1', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: nonCanonicalSig },
           nowSec,
         ),
       (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
@@ -429,7 +431,7 @@ try {
 
     // Reject expired challenge
     const expCh = se.issueDeviceChallenge(vaultId, accountId, 'dev1', 15, nowSec);
-    const expMsg = canonicalDeviceProofMessage(vaultId, accountId, 'dev1', expCh.challenge, expCh.expiresAt);
+    const expMsg = canonicalDeviceProofMessage(vaultId, expCh.challengeId, 'dev1', expCh.challenge, expCh.expiresAt);
     const expSig = bytesToBase64Url(ed25519.sign(expMsg, devPriv));
     assert.throws(
       () =>
@@ -437,7 +439,7 @@ try {
           state,
           record,
           payload,
-          { deviceId: 'dev1', challenge: expCh.challenge, expiresAt: expCh.expiresAt, signature: expSig },
+          { challengeId: expCh.challengeId, deviceId: 'dev1', challenge: expCh.challenge, expiresAt: expCh.expiresAt, signature: expSig },
           expCh.expiresAt,
         ),
       (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
@@ -458,21 +460,21 @@ try {
     const payload = { trustedDevices: { laptop: devPubB64 } };
 
     const ch = se.issueDeviceChallenge(vaultId, accountId, 'laptop', 120, nowSec);
-    const msg = canonicalDeviceProofMessage(vaultId, accountId, 'laptop', ch.challenge, ch.expiresAt);
+    const msg = canonicalDeviceProofMessage(vaultId, ch.challengeId, 'laptop', ch.challenge, ch.expiresAt);
     const forgedSig = bytesToBase64Url(ed25519.sign(msg, wrongPriv));
     const realSig = bytesToBase64Url(ed25519.sign(msg, devPriv));
 
     // Attempt with invalid signature — MUST fail
     assert.throws(
-      () => se.verifyDeviceProof(state, record, payload, { deviceId: 'laptop', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: forgedSig }, nowSec),
+      () => se.verifyDeviceProof(state, record, payload, { challengeId: ch.challengeId, deviceId: 'laptop', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: forgedSig }, nowSec),
       (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
     );
     // Legitimate user using the SAME challenge with valid signature — MUST succeed!
-    const okDev = se.verifyDeviceProof(state, record, payload, { deviceId: 'laptop', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: realSig }, nowSec);
+    const okDev = se.verifyDeviceProof(state, record, payload, { challengeId: ch.challengeId, deviceId: 'laptop', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: realSig }, nowSec);
     assert.equal(okDev, 'laptop');
     // Replaying the now-consumed valid proof — MUST fail!
     assert.throws(
-      () => se.verifyDeviceProof(state, record, payload, { deviceId: 'laptop', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: realSig }, nowSec),
+      () => se.verifyDeviceProof(state, record, payload, { challengeId: ch.challengeId, deviceId: 'laptop', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: realSig }, nowSec),
       (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
     );
   });
@@ -485,8 +487,9 @@ try {
     const devPriv = randomBytes(32);
     await core.registerDevice('bob_dp', pw, 'phone', bytesToBase64Url(ed25519.getPublicKey(devPriv)));
     const ch = await core.issueDeviceChallenge('bob_dp', 'phone');
-    const msg = canonicalDeviceProofMessage(ch.vaultId, ch.accountId, ch.deviceId, ch.challenge, ch.expiresAt);
+    const msg = canonicalDeviceProofMessage(ch.vaultId, ch.challengeId, ch.deviceId, ch.challenge, ch.expiresAt);
     const proof = {
+      challengeId: ch.challengeId,
       deviceId: 'phone',
       challenge: ch.challenge,
       expiresAt: ch.expiresAt,
@@ -517,8 +520,9 @@ try {
 
     // (a) Unconsumed challenge issued on core1 MUST fail on core2 (MemoryChallengeStore is non-persistent)
     const chPending = await core1.issueDeviceChallenge('carol', 'key1');
-    const msgPending = canonicalDeviceProofMessage(chPending.vaultId, chPending.accountId, chPending.deviceId, chPending.challenge, chPending.expiresAt);
+    const msgPending = canonicalDeviceProofMessage(chPending.vaultId, chPending.challengeId, chPending.deviceId, chPending.challenge, chPending.expiresAt);
     const proofPending = {
+      challengeId: chPending.challengeId,
       deviceId: 'key1',
       challenge: chPending.challenge,
       expiresAt: chPending.expiresAt,
@@ -532,8 +536,9 @@ try {
 
     // (b) Already-consumed challenge MUST still be rejected even with a custom persistent store re-supplying it
     const chUsed = await core1.issueDeviceChallenge('carol', 'key1');
-    const msgUsed = canonicalDeviceProofMessage(chUsed.vaultId, chUsed.accountId, chUsed.deviceId, chUsed.challenge, chUsed.expiresAt);
+    const msgUsed = canonicalDeviceProofMessage(chUsed.vaultId, chUsed.challengeId, chUsed.deviceId, chUsed.challenge, chUsed.expiresAt);
     const proofUsed = {
+      challengeId: chUsed.challengeId,
       deviceId: 'key1',
       challenge: chUsed.challenge,
       expiresAt: chUsed.expiresAt,
@@ -541,14 +546,15 @@ try {
     };
     await core1.login({ username: 'carol', password: pw, deviceProof: proofUsed });
 
+    const diskState = await new FileStorageAdapter('v.json', { allowedBaseDir: baseDir }).read();
+    const acc = Object.values(diskState.accounts)[0];
+    const storedReplay = { ...chUsed, accountId: acc.id };
     const replayStore = {
       save() {},
       consumeIf(_digest, _nowSec, predicate) {
-        return predicate({ ...chUsed }) ? { ...chUsed } : null;
+        return predicate({ ...storedReplay }) ? { ...storedReplay } : null;
       },
     };
-    const diskState = await new FileStorageAdapter('v.json', { allowedBaseDir: baseDir }).read();
-    const acc = Object.values(diskState.accounts)[0];
     const seReplay = new SessionEngine(replayStore);
     assert.throws(
       () =>
@@ -565,7 +571,11 @@ try {
 
   // 13. ChallengeStore & usedDeviceChallenges capacity limits fail closed (no eviction of unexpired entries)
   await check('device-proof-capacity-limit-fails-closed', async () => {
-    const store = new MemoryChallengeStore();
+    const store = new MemoryChallengeStore({
+      maxTotal: MAX_USED_DEVICE_CHALLENGES,
+      maxPerAccount: MAX_USED_DEVICE_CHALLENGES,
+      maxPerDevice: MAX_USED_DEVICE_CHALLENGES,
+    });
     const se = new SessionEngine(store);
     const vaultId = '55555555-5555-4555-8555-555555555555';
     const accountId = '66666666-6666-4666-8666-666666666666';
@@ -587,7 +597,7 @@ try {
     for (let i = 0; i < MAX_USED_DEVICE_CHALLENGES; i++) {
       fullUsed[`d${String(i).padStart(42, '0')}`] = nowSec + 120;
     }
-    const msg = canonicalDeviceProofMessage(vaultId, accountId, 'dev1', ch.challenge, ch.expiresAt);
+    const msg = canonicalDeviceProofMessage(vaultId, ch.challengeId, 'dev1', ch.challenge, ch.expiresAt);
     const sig = bytesToBase64Url(ed25519.sign(msg, devPriv));
     assert.throws(
       () =>
@@ -595,7 +605,7 @@ try {
           { vaultId, usedDeviceChallenges: fullUsed },
           { id: accountId },
           { trustedDevices: { dev1: devPubB64 } },
-          { deviceId: 'dev1', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: sig },
+          { challengeId: ch.challengeId, deviceId: 'dev1', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: sig },
           nowSec,
         ),
       (err) => err instanceof HisnError && err.code === 'CAPACITY_EXCEEDED',
@@ -605,7 +615,7 @@ try {
       { vaultId, usedDeviceChallenges: {} },
       { id: accountId },
       { trustedDevices: { dev1: devPubB64 } },
-      { deviceId: 'dev1', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: sig },
+      { challengeId: ch.challengeId, deviceId: 'dev1', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: sig },
       nowSec,
     );
     assert.equal(recoveredDev, 'dev1');
@@ -632,8 +642,9 @@ try {
     const devPriv = randomBytes(32);
     await core.registerDevice('dave', pw, 'work', bytesToBase64Url(ed25519.getPublicKey(devPriv)));
     const ch = await core.issueDeviceChallenge('dave', 'work');
-    const msg = canonicalDeviceProofMessage(ch.vaultId, ch.accountId, ch.deviceId, ch.challenge, ch.expiresAt);
+    const msg = canonicalDeviceProofMessage(ch.vaultId, ch.challengeId, ch.deviceId, ch.challenge, ch.expiresAt);
     const proof = {
+      challengeId: ch.challengeId,
       deviceId: 'work',
       challenge: ch.challenge,
       expiresAt: ch.expiresAt,
@@ -660,26 +671,26 @@ try {
     const payload = { trustedDevices: { devA: devPubB64, devB: devPubB64 } };
 
     // Wrong account
-    const msgA2 = canonicalDeviceProofMessage(vA, a2, 'devA', ch.challenge, ch.expiresAt);
+    const msgA2 = canonicalDeviceProofMessage(vA, ch.challengeId, 'devA', ch.challenge, ch.expiresAt);
     assert.throws(
-      () => se.verifyDeviceProof({ vaultId: vA, usedDeviceChallenges: {} }, { id: a2 }, payload, { deviceId: 'devA', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgA2, devPriv)) }, nowSec),
+      () => se.verifyDeviceProof({ vaultId: vA, usedDeviceChallenges: {} }, { id: a2 }, payload, { challengeId: ch.challengeId, deviceId: 'devA', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgA2, devPriv)) }, nowSec),
       (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
     );
     // Wrong device
-    const msgDevB = canonicalDeviceProofMessage(vA, a1, 'devB', ch.challenge, ch.expiresAt);
+    const msgDevB = canonicalDeviceProofMessage(vA, ch.challengeId, 'devB', ch.challenge, ch.expiresAt);
     assert.throws(
-      () => se.verifyDeviceProof({ vaultId: vA, usedDeviceChallenges: {} }, { id: a1 }, payload, { deviceId: 'devB', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgDevB, devPriv)) }, nowSec),
+      () => se.verifyDeviceProof({ vaultId: vA, usedDeviceChallenges: {} }, { id: a1 }, payload, { challengeId: ch.challengeId, deviceId: 'devB', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgDevB, devPriv)) }, nowSec),
       (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
     );
     // Wrong vault
-    const msgVB = canonicalDeviceProofMessage(vB, a1, 'devA', ch.challenge, ch.expiresAt);
+    const msgVB = canonicalDeviceProofMessage(vB, ch.challengeId, 'devA', ch.challenge, ch.expiresAt);
     assert.throws(
-      () => se.verifyDeviceProof({ vaultId: vB, usedDeviceChallenges: {} }, { id: a1 }, payload, { deviceId: 'devA', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgVB, devPriv)) }, nowSec),
+      () => se.verifyDeviceProof({ vaultId: vB, usedDeviceChallenges: {} }, { id: a1 }, payload, { challengeId: ch.challengeId, deviceId: 'devA', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgVB, devPriv)) }, nowSec),
       (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
     );
     // Original legitimate binding MUST still succeed (none of the mismatches consumed it!)
-    const msgOk = canonicalDeviceProofMessage(vA, a1, 'devA', ch.challenge, ch.expiresAt);
-    const verified = se.verifyDeviceProof({ vaultId: vA, usedDeviceChallenges: {} }, { id: a1 }, payload, { deviceId: 'devA', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgOk, devPriv)) }, nowSec);
+    const msgOk = canonicalDeviceProofMessage(vA, ch.challengeId, 'devA', ch.challenge, ch.expiresAt);
+    const verified = se.verifyDeviceProof({ vaultId: vA, usedDeviceChallenges: {} }, { id: a1 }, payload, { challengeId: ch.challengeId, deviceId: 'devA', challenge: ch.challenge, expiresAt: ch.expiresAt, signature: bytesToBase64Url(ed25519.sign(msgOk, devPriv)) }, nowSec);
     assert.equal(verified, 'devA');
   });
 
@@ -787,14 +798,16 @@ try {
     };
     const customSe = new SessionEngine(customStore);
     const ch = customSe.issueDeviceChallenge(vaultId, accountId, 'custom-dev', 120, nowSec);
-    const msg = canonicalDeviceProofMessage(vaultId, accountId, 'custom-dev', ch.challenge, ch.expiresAt);
+    const msg = canonicalDeviceProofMessage(vaultId, ch.challengeId, 'custom-dev', ch.challenge, ch.expiresAt);
     const badProof = {
+      challengeId: ch.challengeId,
       deviceId: 'custom-dev',
       challenge: ch.challenge,
       expiresAt: ch.expiresAt,
       signature: bytesToBase64Url(ed25519.sign(msg, wrongPriv)),
     };
     const goodProof = {
+      challengeId: ch.challengeId,
       deviceId: 'custom-dev',
       challenge: ch.challenge,
       expiresAt: ch.expiresAt,
@@ -824,17 +837,19 @@ try {
         consumeIf(d, ts, pred) { return consumeIfImpl(saved, d, ts, pred); },
       });
       const issued = se.issueDeviceChallenge(vaultId, accountId, 'custom-dev', 120, nowSec);
-      const m = canonicalDeviceProofMessage(vaultId, accountId, 'custom-dev', issued.challenge, issued.expiresAt);
+      const m = canonicalDeviceProofMessage(vaultId, issued.challengeId, 'custom-dev', issued.challenge, issued.expiresAt);
       return {
         se,
         issued,
         good: {
+          challengeId: issued.challengeId,
           deviceId: 'custom-dev',
           challenge: issued.challenge,
           expiresAt: issued.expiresAt,
           signature: bytesToBase64Url(ed25519.sign(m, devPriv)),
         },
         bad: {
+          challengeId: issued.challengeId,
           deviceId: 'custom-dev',
           challenge: issued.challenge,
           expiresAt: issued.expiresAt,
@@ -892,7 +907,7 @@ try {
     const accountId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const nowSec = Math.floor(Date.now() / 1000);
     const ch = se.issueDeviceChallenge(vaultId, accountId, 'edge-dev', 120, nowSec);
-    const digest = computeDeviceChallengeDigest(vaultId, accountId, 'edge-dev', ch.challenge, ch.expiresAt);
+    const digest = computeDeviceChallengeDigest(vaultId, ch.challengeId, accountId, 'edge-dev', ch.challenge, ch.expiresAt);
 
     // Throwing predicate MUST leave challenge unconsumed
     assert.throws(
@@ -1444,12 +1459,12 @@ try {
     const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
     const aPw = 'Alice!Seal#2026';
     const bPw = 'Bob!Seal#2026';
-    await core.register({ username: 'seal_alice', password: aPw });
+    const aliceReg = await core.register({ username: 'seal_alice', password: aPw });
     await core.register({ username: 'seal_bob', password: bPw, role: 'member' });
 
     // Unsigned seal MUST NOT attribute actorId to recipient!
     const unsigned = await core.sealForAccount('seal_bob', 'anon-msg');
-    const logAfterUnsigned = await core.getAuditLog();
+    const logAfterUnsigned = await core.getAuditLog(aliceReg.sessionToken);
     const lastUnsigned = logAfterUnsigned[logAfterUnsigned.length - 1];
     assert.equal(lastUnsigned.type, 'PQ_MESSAGE_SEALED');
     assert.equal(lastUnsigned.actorId, null);
@@ -1833,9 +1848,10 @@ try {
 
     const snap = await core.getStateSnapshot({ username: 'exp_owner', password: opw });
     assert.ok(snap.vaultId);
+    const ownerSess = await core.login({ username: 'exp_owner', password: opw });
     const bundle = await core.exportBackup('Bkp!Strong#2026', 'interactive', { username: 'exp_owner', password: opw });
     assert.equal(bundle.schema, 'hisn-backup/v3');
-    const lastLog = (await core.getAuditLog()).at(-1);
+    const lastLog = (await core.getAuditLog(ownerSess.sessionToken)).at(-1);
     assert.equal(lastLog.type, 'BACKUP_EXPORTED');
     assert.ok(lastLog.actorId && lastLog.ed25519Sig && lastLog.mlDsa87Sig);
   });
@@ -1931,12 +1947,12 @@ try {
   await check('two-step-totp-enrollment-and-strict-base64url-regression', async () => {
     const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
     const pw = 'Totp2!Owner#2026';
-    await core.register({ username: 'totp2_owner', password: pw });
+    const reg = await core.register({ username: 'totp2_owner', password: pw });
 
     const pending = await core.beginTotpEnrollment('totp2_owner', pw);
     assert.ok(pending.secret && pending.otpAuthUri);
     // Before confirmation, TOTP must remain DISABLED
-    const beforeSummary = (await core.listAccounts()).find((a) => a.username === 'totp2_owner');
+    const beforeSummary = (await core.listAccounts(reg.sessionToken)).find((a) => a.username === 'totp2_owner');
     assert.equal(beforeSummary.totpEnabled, false);
 
     // Wrong confirmation code MUST fail and keep TOTP disabled
@@ -1944,13 +1960,19 @@ try {
       () => core.confirmTotpEnrollment('totp2_owner', pw, '000000'),
       (err) => err instanceof HisnError,
     );
-    const stillDisabled = (await core.listAccounts()).find((a) => a.username === 'totp2_owner');
+    const stillDisabled = (await core.listAccounts(reg.sessionToken)).find((a) => a.username === 'totp2_owner');
     assert.equal(stillDisabled.totpEnabled, false);
 
     // Valid live code activates TOTP
-    const validCode = computeTotpCode(pending.secret, Math.floor(Date.now() / 30_000));
+    const stepNow = Math.floor(Date.now() / 30_000);
+    const validCode = computeTotpCode(pending.secret, stepNow - 1);
     await core.confirmTotpEnrollment('totp2_owner', pw, validCode);
-    const enabledSummary = (await core.listAccounts()).find((a) => a.username === 'totp2_owner');
+    const mfaSess = await core.login({
+      username: 'totp2_owner',
+      password: pw,
+      totpCode: computeTotpCode(pending.secret, stepNow),
+    });
+    const enabledSummary = (await core.listAccounts(mfaSess.sessionToken)).find((a) => a.username === 'totp2_owner');
     assert.equal(enabledSummary.totpEnabled, true);
 
     // Non-canonical Base64URL (with padding or whitespace) rejected by strictBase64UrlToBytes
@@ -1978,20 +2000,19 @@ try {
 
     // (1) After beginTotpEnrollment alone, MFA remains disabled
     const pending = await core.beginTotpEnrollment('totp_strict', pw);
-    assert.equal((await core.listAccounts()).find((a) => a.username === 'totp_strict').totpEnabled, false);
+    assert.equal((await core.listAccounts(preSession)).find((a) => a.username === 'totp_strict').totpEnabled, false);
 
     // (2) Wrong confirmation code fails and leaves MFA disabled
     await assert.rejects(
       () => core.confirmTotpEnrollment('totp_strict', pw, '000000'),
       (err) => err instanceof HisnError && err.code === 'TOTP_INVALID',
     );
-    assert.equal((await core.listAccounts()).find((a) => a.username === 'totp_strict').totpEnabled, false);
+    assert.equal((await core.listAccounts(preSession)).find((a) => a.username === 'totp_strict').totpEnabled, false);
 
     // Confirm with valid live code
     const step0 = Math.floor(Date.now() / 30_000);
     const confirmCode = computeTotpCode(pending.secret, step0 - 1);
     await core.confirmTotpEnrollment('totp_strict', pw, confirmCode);
-    assert.equal((await core.listAccounts()).find((a) => a.username === 'totp_strict').totpEnabled, true);
 
     // (6) Prior password-only session is invalidated after confirmation
     await assert.rejects(
@@ -2028,6 +2049,7 @@ try {
       totpCode: computeTotpCode(pending.secret, step0 + 1),
     });
     assert.equal(mfaLogin.claims.mfa, true);
+    assert.equal((await core.listAccounts(mfaLogin.sessionToken)).find((a) => a.username === 'totp_strict').totpEnabled, true);
   });
 
   // 42. P1: ExternalTrustAnchorProvider anti-rollback & root fingerprint immutability
@@ -2119,6 +2141,384 @@ try {
       }),
       'anchored',
     );
+  });
+
+  // 43. A1: getSecrets() MUST fail closed on ALL non-ALLOW per-secret ABAC decisions
+  await check('a1-get-secrets-abac-fail-closed-all-non-allow-outcomes', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const ownerPw = 'A1!Owner#2026Pass';
+    const memberPw = 'A1!Member#2026Pass';
+    await core.register({ username: 'a1_owner', password: ownerPw });
+    await core.register({ username: 'a1_member', password: memberPw, role: 'member' });
+
+    const devPriv = randomBytes(32);
+    await core.registerDevice('a1_member', memberPw, 'trusted-laptop', bytesToBase64Url(ed25519.getPublicKey(devPriv)));
+
+    // Store normal + sensitive keys before applying ABAC policies
+    await core.setSecret('a1_member', memberPw, 'normal_key', 'val-normal');
+    await core.setSecret('a1_member', memberPw, 'mfa_key', 'val-mfa');
+    await core.setSecret('a1_member', memberPw, 'device_key', 'val-device');
+    await core.setSecret('a1_member', memberPw, 'approval_key', 'val-approval');
+    await core.setSecret('a1_member', memberPw, 'deny_key', 'val-deny');
+
+    // (1) requireMfa policy blocks getSecrets() without MFA
+    await core.persistPolicies({ username: 'a1_owner', password: ownerPw }, [
+      {
+        id: 'mfa-only-secret',
+        effect: 'allow',
+        roles: ['member'],
+        permissions: ['vault:read'],
+        resources: ['secret:mfa_key'],
+        requireMfa: true,
+      },
+    ]);
+    await assert.rejects(
+      () => core.getSecret('a1_member', memberPw, 'mfa_key'),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+    await assert.rejects(
+      () => core.getSecrets('a1_member', memberPw),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
+    // (2) trusted deviceIds policy blocks getSecrets() without verified device proof
+    await core.persistPolicies({ username: 'a1_owner', password: ownerPw }, [
+      {
+        id: 'device-only-secret',
+        effect: 'allow',
+        roles: ['member'],
+        permissions: ['vault:read'],
+        resources: ['secret:device_key'],
+        deviceIds: ['trusted-laptop'],
+      },
+    ]);
+    await assert.rejects(
+      () => core.getSecrets('a1_member', memberPw),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+    // With valid device proof, device_key passes AND unrestricted keys pass
+    const chOk = await core.issueDeviceChallenge('a1_member', 'trusted-laptop');
+    const proofOk = {
+      challengeId: chOk.challengeId,
+      deviceId: 'trusted-laptop',
+      challenge: chOk.challenge,
+      expiresAt: chOk.expiresAt,
+      signature: bytesToBase64Url(
+        ed25519.sign(
+          canonicalDeviceProofMessage(chOk.vaultId, chOk.challengeId, chOk.deviceId, chOk.challenge, chOk.expiresAt),
+          devPriv,
+        ),
+      ),
+    };
+    const bulkWithDev = await core.getSecrets('a1_member', memberPw, undefined, { deviceProof: proofOk });
+    assert.equal(bulkWithDev.device_key, 'val-device');
+    assert.equal(bulkWithDev.normal_key, 'val-normal');
+
+    // (3) requireOwnerApproval policy blocks getSecrets() with APPROVAL_REQUIRED and never reuses token across keys
+    await core.persistPolicies({ username: 'a1_owner', password: ownerPw }, [
+      {
+        id: 'approval-only-secret',
+        effect: 'allow',
+        roles: ['member'],
+        permissions: ['vault:read'],
+        resources: ['secret:approval_key'],
+        requireOwnerApproval: true,
+      },
+    ]);
+    await assert.rejects(
+      () => core.getSecret('a1_member', memberPw, 'approval_key'),
+      (err) => err instanceof HisnError && err.code === 'APPROVAL_REQUIRED',
+    );
+    await assert.rejects(
+      () => core.getSecrets('a1_member', memberPw),
+      (err) => err instanceof HisnError && err.code === 'APPROVAL_REQUIRED',
+    );
+    const approval = await core.issueOwnerApproval(
+      { username: 'a1_owner', password: ownerPw },
+      { requesterUsername: 'a1_member', permission: 'vault:read', resource: 'secret:approval_key', action: 'read' },
+    );
+    // Single-key approval MUST NOT unlock bulk getSecrets() (resource mismatch + single-use)
+    await assert.rejects(
+      () => core.getSecrets('a1_member', memberPw, undefined, { ownerApproval: approval }),
+      (err) => err instanceof HisnError && (err.code === 'FORBIDDEN' || err.code === 'APPROVAL_REQUIRED'),
+    );
+    // And single-key read with the approval succeeds once, then replay fails
+    assert.equal(
+      await core.getSecret('a1_member', memberPw, 'approval_key', undefined, { ownerApproval: approval }),
+      'val-approval',
+    );
+    await assert.rejects(
+      () => core.getSecret('a1_member', memberPw, 'approval_key', undefined, { ownerApproval: approval }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
+    // (4) Explicit deny policy still blocks getSecrets()
+    await core.persistPolicies({ username: 'a1_owner', password: ownerPw }, [
+      {
+        id: 'explicit-deny-secret',
+        effect: 'deny',
+        roles: ['member'],
+        permissions: ['vault:read'],
+        resources: ['secret:deny_key'],
+      },
+    ]);
+    await assert.rejects(
+      () => core.getSecrets('a1_member', memberPw),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+    assert.equal(await core.getSecret('a1_member', memberPw, 'normal_key'), 'val-normal');
+  });
+
+  // 44. A2: In-memory policy state MUST reset across wipeVault(), importBackup(), and failed imports
+  await check('a2-policy-state-reset-on-wipe-import-and-vault-switch', async () => {
+    const mem = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' });
+    const pwA = 'VaultA!Owner#2026';
+    const pwB = 'VaultB!Owner#2026';
+    const bkpPw = 'Backup!Pass#2026';
+
+    // Vault A WITH persisted deny policy
+    await core.register({ username: 'va_owner', password: pwA });
+    await core.persistPolicies({ username: 'va_owner', password: pwA }, [
+      { id: 'va-deny-write', effect: 'deny', permissions: ['vault:write'], resources: ['secret:restricted'] },
+    ]);
+    assert.equal(core.listPolicies().length, 1);
+
+    // Export a separate Vault B WITHOUT policyConfig
+    const memB = new MemoryStorageAdapter();
+    const coreB = new HisnCore({ storage: memB, defaultKdfProfile: 'interactive' });
+    await coreB.register({ username: 'vb_owner', password: pwB });
+    const backupNoPolicy = await coreB.exportBackup(bkpPw, 'interactive', { username: 'vb_owner', password: pwB });
+    assert.equal(backupNoPolicy.vaultId !== (await core.getVaultSummary()).vaultId, true);
+
+    // Failed import (wrong passphrase) MUST keep Vault A and its policy untouched!
+    await assert.rejects(
+      () => core.importBackup(backupNoPolicy, 'Wrong!Pass#2026', { username: 'va_owner', password: pwA }),
+      (err) => err instanceof HisnError,
+    );
+    assert.equal(core.listPolicies().length, 1);
+    assert.equal(core.listPolicies()[0].id, 'va-deny-write');
+
+    // Successful import of Vault B (without policyConfig) MUST clear Vault A's in-memory policies!
+    await core.importBackup(backupNoPolicy, bkpPw, { username: 'va_owner', password: pwA });
+    assert.equal(core.listPolicies().length, 0, 'Importing vault without policyConfig MUST clear old policies');
+    await core.setSecret('vb_owner', pwB, 'restricted', 'allowed-in-vb');
+    assert.equal(await core.getSecret('vb_owner', pwB, 'restricted'), 'allowed-in-vb');
+
+    // Re-add policy on Vault B, then wipeVault() -> fresh Vault C MUST have zero leaked policies
+    await core.persistPolicies({ username: 'vb_owner', password: pwB }, [
+      { id: 'vb-deny-all', effect: 'deny', permissions: ['vault:write'], resources: ['secret:restricted'] },
+    ]);
+    assert.equal(core.listPolicies().length, 1);
+    await core.wipeVault({ username: 'vb_owner', password: pwB });
+    assert.equal(core.listPolicies().length, 0, 'wipeVault MUST clear in-memory policies');
+
+    await core.register({ username: 'vc_owner', password: pwA });
+    await core.setSecret('vc_owner', pwA, 'restricted', 'allowed-in-vc');
+    assert.equal(await core.getSecret('vc_owner', pwA, 'restricted'), 'allowed-in-vc');
+
+    // Switching underlying storage to a different vault on the same HisnCore instance resets policy state
+    const memD = new MemoryStorageAdapter();
+    const coreD = new HisnCore({ storage: memD, defaultKdfProfile: 'interactive' });
+    await coreD.register({ username: 'vd_owner', password: pwA });
+    await coreD.persistPolicies({ username: 'vd_owner', password: pwA }, [
+      { id: 'vd-deny', effect: 'deny', permissions: ['vault:write'], resources: ['secret:s1'] },
+    ]);
+    const stateD = await memD.read();
+    const stateC = await mem.read();
+    await memD.write(stateC);
+    await coreD.setSecret('vc_owner', pwA, 's1', 'ok-after-switch');
+    assert.equal(await coreD.getSecret('vc_owner', pwA, 's1'), 'ok-after-switch');
+    await memD.write(stateD);
+    await assert.rejects(
+      () => coreD.setSecret('vd_owner', pwA, 's1', 'blocked'),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+  });
+
+  // 45. A3: issueDeviceChallenge() MUST NOT expose stable accountId or allow username enumeration
+  await check('a3-device-challenge-opaque-no-account-enumeration', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const pw = 'A3!Enum#2026Pass';
+    await core.register({ username: 'real_alice', password: pw });
+    await core.register({ username: 'real_bob', password: pw, role: 'member' });
+
+    const devPriv = randomBytes(32);
+    const devPub = bytesToBase64Url(ed25519.getPublicKey(devPriv));
+    await core.registerDevice('real_alice', pw, 'dev1', devPub);
+    await core.registerDevice('real_bob', pw, 'dev1', devPub);
+
+    const real1 = await core.issueDeviceChallenge('real_alice', 'dev1');
+    const real2 = await core.issueDeviceChallenge('real_alice', 'dev1');
+    const fake1 = await core.issueDeviceChallenge('ghost_user_xyz', 'dev1');
+    const fake2 = await core.issueDeviceChallenge('ghost_user_xyz', 'dev1');
+
+    // Public shape MUST NOT expose accountId and must be identical for real & unknown users
+    for (const ch of [real1, real2, fake1, fake2]) {
+      assert.equal('accountId' in ch, false, 'Public DeviceChallenge MUST NOT expose accountId');
+      assert.deepEqual(Object.keys(ch).sort(), ['challenge', 'challengeId', 'deviceId', 'expiresAt', 'issuedAt', 'vaultId']);
+    }
+    assert.notEqual(real1.challengeId, real2.challengeId, 'Real user challengeId must rotate per call');
+    assert.notEqual(fake1.challengeId, fake2.challengeId, 'Unknown user challengeId must rotate per call');
+
+    // Cross-user transfer MUST fail even with identical deviceId & public key
+    const msgAlice = canonicalDeviceProofMessage(real1.vaultId, real1.challengeId, real1.deviceId, real1.challenge, real1.expiresAt);
+    const proofAlice = {
+      challengeId: real1.challengeId,
+      deviceId: 'dev1',
+      challenge: real1.challenge,
+      expiresAt: real1.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(msgAlice, devPriv)),
+    };
+    await assert.rejects(
+      () => core.login({ username: 'real_bob', password: pw, deviceProof: proofAlice }),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+    // Original user succeeds once, replay fails
+    const loginOk = await core.login({ username: 'real_alice', password: pw, deviceProof: proofAlice });
+    assert.equal(loginOk.claims.deviceId, 'dev1');
+    await assert.rejects(
+      () => core.login({ username: 'real_alice', password: pw, deviceProof: proofAlice }),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+    );
+  });
+
+  // 46. B1: Reject empty scope arrays across all 7 ABAC policy fields
+  await check('b1-policy-engine-rejects-all-empty-scope-arrays', async () => {
+    const pe = new PolicyEngine();
+    const fields = ['roles', 'accountIds', 'usernames', 'permissions', 'resources', 'actions', 'deviceIds'];
+    for (const field of fields) {
+      assert.throws(
+        () => pe.addPolicy({ id: `empty-${field}`, effect: 'allow', [field]: [] }),
+        (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+        `Empty array in ${field} MUST be rejected`,
+      );
+    }
+    // Middle wildcard rejected, trailing wildcard accepted
+    assert.throws(
+      () => pe.addPolicy({ id: 'mid-star', effect: 'allow', resources: ['secret:*:prod'] }),
+      (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+    );
+    pe.addPolicy({ id: 'trail-star', effect: 'allow', resources: ['secret:pub_*'] });
+    pe.addPolicy({ id: 'full-star', effect: 'allow', actions: ['*'] });
+    assert.equal(pe.listPolicies().length, 2);
+
+    // Persisted policy with empty scope array MUST fail validation on read/verify
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const pw = 'B1!Owner#2026Pass';
+    await core.register({ username: 'b1_owner', password: pw });
+    await assert.rejects(
+      () => core.persistPolicies({ username: 'b1_owner', password: pw }, [{ id: 'bad-empty', effect: 'allow', roles: [] }]),
+      (err) => err instanceof HisnError && err.code === 'INVALID_INPUT',
+    );
+  });
+
+  // 47. B3: Enforce accounts:read / audit:read on read APIs and separate simulateTamper from HisnPlatform
+  await check('b3-api-read-authorization-and-sdk-surface-boundary', async () => {
+    const mem = new MemoryStorageAdapter();
+    const sdk = await Hisn.create({ storage: mem, security: { kdf: 'interactive' } });
+    assert.equal('simulateTamper' in sdk.audit, false, 'Production HisnPlatform.audit MUST NOT expose simulateTamper');
+
+    const ownerPw = 'B3!Owner#2026Pass';
+    const adminPw = 'B3!Admin#2026Pass';
+    const memberPw = 'B3!Member#2026Pass';
+    const viewerPw = 'B3!Viewer#2026Pass';
+
+    const ownerReg = await sdk.accounts.register({ username: 'b3_owner', password: ownerPw });
+    const adminReg = await sdk.accounts.register({
+      username: 'b3_admin',
+      password: adminPw,
+      role: 'admin',
+      authority: { username: 'b3_owner', password: ownerPw },
+    });
+    const memberReg = await sdk.accounts.register({ username: 'b3_member', password: memberPw, role: 'member' });
+    const viewerReg = await sdk.accounts.register({
+      username: 'b3_viewer',
+      password: viewerPw,
+      role: 'viewer',
+      authority: { username: 'b3_owner', password: ownerPw },
+    });
+
+    // Anonymous / member / viewer rejected on accounts.list, audit.list, audit.exportReport, permissions.listPolicies
+    for (const badToken of [undefined, '', memberReg.sessionToken, viewerReg.sessionToken]) {
+      await assert.rejects(() => sdk.accounts.list(badToken), (e) => e instanceof HisnError && e.code === 'FORBIDDEN');
+      await assert.rejects(() => sdk.audit.list(badToken), (e) => e instanceof HisnError && e.code === 'FORBIDDEN');
+      await assert.rejects(() => sdk.audit.exportReport(undefined, badToken), (e) => e instanceof HisnError && e.code === 'FORBIDDEN');
+      await assert.rejects(() => sdk.permissions.listPolicies(badToken), (e) => e instanceof HisnError && e.code === 'FORBIDDEN');
+    }
+
+    // Owner and Admin allowed
+    for (const okToken of [ownerReg.sessionToken, adminReg.sessionToken]) {
+      assert.equal((await sdk.accounts.list(okToken)).length, 4);
+      assert.ok((await sdk.audit.list(okToken)).length >= 4);
+      assert.ok(await sdk.audit.exportReport(undefined, okToken));
+      assert.ok(Array.isArray(await sdk.permissions.listPolicies(okToken)));
+    }
+
+    // Explicit ABAC deny blocks even admin from audit:read
+    await sdk.permissions.persistPolicies(
+      { username: 'b3_owner', password: ownerPw },
+      [{ id: 'deny-admin-audit', effect: 'deny', roles: ['admin'], permissions: ['audit:read'] }],
+    );
+    await assert.rejects(
+      () => sdk.audit.list(adminReg.sessionToken),
+      (e) => e instanceof HisnError && e.code === 'FORBIDDEN',
+    );
+    assert.ok((await sdk.audit.list(ownerReg.sessionToken)).length >= 4);
+
+    // Public secret-free health report contains no passwords or recovery keys
+    const healthJson = JSON.stringify(await sdk.integrity.healthReport());
+    assert.equal(healthJson.includes(ownerPw), false);
+    assert.equal(healthJson.includes(ownerReg.recoveryKey), false);
+  });
+
+  // 48. C1: MemoryChallengeStore enforces per-account, per-device, and global quotas without evicting unexpired entries
+  await check('c1-memory-challenge-store-quotas-and-isolation', async () => {
+    const store = new MemoryChallengeStore({ maxTotal: 6, maxPerAccount: 3, maxPerDevice: 2 });
+    const se = new SessionEngine(store);
+    const v = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const a1 = '11111111-1111-4111-8111-111111111111';
+    const a2 = '22222222-2222-4222-8222-222222222222';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // Account 1, Device 1 can hold maxPerDevice=2
+    const c1 = se.issueDeviceChallenge(v, a1, 'd1', 120, nowSec);
+    se.issueDeviceChallenge(v, a1, 'd1', 120, nowSec);
+    assert.throws(
+      () => se.issueDeviceChallenge(v, a1, 'd1', 120, nowSec),
+      (err) => err instanceof HisnError && err.code === 'CAPACITY_EXCEEDED',
+    );
+
+    // Account 1, Device 2 can hold 1 more (reaching maxPerAccount=3)
+    se.issueDeviceChallenge(v, a1, 'd2', 120, nowSec);
+    assert.throws(
+      () => se.issueDeviceChallenge(v, a1, 'd2', 120, nowSec),
+      (err) => err instanceof HisnError && err.code === 'CAPACITY_EXCEEDED',
+    );
+
+    // Account 2 is completely isolated from Account 1's exhausted quota!
+    const a2c1 = se.issueDeviceChallenge(v, a2, 'd1', 120, nowSec);
+    assert.ok(a2c1.challengeId);
+
+    // First challenge for Account 1 was NOT evicted
+    const d1 = computeDeviceChallengeDigest(v, c1.challengeId, a1, 'd1', c1.challenge, c1.expiresAt);
+    assert.ok(store.consumeIf(d1, nowSec, () => true), 'Unexpired challenge MUST NOT be evicted');
+
+    // After freeing 1 slot, Account 1 Device 1 can issue again
+    assert.ok(se.issueDeviceChallenge(v, a1, 'd1', 120, nowSec).challengeId);
+
+    // Expired entry is pruned before rejecting new entry
+    const expiredMeta = {
+      challengeId: '99999999-9999-4999-8999-999999999999',
+      vaultId: v,
+      accountId: a2,
+      deviceId: 'd9',
+      challenge: bytesToBase64Url(randomBytes(32)),
+      issuedAt: nowSec - 60,
+      expiresAt: nowSec - 1,
+    };
+    store.save('expired-digest-test', expiredMeta);
+    assert.equal(store.consumeIf('expired-digest-test', nowSec, () => true), null);
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);

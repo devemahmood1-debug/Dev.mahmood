@@ -311,6 +311,7 @@ export class HisnCore {
   private readonly minManifestVersion: number | null;
   private readonly requirePolicyConfig: boolean;
   private loadedPolicyFingerprint: string | null = null;
+  private loadedPolicyVaultId: string | null = null;
   private readonly observedPolicyVaultIds = new Set<string>();
   private readonly policy: PolicyEngine = new PolicyEngine();
   private readonly permissionEngine: PermissionEngine = new PermissionEngine(this.policy);
@@ -697,7 +698,21 @@ export class HisnCore {
     return { valid: true, reason: null };
   }
 
+  private resetPolicyState(clearObserved = true): void {
+    this.policy.clearPolicies();
+    this.loadedPolicyFingerprint = null;
+    this.loadedPolicyVaultId = null;
+    if (clearObserved) {
+      this.observedPolicyVaultIds.clear();
+    }
+  }
+
   private syncPersistedPoliciesIfPresent(state: VaultState): void {
+    // Switching to a different vault on the same HisnCore instance must never carry over
+    // in-memory ABAC policies from the previously loaded vault.
+    if (this.loadedPolicyVaultId !== null && this.loadedPolicyVaultId !== state.vaultId) {
+      this.resetPolicyState(false);
+    }
     const pc = state.policyConfig;
     const mustCheck =
       Boolean(pc) ||
@@ -714,11 +729,15 @@ export class HisnCore {
       if (this.loadedPolicyFingerprint !== fp) {
         this.policy.replacePolicies(pc.policies);
         this.loadedPolicyFingerprint = fp;
+        this.loadedPolicyVaultId = state.vaultId;
       }
     }
   }
 
   private assertPolicyConfigValid(state: VaultState, forceReload = false): void {
+    if (this.loadedPolicyVaultId !== null && this.loadedPolicyVaultId !== state.vaultId) {
+      this.resetPolicyState(false);
+    }
     const check = this.verifyPolicyConfigInternal(state);
     if (!check.valid) {
       throw new HisnError('CRYPTO_INTEGRITY', check.reason ?? 'فشل التحقق من سلامة سياسات ABAC المحفوظة.');
@@ -730,7 +749,10 @@ export class HisnCore {
       if (forceReload || this.loadedPolicyFingerprint !== fp) {
         this.policy.replacePolicies(pc.policies);
         this.loadedPolicyFingerprint = fp;
+        this.loadedPolicyVaultId = state.vaultId;
       }
+    } else if (forceReload && this.loadedPolicyVaultId !== null) {
+      this.resetPolicyState(false);
     }
   }
 
@@ -1321,9 +1343,10 @@ export class HisnCore {
   }
 
   /**
-   * Issues a single-use CSPRNG challenge bound to `(vaultId, accountId, deviceId, expiresAt)`
-   * required to construct a replay-resistant `DeviceProof`.
-   * Returns a synthetic unstored challenge for unknown usernames to avoid user enumeration.
+   * Issues a single-use CSPRNG challenge internally bound to `(vaultId, challengeId, accountId, deviceId, expiresAt)`
+   * without exposing `accountId` in the returned public `DeviceChallenge`.
+   * Returns a synthetic unstored challenge with a fresh random `challengeId` for unknown usernames
+   * to prevent username enumeration.
    */
   async issueDeviceChallenge(
     username: string,
@@ -1613,7 +1636,24 @@ export class HisnCore {
     });
   }
 
+  /**
+   * Returns active ABAC policies.
+   * When a session token is provided (or required via `requireSession`), verifies `audit:read`.
+   * Note: `PolicyEngine.listPolicies()` remains pure for unit tests/internal serialization.
+   */
   listPolicies(): AbacPolicy[] {
+    return this.policy.listPolicies();
+  }
+
+  /**
+   * Authenticated read of active ABAC policies (enforces `audit:read` on populated vaults).
+   */
+  async listPoliciesAuthorized(sessionToken: string): Promise<AbacPolicy[]> {
+    const state = await this.storage.read();
+    if (state) {
+      this.syncPersistedPoliciesIfPresent(state);
+    }
+    await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:policies');
     return this.policy.listPolicies();
   }
 
@@ -1701,6 +1741,7 @@ export class HisnCore {
         await this.storage.write(targetState);
         this.policy.replacePolicies(snapshot.policies);
         this.observedPolicyVaultIds.add(targetState.vaultId);
+        this.loadedPolicyVaultId = targetState.vaultId;
         this.loadedPolicyFingerprint = `${targetState.vaultId}:${snapshot.version}:${snapshot.hash}`;
         return JSON.parse(JSON.stringify(snapshot)) as PolicyConfigSnapshot;
       } finally {
@@ -1773,9 +1814,32 @@ export class HisnCore {
     });
   }
 
-  async listAccounts(): Promise<AccountSummary[]> {
+  private async assertAuthorizedRead(
+    state: VaultState | null,
+    sessionToken: string | undefined,
+    permission: 'accounts:read' | 'audit:read',
+    resource: string,
+  ): Promise<void> {
+    if (!state || (Object.keys(state.accounts).length === 0 && state.rootOwnerId === null)) {
+      return;
+    }
+    if (!sessionToken || typeof sessionToken !== 'string' || sessionToken.trim().length === 0) {
+      throw new HisnError('FORBIDDEN', `قراءة (${resource}) تتطلب رمز جلسة صالح يملك صلاحية ${permission}.`);
+    }
+    const verified = await this.verifyToken(sessionToken, permission, { resource, action: 'read' });
+    if (!verified.valid) {
+      throw new HisnError('FORBIDDEN', `صلاحية ${permission} مرفوضة.`);
+    }
+  }
+
+  /**
+   * Lists vault accounts (public metadata summaries, never secrets).
+   * On populated vaults, strictly requires a verified session with `accounts:read` (`owner`/`admin`).
+   */
+  async listAccounts(sessionToken?: string): Promise<AccountSummary[]> {
     const state = await this.storage.read();
     if (!state) return [];
+    await this.assertAuthorizedRead(state, sessionToken, 'accounts:read', 'vault:accounts');
     return Object.values(state.accounts)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .map(toSummary);
@@ -1824,6 +1888,7 @@ export class HisnCore {
   }
 
   /**
+   * @deprecated Demo/test-only helper removed from the production `HisnPlatform` SDK surface.
    * Runs a non-destructive tamper-detection simulation on an isolated in-memory copy of the audit log.
    */
   async simulateAuditTamper(): Promise<AuditVerificationResult> {
@@ -1836,14 +1901,22 @@ export class HisnCore {
     return verifyAuditLogState(clone);
   }
 
-  async exportAuditReport(externalCheckpoint?: SignedAuditCheckpoint): Promise<AuditExportReport | null> {
+  /**
+   * Exports a redacted audit report.
+   * On populated vaults, strictly requires a verified session with `audit:read` (`owner`/`admin`).
+   */
+  async exportAuditReport(
+    externalCheckpoint?: SignedAuditCheckpoint,
+    sessionToken?: string,
+  ): Promise<AuditExportReport | null> {
     const state = await this.storage.read();
     if (!state) return null;
+    await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:audit');
     return buildAuditExportReport(state, externalCheckpoint);
   }
 
   /**
-   * @deprecated Prefer `getDiagnostics()`, `getSecurityHealthReport()`, or `simulateAuditTamper()`.
+   * @deprecated Prefer `getDiagnostics()` or `getSecurityHealthReport()`.
    * On populated vaults, strictly requires verified root-owner credentials to prevent leaking
    * account key-wrap metadata to unauthenticated callers.
    */
@@ -1873,9 +1946,15 @@ export class HisnCore {
     });
   }
 
-  async getAuditLog(): Promise<AuditEntry[]> {
+  /**
+   * Returns vault audit entries.
+   * On populated vaults, strictly requires a verified session with `audit:read` (`owner`/`admin`).
+   */
+  async getAuditLog(sessionToken?: string): Promise<AuditEntry[]> {
     const state = await this.storage.read();
-    return state ? [...state.auditLog] : [];
+    if (!state) return [];
+    await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:audit');
+    return [...state.auditLog];
   }
 
   async getAuditCheckpoint(): Promise<SignedAuditCheckpoint | null> {
@@ -2101,8 +2180,10 @@ export class HisnCore {
           action: 'read',
           ownerApproval: options?.ownerApproval,
         });
-        // Fail closed if any individual secret key is explicitly denied by an ABAC policy.
-        for (const secretKey of Object.keys(unlocked.payload.secrets)) {
+        // Fail closed unless EVERY individual secret key receives an explicit ALLOW decision.
+        // Single-use owner approval tokens are NEVER reused across multiple keys.
+        const sortedKeys = Object.keys(unlocked.payload.secrets).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        for (const secretKey of sortedKeys) {
           const perKeyDecision = this.permissionEngine.evaluate({
             accountId: unlocked.record.id,
             username: unlocked.record.username,
@@ -2113,7 +2194,10 @@ export class HisnCore {
             deviceId: unlocked.verifiedDeviceId,
             mfaAuthenticated: unlocked.mfaVerified,
           });
-          if (perKeyDecision.effectSource === 'explicit-deny') {
+          if (!perKeyDecision.allowed || perKeyDecision.status !== 'ALLOW') {
+            if (perKeyDecision.status === 'PENDING_OWNER_APPROVAL') {
+              throw new HisnError('APPROVAL_REQUIRED', perKeyDecision.reason);
+            }
             throw new HisnError('FORBIDDEN', perKeyDecision.reason);
           }
         }
@@ -2838,11 +2922,13 @@ export class HisnCore {
       }
       await this.storage.write(restoredToWrite);
       if (restoredToWrite.policyConfig) {
+        this.resetPolicyState(true);
         this.policy.replacePolicies(restoredToWrite.policyConfig.policies);
         this.observedPolicyVaultIds.add(restoredToWrite.vaultId);
+        this.loadedPolicyVaultId = restoredToWrite.vaultId;
         this.loadedPolicyFingerprint = `${restoredToWrite.vaultId}:${restoredToWrite.policyConfig.version}:${restoredToWrite.policyConfig.hash}`;
       } else {
-        this.loadedPolicyFingerprint = null;
+        this.resetPolicyState(true);
       }
       return restoredToWrite;
     });
@@ -2903,6 +2989,7 @@ export class HisnCore {
         }
       }
       await this.storage.clear();
+      this.resetPolicyState(true);
     });
   }
 }

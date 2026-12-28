@@ -258,13 +258,22 @@ export interface SessionClaims {
     deviceId?: string;
 }
 export interface DeviceChallenge {
+    /** Fresh per-call opaque UUID v4 identifying this challenge (does not reveal accountId) */
+    challengeId: string;
     vaultId: string;
-    accountId: string;
     deviceId: string;
     /** 32-byte CSPRNG random challenge encoded as base64url */
     challenge: string;
     issuedAt: number;
     expiresAt: number;
+}
+/**
+ * Internal challenge record stored inside `ChallengeStore`.
+ * Retains the authoritative `accountId` binding strictly inside the store
+ * so public `DeviceChallenge` responses never leak stable account identifiers.
+ */
+export interface StoredDeviceChallenge extends DeviceChallenge {
+    accountId: string;
 }
 export interface OwnerApprovalToken {
     schema: 'hisn-approval/v1';

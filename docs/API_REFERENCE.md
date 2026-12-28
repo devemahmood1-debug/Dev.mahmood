@@ -27,8 +27,11 @@
   - `VaultIntegrityResult` exposes `anchored`, `latestCheckpointIndex`, `unanchoredTailCount`, and `warnings` (matching `health.audit` fields).
   - `validateAccountPrivatePayloadSchema(raw, expected)` — validates decrypted payload fields, secret key lengths, TOTP format, and secret/device/note bounds.
 
-## Testing Helpers (Do Not Use in Production)
+## API Authorization Classification
 
-`HisnCore.simulateAuditTamper()` and `HisnPlatform.audit.simulateTamper()` remain exported strictly for demo UI and selftest backwards compatibility.
+- **Intentionally public (secret-free metadata):** `isInitialized()`, `getVaultSummary()`, `getDiagnostics()`, `getSecurityHealthReport()`, `getAuditCheckpoint()`, `verifyAuditLog()`, `verifyVaultIntegrity()`, `issueDeviceChallenge()` (opaque `challengeId`, no `accountId`).
+- **Authenticated (`accounts:read` / `audit:read` on populated vaults):** `listAccounts(sessionToken)`, `getAuditLog(sessionToken)`, `exportAuditReport(externalCheckpoint?, sessionToken)`, `listPoliciesAuthorized(sessionToken)` / `sdk.permissions.listPolicies(sessionToken)`.
+- **Root-owner authenticated:** `getStateSnapshot(ownerAuth)`, `persistPolicies(ownerAuth, policies?)`, `wipeVault(ownerAuth)`, `setRole()`, `endorseAccount()`, `issueOwnerApproval()`.
+- **Deprecated / Demo-only (not on `HisnPlatform`):** `HisnCore.simulateAuditTamper()`. (`HisnPlatform.audit.simulateTamper()` was removed.)
 
 For migration details and full compatibility matrix, see `docs/MIGRATION_GUIDE.md` and `docs/PLATFORM_COMPATIBILITY.md`.

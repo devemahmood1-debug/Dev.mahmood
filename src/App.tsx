@@ -133,12 +133,22 @@ export default function App() {
       } catch {
         anchorError = true;
       }
-      const [summary, list, logs, checkpoint, verify] = await Promise.all([
+      const [summary, checkpoint, verify] = await Promise.all([
         core.getVaultSummary(),
-        core.listAccounts(),
-        core.getAuditLog(),
         core.getAuditCheckpoint(),
         core.verifyAuditLog(loadedAnchor?.externalCheckpoint ?? anchors?.externalCheckpoint),
+      ]);
+      const [list, logs] = await Promise.all([
+        summary.accountCount === 0
+          ? Promise.resolve([])
+          : activeToken
+            ? core.listAccounts(activeToken).catch(() => [])
+            : Promise.resolve([]),
+        summary.accountCount === 0
+          ? Promise.resolve([])
+          : activeToken
+            ? core.getAuditLog(activeToken).catch(() => [])
+            : Promise.resolve([]),
       ]);
       setVaultId(summary.vaultId);
       setKdfProfile(summary.defaultKdfProfile);
@@ -180,7 +190,7 @@ export default function App() {
       setTrustAnchorStatus('anchor-verification-failed');
       setInitError(msg);
     }
-  }, [core, anchors?.externalCheckpoint, persistExternalAnchorUpdate]);
+  }, [core, activeToken, anchors?.externalCheckpoint, persistExternalAnchorUpdate]);
 
   useEffect(() => {
     setLoading(true);
@@ -385,6 +395,7 @@ export default function App() {
               {tab === 'audit' && (
                 <AuditView
                   core={core}
+                  activeToken={activeToken}
                   entries={auditEntries}
                   auditCheck={auditCheck}
                   onVerified={setAuditCheck}

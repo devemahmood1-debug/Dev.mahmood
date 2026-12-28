@@ -1008,9 +1008,10 @@ export async function runSecuritySelfTests() {
         ]) {
             assert(!serializedHealth.includes(forbidden), `تسرّب حقل سري في تقرير الصحة: ${forbidden}`);
         }
-        const sim = await hisn.audit.simulateTamper();
+        assert(!('simulateTamper' in hisn.audit), 'يجب ألا تُصدَّر simulateTamper على سطح HisnPlatform الإنتاجي!');
+        const sim = await new HisnCore({ storage: mem, defaultKdfProfile: 'interactive' }).simulateAuditTamper();
         assert(!sim.valid, 'فشلت محاكاة كشف التلاعب المعزولة!');
-        const exported = await hisn.audit.exportReport();
+        const exported = await hisn.audit.exportReport(undefined, reg.sessionToken);
         assert(exported !== null && exported.verification.valid, 'فشل تصدير تقرير التدقيق!');
         return 'تطابقت التهيئة المتزامنة ونجحت واجهة Hisn.create() دون أي تسريب أسرار.';
     }));
@@ -1094,7 +1095,7 @@ export async function runSecuritySelfTests() {
         assert(legacyRejected, 'قبل النظام إثبات جهاز قديم يعتمد على طابع الزمن وحده دون تحدي!');
         // Wrong private key signature on a real challenge MUST be rejected
         const chWrong = await c.issueDeviceChallenge('omar', 'laptop-01');
-        const msgWrong = canonicalDeviceProofMessage(chWrong.vaultId, chWrong.accountId, chWrong.deviceId, chWrong.challenge, chWrong.expiresAt);
+        const msgWrong = canonicalDeviceProofMessage(chWrong.vaultId, chWrong.challengeId, chWrong.deviceId, chWrong.challenge, chWrong.expiresAt);
         const forgedSig = ed25519.sign(msgWrong, otherPriv);
         let forgedDevRejected = false;
         try {
@@ -1102,6 +1103,7 @@ export async function runSecuritySelfTests() {
                 username: 'omar',
                 password: pw,
                 deviceProof: {
+                    challengeId: chWrong.challengeId,
                     deviceId: 'laptop-01',
                     challenge: chWrong.challenge,
                     expiresAt: chWrong.expiresAt,
@@ -1115,8 +1117,9 @@ export async function runSecuritySelfTests() {
         assert(forgedDevRejected, 'قبل النظام توقيع جهاز بمفتاح غير مسجّل!');
         // Valid Ed25519 proof succeeds ONCE and binds claims.deviceId
         const ch1 = await c.issueDeviceChallenge('omar', 'laptop-01');
-        const msg1 = canonicalDeviceProofMessage(ch1.vaultId, ch1.accountId, ch1.deviceId, ch1.challenge, ch1.expiresAt);
+        const msg1 = canonicalDeviceProofMessage(ch1.vaultId, ch1.challengeId, ch1.deviceId, ch1.challenge, ch1.expiresAt);
         const proof1 = {
+            challengeId: ch1.challengeId,
             deviceId: 'laptop-01',
             challenge: ch1.challenge,
             expiresAt: ch1.expiresAt,
@@ -1137,8 +1140,9 @@ export async function runSecuritySelfTests() {
         assert(replayRejected, 'نجحت إعادة استخدام DeviceProof نفسه (Replay Attack)!');
         // Fresh challenge for setSecret succeeds
         const ch2 = await c.issueDeviceChallenge('omar', 'laptop-01');
-        const msg2 = canonicalDeviceProofMessage(ch2.vaultId, ch2.accountId, ch2.deviceId, ch2.challenge, ch2.expiresAt);
+        const msg2 = canonicalDeviceProofMessage(ch2.vaultId, ch2.challengeId, ch2.deviceId, ch2.challenge, ch2.expiresAt);
         const proof2 = {
+            challengeId: ch2.challengeId,
             deviceId: 'laptop-01',
             challenge: ch2.challenge,
             expiresAt: ch2.expiresAt,
@@ -1490,11 +1494,12 @@ export async function runSecuritySelfTests() {
         const devPub = ed25519.getPublicKey(devPriv);
         await c.registerDevice('rot_u', pw, 'phone-01', bytesToBase64Url(devPub));
         const ch = await c.issueDeviceChallenge('rot_u', 'phone-01');
-        const msg = canonicalDeviceProofMessage(ch.vaultId, ch.accountId, ch.deviceId, ch.challenge, ch.expiresAt);
+        const msg = canonicalDeviceProofMessage(ch.vaultId, ch.challengeId, ch.deviceId, ch.challenge, ch.expiresAt);
         const devLogin = await c.login({
             username: 'rot_u',
             password: pw,
             deviceProof: {
+                challengeId: ch.challengeId,
                 deviceId: 'phone-01',
                 challenge: ch.challenge,
                 expiresAt: ch.expiresAt,
