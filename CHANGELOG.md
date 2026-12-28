@@ -12,6 +12,7 @@ This project follows [Semantic Versioning](https://semver.org/) (note: in `0.x.y
 ### Security Hardening
 - Prevented policy bootstrap injection into initialized vaults, including legacy vaults without a signed `policyConfig`.
 - Made policy bootstrap atomic with vault initialization under the storage lock, preventing concurrent initializers from injecting unpersisted ABAC rules into an already-created vault.
+- Bound the default Vite development server to loopback (`127.0.0.1`); retained `dev:studio` as the explicit network-reachable preview mode.
 - Added adversarial regression coverage for fresh-vault bootstrap, existing-vault rejection, SDK bootstrap rejection, and authenticated policy inspection.
 
 ## [0.4.0] - 2026-12-26
