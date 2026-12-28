@@ -116,8 +116,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      # NOTE (Release hardening): Pin all `uses:` actions above to full 40-char commit SHAs
-      # before tagging 1.0.0 (not generated offline to avoid unverified hashes).
+      # All third-party actions are pinned to verified full commit SHAs.
+      # The CI pin-verifier scans every workflow to prevent mutable refs from returning.
       # If GitHub Dependency Graph is not enabled on the repository, enable it under
       # Settings -> Code security -> Dependency graph rather than ignoring this check.
       - name: Dependency Review
