@@ -1569,6 +1569,94 @@ try {
     assert.equal(await coreA.getSecret('boot_vault_b', ownerPassword, 'cross-vault'), 'must-be-allowed');
   });
 
+  // 25b. Session verification and protected reads serialize with backup-based vault replacement.
+  await check('session-verification-and-authorized-reads-serialize-with-vault-replacement', async () => {
+    const backing = new MemoryStorageAdapter();
+    let holdNextRead = false;
+    let readEnteredResolve;
+    let releaseReadResolve;
+    let markNextLockAsImport = false;
+    let importLockAcquiredResolve;
+    const readEntered = new Promise((resolve) => { readEnteredResolve = resolve; });
+    const blockedRead = new Promise((resolve) => { releaseReadResolve = resolve; });
+    const importLockAcquired = new Promise((resolve) => { importLockAcquiredResolve = resolve; });
+
+    const gatedStorage = {
+      read: async () => {
+        const snapshot = await backing.read();
+        if (holdNextRead) {
+          holdNextRead = false;
+          readEnteredResolve();
+          await blockedRead;
+        }
+        return snapshot;
+      },
+      write: (state) => backing.write(state),
+      clear: () => backing.clear(),
+      withLock: (fn) => backing.withLock(async () => {
+        if (markNextLockAsImport) {
+          markNextLockAsImport = false;
+          importLockAcquiredResolve();
+        }
+        return fn();
+      }),
+    };
+
+    const ownerAPassword = 'VaultA!Owner#Race2026';
+    const ownerBPassword = 'VaultB!Owner#Race2026';
+    const backupPassphrase = 'VaultB!Backup#Phrase2026';
+    const coreA = new HisnCore({ storage: gatedStorage, defaultKdfProfile: 'interactive' });
+    await coreA.register({ username: 'vault_a_owner', password: ownerAPassword });
+    await coreA.register({ username: 'vault_a_only', password: 'VaultA!Member#Race2026', role: 'member' });
+
+    const storageB = new MemoryStorageAdapter();
+    const coreB = new HisnCore({ storage: storageB, defaultKdfProfile: 'interactive' });
+    const registrationB = await coreB.register({ username: 'vault_b_owner', password: ownerBPassword });
+    await coreB.register({ username: 'vault_b_only', password: 'VaultB!Member#Race2026', role: 'member' });
+    const backupB = await coreB.exportBackup(
+      backupPassphrase,
+      'interactive',
+      { username: 'vault_b_owner', password: ownerBPassword },
+    );
+
+    // Pause the authorized read after it snapshots Vault A but before it checks the supplied Vault B token.
+    holdNextRead = true;
+    const pendingRead = coreA.listAccounts(registrationB.sessionToken);
+    await readEntered;
+
+    // In a race-prone implementation, importBackup could acquire the storage lock and replace A with B here.
+    markNextLockAsImport = true;
+    const pendingImport = coreA.importBackup(
+      backupB,
+      backupPassphrase,
+      { username: 'vault_a_owner', password: ownerAPassword },
+    );
+    const importAcquiredBeforeReadFinished = await Promise.race([
+      importLockAcquired.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 40)),
+    ]);
+    assert.equal(
+      importAcquiredBeforeReadFinished,
+      false,
+      'Vault replacement must wait for the in-flight authorized read transaction.',
+    );
+
+    releaseReadResolve();
+    await assert.rejects(
+      () => pendingRead,
+      (err) => err instanceof HisnError && err.code === 'TOKEN_INVALID',
+      'A Vault B token must never authorize data snapshotted from Vault A.',
+    );
+    await pendingImport;
+
+    // Once replacement commits, the same B token sees only B's account set.
+    const accountsB = await coreA.listAccounts(registrationB.sessionToken);
+    const usernamesB = accountsB.map((account) => account.username);
+    assert.ok(usernamesB.includes('vault_b_owner'));
+    assert.ok(usernamesB.includes('vault_b_only'));
+    assert.equal(usernamesB.includes('vault_a_only'), false);
+  });
+
   // 26. Backup externalCheckpoint, rootPin & minManifestVersion rollback protection
   await check('backup-external-checkpoint-rollback-protection', async () => {
     const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
