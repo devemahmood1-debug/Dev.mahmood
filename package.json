@@ -50,7 +50,10 @@
     "cli.ts",
     "README.md",
     "SECURITY.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md",
+    "docs/MIGRATION_GUIDE.md",
+    "docs/API_AND_MIGRATION.md"
   ],
   "scripts": {
     "dev": "vite --port=3000 --host=127.0.0.1",
@@ -71,7 +74,8 @@
     "verify:dist-parity": "node scripts/verify-dist-parity.mjs",
     "verify:supply-chain": "node scripts/verify-supply-chain.mjs",
     "test": "npm run build:lib && npm run test:selftest && npm run test:vectors && npm run test:integration && npm run test:adversarial && npm run test:fuzz",
-    "hisn": "tsx cli.ts"
+    "hisn": "tsx cli.ts",
+    "verify:package-content": "node scripts/verify-package-content.mjs"
   },
   "dependencies": {
     "@noble/ciphers": "^2.5.0",
