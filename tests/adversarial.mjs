@@ -1400,10 +1400,21 @@ try {
     const sdkStorage = new MemoryStorageAdapter();
     const sdk = await Hisn.create({ storage: sdkStorage, policies: [stagedPolicy] });
     await sdk.accounts.register({ username: 'sdk_boot_owner', password: ownerPassword });
+    // Bootstrap policies are staged in memory until the new root owner signs and persists them.
+    const sdkSnapshot = await sdk.permissions.persistPolicies({ username: 'sdk_boot_owner', password: ownerPassword });
+    assert.equal(sdkSnapshot.policies[0].id, stagedPolicy.id);
     const sdkLogin = await sdk.sessions.login({ username: 'sdk_boot_owner', password: ownerPassword });
     const sdkPolicies = await sdk.permissions.listPolicies(sdkLogin.sessionToken);
     assert.equal(sdkPolicies.length, 1);
     assert.equal(sdkPolicies[0].id, stagedPolicy.id);
+
+    // A fresh core instance must reload the owner-signed policy snapshot from storage.
+    const reopenedSdkCore = new HisnCore({ storage: sdkStorage, defaultKdfProfile: 'interactive' });
+    await reopenedSdkCore.init();
+    const reopenedSdkLogin = await reopenedSdkCore.login({ username: 'sdk_boot_owner', password: ownerPassword });
+    const reloadedPolicies = await reopenedSdkCore.listPolicies(reopenedSdkLogin.sessionToken);
+    assert.equal(reloadedPolicies.length, 1);
+    assert.equal(reloadedPolicies[0].id, stagedPolicy.id);
 
     // Concurrent initialization on one adapter must never let a second policy set attach to an existing vault.
     const raceStorage = new MemoryStorageAdapter();
