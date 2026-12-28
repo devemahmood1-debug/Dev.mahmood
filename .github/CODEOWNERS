@@ -23,6 +23,7 @@
 
 # Supply-chain policy, package metadata, and exact secret-scan exceptions
 /scripts/verify-workflow-pinning.mjs  @devemahmood1-debug
+/scripts/verify-package-content.mjs @devemahmood1-debug
 /.gitleaksignore                      @devemahmood1-debug
 /docs/GITLEAKS_ALLOWLIST.md           @devemahmood1-debug
 /package.json                         @devemahmood1-debug
