@@ -312,6 +312,7 @@ export class HisnCore {
   private readonly requirePolicyConfig: boolean;
   private loadedPolicyFingerprint: string | null = null;
   private loadedPolicyVaultId: string | null = null;
+  private activePolicyVaultId: string | null = null;
   private readonly observedPolicyVaultIds = new Set<string>();
   private readonly policy: PolicyEngine = new PolicyEngine();
   private readonly permissionEngine: PermissionEngine = new PermissionEngine(this.policy);
@@ -373,15 +374,33 @@ export class HisnCore {
     return state;
   }
 
-  async init(options?: { kdfProfile?: KdfProfileId; cipherSuite?: CipherSuiteId }): Promise<VaultState> {
+  async init(options?: {
+    kdfProfile?: KdfProfileId;
+    cipherSuite?: CipherSuiteId;
+    policies?: readonly AbacPolicy[];
+  }): Promise<VaultState> {
     return this.storage.withLock(async () => {
       const existing = await this.storage.read();
       if (existing) {
+        if (options?.policies && options.policies.length > 0) {
+          throw new HisnError(
+            'FORBIDDEN',
+            'سياسات التهيئة مسموحة فقط عند إنشاء خزنة جديدة؛ لتعديل سياسات خزنة موجودة استخدم persistPolicies() بمصادقة المالك الجذري.',
+          );
+        }
         this.assertPolicyConfigValid(existing, true);
         return existing;
       }
+
+      // Validate the complete bootstrap set in an isolated engine before writing any vault state.
+      const stagedPolicies = new PolicyEngine();
+      for (const policy of options?.policies ?? []) {
+        stagedPolicies.addPolicy(policy);
+      }
       const state = this.createInitialState(options);
       await this.storage.write(state);
+      this.observePolicyVault(state);
+      this.policy.replacePolicies(stagedPolicies.listPolicies());
       return state;
     });
   }
@@ -393,6 +412,7 @@ export class HisnCore {
       return existing;
     }
     const state = this.createInitialState();
+    this.observePolicyVault(state);
     await this.storage.write(state);
     return state;
   }
@@ -704,12 +724,22 @@ export class HisnCore {
     this.loadedPolicyVaultId = null;
     if (clearObserved) {
       this.observedPolicyVaultIds.clear();
+      this.activePolicyVaultId = null;
     }
   }
 
+  private observePolicyVault(state: VaultState): void {
+    // Track even vaults without policyConfig: bootstrap-only in-memory policies must
+    // never bleed into a different vault that happens to have no persisted policy snapshot.
+    if (this.activePolicyVaultId !== null && this.activePolicyVaultId !== state.vaultId) {
+      this.resetPolicyState(false);
+    }
+    this.activePolicyVaultId = state.vaultId;
+  }
+
   private syncPersistedPoliciesIfPresent(state: VaultState): void {
-    // Switching to a different vault on the same HisnCore instance must never carry over
-    // in-memory ABAC policies from the previously loaded vault.
+    this.observePolicyVault(state);
+    // Switching to a different persisted policy snapshot must never carry over its rules.
     if (this.loadedPolicyVaultId !== null && this.loadedPolicyVaultId !== state.vaultId) {
       this.resetPolicyState(false);
     }
@@ -735,6 +765,7 @@ export class HisnCore {
   }
 
   private assertPolicyConfigValid(state: VaultState, forceReload = false): void {
+    this.observePolicyVault(state);
     if (this.loadedPolicyVaultId !== null && this.loadedPolicyVaultId !== state.vaultId) {
       this.resetPolicyState(false);
     }
@@ -1637,12 +1668,11 @@ export class HisnCore {
   }
 
   /**
-   * Returns active ABAC policies.
-   * When a session token is provided (or required via `requireSession`), verifies `audit:read`.
-   * Note: `PolicyEngine.listPolicies()` remains pure for unit tests/internal serialization.
+   * Returns active ABAC policies only to a caller with a verified session and `audit:read`.
+   * Policy definitions can contain account identifiers, device identifiers, and resource metadata.
    */
-  listPolicies(): AbacPolicy[] {
-    return this.policy.listPolicies();
+  async listPolicies(sessionToken: string): Promise<AbacPolicy[]> {
+    return this.listPoliciesAuthorized(sessionToken);
   }
 
   /**
@@ -1650,35 +1680,12 @@ export class HisnCore {
    */
   async listPoliciesAuthorized(sessionToken: string): Promise<AbacPolicy[]> {
     const state = await this.storage.read();
-    if (state) {
-      this.syncPersistedPoliciesIfPresent(state);
+    if (!state || (Object.keys(state.accounts).length === 0 && state.rootOwnerId === null)) {
+      throw new HisnError('FORBIDDEN', 'قراءة سياسات ABAC تتطلب خزنة مهيّأة وجلسة موثقة تملك audit:read.');
     }
+    this.syncPersistedPoliciesIfPresent(state);
     await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:policies');
     return this.policy.listPolicies();
-  }
-
-  /**
-   * Stages an ABAC policy ONLY before a signed `policyConfig` has been persisted.
-   * Once a signed `policyConfig` exists, mutations require root-owner-authenticated `persistPolicies()`.
-   */
-  addPolicy(policy: AbacPolicy): void {
-    if (this.loadedPolicyFingerprint !== null) {
-      throw new HisnError(
-        'FORBIDDEN',
-        'لا يمكن تعديل سياسات ABAC النشطة دون مصادقة المالك الجذري عبر persistPolicies().',
-      );
-    }
-    this.policy.addPolicy(policy);
-  }
-
-  removePolicy(policyId: string): boolean {
-    if (this.loadedPolicyFingerprint !== null) {
-      throw new HisnError(
-        'FORBIDDEN',
-        'لا يمكن حذف سياسات ABAC النشطة دون مصادقة المالك الجذري عبر persistPolicies().',
-      );
-    }
-    return this.policy.removePolicy(policyId);
   }
 
   /**
@@ -2921,8 +2928,9 @@ export class HisnCore {
         zeroize(salt, plaintext, derived.aesSivKey, derived.xchachaKey, derived.authVerifier);
       }
       await this.storage.write(restoredToWrite);
+      this.resetPolicyState(true);
+      this.activePolicyVaultId = restoredToWrite.vaultId;
       if (restoredToWrite.policyConfig) {
-        this.resetPolicyState(true);
         this.policy.replacePolicies(restoredToWrite.policyConfig.policies);
         this.observedPolicyVaultIds.add(restoredToWrite.vaultId);
         this.loadedPolicyVaultId = restoredToWrite.vaultId;

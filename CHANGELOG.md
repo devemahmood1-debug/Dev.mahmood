@@ -3,6 +3,18 @@
 All notable changes to `hisn-auth` are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/) (note: in `0.x.y`, breaking API changes increment the minor version `y`).
 
+## [Unreleased]
+
+### Breaking Security Changes
+- Removed standalone `HisnCore.addPolicy()` / `removePolicy()` mutators. Initial ABAC policies must be supplied to `HisnCore.init({ policies })`, which validates and applies them atomically with creation of an empty vault. Existing and legacy vaults must use root-owner-authenticated `persistPolicies()`.
+- `HisnCore.listPolicies(sessionToken)` now requires a verified session with `audit:read`; unauthenticated policy introspection is removed.
+
+### Security Hardening
+- Prevented policy bootstrap injection into initialized vaults, including legacy vaults without a signed `policyConfig`.
+- Made policy bootstrap atomic with vault initialization under the storage lock, preventing concurrent initializers from injecting unpersisted ABAC rules into an already-created vault.
+- Bound the default Vite development server to loopback (`127.0.0.1`); retained `dev:studio` as the explicit network-reachable preview mode.
+- Added adversarial regression coverage for fresh-vault bootstrap, existing-vault rejection, SDK bootstrap rejection, and authenticated policy inspection.
+
 ## [0.4.0] - 2026-12-26
 
 ### Breaking Security Changes
