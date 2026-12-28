@@ -6,12 +6,12 @@ This project follows [Semantic Versioning](https://semver.org/) (note: in `0.x.y
 ## [Unreleased]
 
 ### Breaking Security Changes
-- `HisnCore.addPolicy()` / `removePolicy()` are now asynchronous and can stage policies only while the backing vault storage is empty. Existing and legacy vaults must use root-owner-authenticated `persistPolicies()`.
+- Removed standalone `HisnCore.addPolicy()` / `removePolicy()` mutators. Initial ABAC policies must be supplied to `HisnCore.init({ policies })`, which validates and applies them atomically with creation of an empty vault. Existing and legacy vaults must use root-owner-authenticated `persistPolicies()`.
 - `HisnCore.listPolicies(sessionToken)` now requires a verified session with `audit:read`; unauthenticated policy introspection is removed.
 
 ### Security Hardening
 - Prevented policy bootstrap injection into initialized vaults, including legacy vaults without a signed `policyConfig`.
-- Serialized policy staging with the storage lock to avoid races with vault initialization.
+- Made policy bootstrap atomic with vault initialization under the storage lock, preventing concurrent initializers from injecting unpersisted ABAC rules into an already-created vault.
 - Added adversarial regression coverage for fresh-vault bootstrap, existing-vault rejection, SDK bootstrap rejection, and authenticated policy inspection.
 
 ## [0.4.0] - 2026-12-26
