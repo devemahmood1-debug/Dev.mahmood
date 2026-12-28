@@ -72,6 +72,12 @@ const hisn = await Hisn.create({
 
 ## 4. Migration Guide (`0.3.0` → `0.4.0`)
 
+### Upcoming security API changes (next minor release)
+- `HisnCore.addPolicy(policy)` and `removePolicy(policyId)` are asynchronous and are permitted only while the backing storage is empty. Await these calls.
+- Bootstrap policies may be supplied through `Hisn.create({ policies })` only for a new vault. Passing bootstrap policies when storage already contains a vault is rejected, including legacy vaults without a signed `policyConfig`.
+- To change policies on an existing vault, use `await hisn.permissions.persistPolicies(ownerAuth, policies)` (or `core.persistPolicies(ownerAuth, policies)`). This path authenticates the root owner and signs the policy snapshot.
+- `HisnCore.listPolicies(sessionToken)` is asynchronous and requires a verified session with `audit:read`. Replace unauthenticated `core.listPolicies()` calls with `await core.listPolicies(sessionToken)`.
+
 - **Default `MemoryChallengeStore` / `Hisn` / `HisnCore` / CLI callers:** No breaking changes required.
 - **Custom `ChallengeStore` implementers (Breaking Change):**
   1. Replace `consume(digest, nowSec)` (and optional `peek(digest, nowSec)`) with `consumeIf(digest, nowSec, predicate)`.
