@@ -35,3 +35,4 @@
 /.github/CODEOWNERS                   @devemahmood1-debug
 /README.md                           @devemahmood1-debug
 /CHANGELOG.md                        @devemahmood1-debug
+/src/core/types.ts                  @devemahmood1-debug

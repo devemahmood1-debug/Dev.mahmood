@@ -237,8 +237,14 @@ export interface VaultState {
   usedApprovalIds?: Record<string, number>;
   /** Single-use consumed device proof challenge digests -> expiry epoch seconds (optional for backwards compat) */
   usedDeviceChallenges?: Record<string, number>;
-  /** Optional persisted ABAC policy configuration with canonical SHA-512 hash and optional root-owner hybrid signatures */
+  /** Optional persisted ABAC policy configuration with canonical SHA-512 hash and root-owner hybrid signatures */
   policyConfig?: PolicyConfigSnapshot | null;
+  /**
+   * Unsigned, hash-checked bootstrap policy payload permitted only on a pristine vault
+   * before the first root owner is registered. It is converted to policyConfig atomically
+   * with first-owner registration and must never coexist with accounts or a signed snapshot.
+   */
+  policyBootstrap?: PendingPolicyBootstrap | null;
   auditLog: AuditEntry[];
 }
 
@@ -279,6 +285,17 @@ export interface PolicyConfigSnapshot {
   signerId: string;
   ed25519Sig: string;
   mlDsa87Sig: string;
+}
+
+/**
+ * Pre-owner policy configuration for a newly initialized vault.
+ * The hash detects accidental/canonical corruption, not malicious storage rewriting;
+ * the root owner signs this exact policy set during first-account registration.
+ */
+export interface PendingPolicyBootstrap {
+  v: 1;
+  hash: string; // base64url SHA-512 of canonical sorted policies
+  policies: AbacPolicy[];
 }
 
 export interface AccountSummary {

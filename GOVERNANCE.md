@@ -25,7 +25,7 @@ Repository maintainers/admins should enable the following settings on `main` (tr
 The CODEOWNERS file now covers the core engine, authorization, authentication, cryptography, audit and validation layers; adversarial/fuzz/vector/integration tests; supply-chain workflows and scripts; package/lock metadata; and the Gitleaks allowlist. The repository currently lists one owner. Add at least one independent maintainer/reviewer before enforcing Code Owner review: GitHub does not count a PR author's self-approval as an independent approval.
 
 - Require pull requests before merging (no direct pushes to `main`).
-- Require review from **Code Owners** (`.github/CODEOWNERS` currently has 29 patterns covering the core engine, cryptography, authentication, authorization, integrity, storage, audit, validation, security tests, CI/release workflows, supply-chain and package-content verification scripts, package/lock metadata, README and changelog, security documentation, and the exact Gitleaks allowlist).
+- Require review from **Code Owners** (`.github/CODEOWNERS` currently has 30 patterns covering the core engine, public types/schema, cryptography, authentication, authorization, integrity, storage, audit, validation, security tests, CI/release workflows, supply-chain and package-content verification scripts, package/lock metadata, README and changelog, security documentation, and the exact Gitleaks allowlist).
 - Require passing CI status checks across **Ubuntu, Windows, and macOS × Node.js 22, 24, and 26** plus `Dependency Review` and `CodeQL`.
 - Require signed commits and signed annotated release tags (`RELEASE_ALLOWED_SIGNERS` configured in GitHub Secrets/Variables; `release.yml` fails closed without it).
 - Block force pushes and branch deletions on `main`.

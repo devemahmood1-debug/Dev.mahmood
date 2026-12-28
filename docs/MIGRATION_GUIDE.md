@@ -7,9 +7,11 @@ This release preserves the existing `hisn-vault/v3` storage schema and cryptogra
 ### 1. Atomic ABAC policy bootstrap
 
 - Standalone `HisnCore.addPolicy()` and `HisnCore.removePolicy()` methods have been removed.
-- For a new vault, pass the initial policy set to `await core.init({ policies })`. Policy validation and empty-storage verification run atomically with vault creation under the storage lock. The first root-owner `register()` then signs and writes the policy snapshot, account, and a signed `POLICY_CONFIG_UPDATED` audit event in the same locked storage transaction. No separate `persistPolicies()` call is required for initial bootstrap policies.
+- For a new vault, pass the initial policy set to `await core.init({ policies })`. The library persists a hash-checked `policyBootstrap` descriptor only on a pristine v3 vault; every core instance reopening the same storage loads that exact descriptor. The first root-owner `register()` converts it to a hybrid-signed `policyConfig`, writes the account and signed `POLICY_CONFIG_UPDATED` audit event in the same locked transaction, and removes the pending descriptor. No separate `persistPolicies()` call is required for initial bootstrap policies.
 - `Hisn.create({ policies })` remains supported only when backing storage is empty. It rejects non-empty storage, including legacy vaults without a signed `policyConfig`. The SDK automatically persists and signs those policies during first root-owner registration before returning the registration session.
 - For an existing vault, add, replace, or remove policies only through `await core.persistPolicies(ownerAuth, policies)` or `await hisn.permissions.persistPolicies(ownerAuth, policies)`. This path authenticates the root owner and signs the policy snapshot.
+- An explicit policy list passed when reopening a vault with a pending descriptor must match its canonical SHA-512 hash; a different list is rejected.
+- The pending descriptor is an operational consistency marker, not a cryptographic trust anchor before the first root owner exists. An attacker who can rewrite a pristine, not-yet-rooted vault can replace both the list and its hash. Pin the root-owner fingerprint externally after initial enrollment; this limitation is part of the trust-on-first-use boundary.
 - Do not use bootstrap policies to repair or override an existing vault.
 
 ### 2. Authenticated policy inspection

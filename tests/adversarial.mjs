@@ -1363,13 +1363,27 @@ try {
       resources: ['secret:restricted'],
     };
 
-    // Fresh storage: policy bootstrap is atomic with vault initialization.
+    // The pending descriptor is stored, hash-checked, and shared across independent core instances.
     await core.init({ policies: [stagedPolicy] });
+    const pendingState = await storage.read();
+    assert.ok(pendingState?.policyBootstrap);
+    assert.equal(pendingState.policyBootstrap.v, 1);
+    assert.equal(pendingState.policyBootstrap.policies[0].id, stagedPolicy.id);
     await assert.rejects(
       () => core.listPolicies(''),
       (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
     );
-    const registration = await core.register({ username: 'boot_owner', password: ownerPassword });
+
+    const mismatchedCore = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => mismatchedCore.init({ policies: [{ ...stagedPolicy, id: 'mismatched-policy' }] }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
+    // A second independent core can reopen without restating policies and still own the same bootstrap set.
+    const otherCore = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    await otherCore.init();
+    const registration = await otherCore.register({ username: 'boot_owner', password: ownerPassword });
     const persistedBootstrap = await storage.read();
     assert.ok(persistedBootstrap?.policyConfig, 'First root-owner registration must persist bootstrap policies atomically.');
     assert.equal(persistedBootstrap.policyConfig.version, 1);
@@ -1382,10 +1396,13 @@ try {
     assert.equal(persistedBootstrap.auditLog[policyEventIndex].expectSig, true, 'Bootstrap policy update must be signed.');
     const bootstrapIntegrity = await core.verifyVaultIntegrity();
     assert.equal(bootstrapIntegrity.valid, true, `Atomic bootstrap must leave a valid signed audit chain: ${bootstrapIntegrity.issues.join(', ')}`);
-    const policiesViaRegistrationSession = await core.listPolicies(registration.sessionToken);
+    assert.equal(persistedBootstrap.policyBootstrap, undefined);
+    const policiesViaRegistrationSession = await otherCore.listPolicies(registration.sessionToken);
     assert.equal(policiesViaRegistrationSession.length, 1);
     assert.equal(policiesViaRegistrationSession[0].id, stagedPolicy.id);
-    await core.setSecret('boot_owner', ownerPassword, 'bootstrap-committed', 'yes');
+    // The original initializer also refreshes to the same signed policy snapshot.
+    assert.equal((await core.listPolicies(registration.sessionToken))[0].id, stagedPolicy.id);
+    await otherCore.setSecret('boot_owner', ownerPassword, 'bootstrap-committed', 'yes');
     assert.equal(await core.getSecret('boot_owner', ownerPassword, 'bootstrap-committed'), 'yes');
 
     // If the single account+policy snapshot write fails, neither half may reach durable storage.
@@ -1446,6 +1463,31 @@ try {
     const reloadedPolicies = await reopenedSdkCore.listPolicies(reopenedSdkLogin.sessionToken);
     assert.equal(reloadedPolicies.length, 1);
     assert.equal(reloadedPolicies[0].id, stagedPolicy.id);
+
+    // A valid-length but incorrect pending policy hash is rejected by storage schema validation.
+    const tamperStorage = new MemoryStorageAdapter();
+    const tamperCore = new HisnCore({ storage: tamperStorage, defaultKdfProfile: 'interactive' });
+    await tamperCore.init({ policies: [stagedPolicy] });
+    const tamperedPending = await tamperStorage.read();
+    assert.ok(tamperedPending?.policyBootstrap);
+    tamperedPending.policyBootstrap.hash = `A${tamperedPending.policyBootstrap.hash.slice(1)}`;
+    await assert.rejects(
+      () => tamperStorage.write(tamperedPending),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+
+    // The same live core detects deletion of the pending bootstrap descriptor before first-owner registration.
+    const removalStorage = new MemoryStorageAdapter();
+    const removalCore = new HisnCore({ storage: removalStorage, defaultKdfProfile: 'interactive' });
+    await removalCore.init({ policies: [stagedPolicy] });
+    const removedPending = await removalStorage.read();
+    assert.ok(removedPending?.policyBootstrap);
+    delete removedPending.policyBootstrap;
+    await removalStorage.write(removedPending);
+    await assert.rejects(
+      () => removalCore.register({ username: 'removed_pending_owner', password: ownerPassword }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
 
     // Concurrent initialization on one adapter must never let a second policy set attach to an existing vault.
     const raceStorage = new MemoryStorageAdapter();

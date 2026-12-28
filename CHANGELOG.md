@@ -12,6 +12,7 @@ This project follows [Semantic Versioning](https://semver.org/) (note: in `0.x.y
 ### Security Hardening
 - Prevented policy bootstrap injection into initialized vaults, including legacy vaults without a signed `policyConfig`.
 - Made initial ABAC policy bootstrap durable atomically with first root-owner registration: the new root owner's hybrid keys sign the policy snapshot and `POLICY_CONFIG_UPDATED` audit event in the same locked vault write.
+- Persisted a hash-checked pending ABAC bootstrap descriptor in pristine v3 vaults so independent core instances sharing storage rehydrate identical initial policies; conflicting configs and corrupted/deleted descriptors fail closed before first-owner enrollment.
 - Bound the default Vite development server to loopback (`127.0.0.1`); retained `dev:studio` as the explicit network-reachable preview mode.
 - Added adversarial regression coverage for fresh-vault bootstrap, atomic root-owner policy signing, existing/legacy vault rejection, SDK bootstrap, policy persistence across reload, and authenticated policy inspection.
 - Added full-history Gitleaks scanning across fetched refs; ten reviewed `generic-api-key` false positives are allowlisted by exact fingerprint only and documented in `docs/GITLEAKS_ALLOWLIST.md`.
