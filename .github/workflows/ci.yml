@@ -125,6 +125,9 @@ jobs:
           GITLEAKS_ENABLE_COMMENTS: "false"
           GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
 
+      - name: Scan every commit across all fetched refs
+        run: gitleaks git --redact --log-opts="--all" .
+
   dependency-review:
     name: Dependency Review (PRs)
     if: github.event_name == 'pull_request'
