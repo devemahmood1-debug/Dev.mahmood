@@ -1637,12 +1637,11 @@ export class HisnCore {
   }
 
   /**
-   * Returns active ABAC policies.
-   * When a session token is provided (or required via `requireSession`), verifies `audit:read`.
-   * Note: `PolicyEngine.listPolicies()` remains pure for unit tests/internal serialization.
+   * Returns active ABAC policies only to a caller with a verified session and `audit:read`.
+   * Policy definitions can contain account identifiers, device identifiers, and resource metadata.
    */
-  listPolicies(): AbacPolicy[] {
-    return this.policy.listPolicies();
+  async listPolicies(sessionToken: string): Promise<AbacPolicy[]> {
+    return this.listPoliciesAuthorized(sessionToken);
   }
 
   /**
