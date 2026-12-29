@@ -2846,6 +2846,39 @@ try {
     assert.equal(store.consumeIf('expired-digest-test', nowSec, () => true), null);
   });
 
+
+  // 49. Backup replacement must remain owner-gated when a damaged state retains rootOwnerId but loses accounts.
+  await check('backup-import-requires-owner-when-root-marker-remains', async () => {
+    const sourceStorage = new MemoryStorageAdapter();
+    const sourceCore = new HisnCore({ storage: sourceStorage, defaultKdfProfile: 'interactive' });
+    const sourcePassword = 'S0urce!BackupOwner#2026';
+    const backupPassphrase = 'B4ckup!RestorePhrase#2026';
+    const sourceOwner = { username: 'backup_source_owner', password: sourcePassword };
+    await sourceCore.register(sourceOwner);
+    const bundle = await sourceCore.exportBackup(backupPassphrase, 'interactive', sourceOwner);
+
+    const targetStorage = new MemoryStorageAdapter();
+    const targetCore = new HisnCore({ storage: targetStorage, defaultKdfProfile: 'interactive' });
+    const targetPassword = 'T4rget!BackupOwner#2026';
+    const target = await targetCore.register({ username: 'backup_target_owner', password: targetPassword });
+
+    // Simulate a damaged, structurally accepted state: the root marker remains but its account row is gone.
+    const damaged = await targetStorage.read();
+    delete damaged.accounts[target.account.username];
+    assert.ok(damaged.rootOwnerId, 'The fixture must preserve rootOwnerId.');
+    assert.equal(Object.keys(damaged.accounts).length, 0);
+    await targetStorage.write(damaged);
+
+    const reloaded = new HisnCore({ storage: targetStorage, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => reloaded.importBackup(bundle, backupPassphrase),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+      'A retained root-owner marker must never be treated as an unowned empty vault during backup replacement.',
+    );
+    const after = await targetStorage.read();
+    assert.equal(after.vaultId, damaged.vaultId, 'Rejected backup import must not replace the damaged target state.');
+  });
+
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
 } finally {
   await fs.rm(tmpRoot, { recursive: true, force: true });
