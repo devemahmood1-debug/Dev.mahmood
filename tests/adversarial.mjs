@@ -2937,6 +2937,33 @@ try {
     );
   });
 
+
+  // 51. Policy trust must fail closed if an earlier audit event is edited while its stored hash remains unchanged.
+  await check('abac-policy-trust-rejects-corrupted-audit-prefix', async () => {
+    const storage = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    const password = 'P0licy!AuditPrefix#2026';
+    const ownerAuth = { username: 'policy_audit_prefix_owner', password };
+    await core.register({ username: ownerAuth.username, password });
+    await core.persistPolicies(ownerAuth, [
+      { id: 'prefix-policy', effect: 'deny', permissions: ['vault:read'] },
+    ]);
+
+    const tampered = await storage.read();
+    const earlierEvent = tampered.auditLog.find((entry) => entry.type === 'ACCOUNT_REGISTER');
+    assert.ok(earlierEvent, 'The fixture must contain the initial account registration audit event.');
+    earlierEvent.detail = 'attacker-rewrote-earlier-audit-event';
+    // Keep the original hash, all later events, and the valid signed checkpoint unchanged.
+    await storage.write(tampered);
+
+    const reopened = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => reopened.login({ username: ownerAuth.username, password }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+      'Policy trust must reject a vault whose earlier audit prefix no longer matches its chained hashes.',
+    );
+  });
+
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
 } finally {
   await fs.rm(tmpRoot, { recursive: true, force: true });
