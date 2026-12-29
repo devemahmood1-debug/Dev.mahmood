@@ -26,7 +26,7 @@ import {
   VaultState,
 } from '../types.ts';
 
-export const ALWAYS_SIGNED_AUDIT_TYPES = new Set<AuditEventType>([
+export const ALWAYS_SIGNED_AUDIT_TYPES: ReadonlySet<AuditEventType> = createReadonlySet([
   'ACCOUNT_REGISTER',
   'LOGIN_SUCCESS',
   'TOKEN_REVOKED',
