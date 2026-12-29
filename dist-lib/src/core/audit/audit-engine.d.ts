@@ -8,7 +8,7 @@
  * - Cross-check detecting deletion of unexpired revoked JTIs from `revokedTokenIds`
  */
 import { AuditEntry, AuditEventType, AuditVerificationResult, SignedAuditCheckpoint, VaultState } from '../types.ts';
-export declare const ALWAYS_SIGNED_AUDIT_TYPES: Set<AuditEventType>;
+export declare const ALWAYS_SIGNED_AUDIT_TYPES: ReadonlySet<AuditEventType>;
 /**
  * Structure-aware + free-text audit detail scrubber.
  * Note: Redaction is defense-in-depth only — callers must still avoid passing secrets to audit logs.

@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 import { CipherEnvelope, CipherSuiteId, KdfParams, KdfProfileId, PasswordAssessment } from './types.ts';
-export declare const KDF_PROFILES: Record<KdfProfileId, KdfParams>;
-export declare const KDF_LIMITS: {
+export declare const KDF_PROFILES: Readonly<Record<KdfProfileId, Readonly<KdfParams>>>;
+export declare const KDF_LIMITS: Readonly<{
     readonly minM: 16384;
     readonly maxM: 262144;
     readonly minT: 2;
@@ -14,7 +14,7 @@ export declare const KDF_LIMITS: {
     readonly maxWorkUnits: 1048576;
     readonly minSaltBytes: 16;
     readonly maxSaltBytes: 64;
-};
+}>;
 export declare function assertValidKdfParams(kdf: {
     alg?: unknown;
     m: unknown;

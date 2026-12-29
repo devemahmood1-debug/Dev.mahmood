@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: MIT
  */
-export const ROLE_PERMISSIONS = {
+const ROLE_PERMISSION_ENTRIES = {
     owner: [
         'accounts:admin',
         'accounts:read',
@@ -15,6 +15,12 @@ export const ROLE_PERMISSIONS = {
     member: ['vault:read', 'vault:write'],
     viewer: ['vault:read'],
 };
+// The built-in authorization matrix is security policy, not consumer configuration.
+// Freeze both each permission list and the containing role map at runtime.
+for (const permissions of Object.values(ROLE_PERMISSION_ENTRIES)) {
+    Object.freeze(permissions);
+}
+export const ROLE_PERMISSIONS = Object.freeze(ROLE_PERMISSION_ENTRIES);
 export class HisnError extends Error {
     code;
     constructor(code, message) {

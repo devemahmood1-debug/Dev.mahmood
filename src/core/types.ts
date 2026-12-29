@@ -27,7 +27,7 @@ export type Permission =
   | 'audit:read'
   | 'backup:export';
 
-export const ROLE_PERMISSIONS: Record<AccountRole, Permission[]> = {
+const ROLE_PERMISSION_ENTRIES: Record<AccountRole, Permission[]> = {
   owner: [
     'accounts:admin',
     'accounts:read',
@@ -40,6 +40,15 @@ export const ROLE_PERMISSIONS: Record<AccountRole, Permission[]> = {
   member: ['vault:read', 'vault:write'],
   viewer: ['vault:read'],
 };
+
+// The built-in authorization matrix is security policy, not consumer configuration.
+// Freeze both each permission list and the containing role map at runtime.
+for (const permissions of Object.values(ROLE_PERMISSION_ENTRIES)) {
+  Object.freeze(permissions);
+}
+
+export const ROLE_PERMISSIONS: Readonly<Record<AccountRole, readonly Permission[]>> =
+  Object.freeze(ROLE_PERMISSION_ENTRIES);
 
 export interface CipherEnvelope {
   v: 1;

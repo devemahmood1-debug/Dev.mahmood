@@ -7,9 +7,10 @@
  * - JSON-aware & free-form secret redaction on both write and export
  * - Cross-check detecting deletion of unexpired revoked JTIs from `revokedTokenIds`
  */
+import { createReadonlySet } from '../internal/readonly-collections.js';
 import { base64UrlToBytes, bytesToBase64Url, constantTimeEqual, hybridSign, hybridVerify, sha512Base64Url, utf8ToBytes, } from '../crypto.js';
 import { HisnError, } from '../types.js';
-export const ALWAYS_SIGNED_AUDIT_TYPES = new Set([
+export const ALWAYS_SIGNED_AUDIT_TYPES = createReadonlySet([
     'ACCOUNT_REGISTER',
     'LOGIN_SUCCESS',
     'TOKEN_REVOKED',

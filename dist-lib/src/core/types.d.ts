@@ -15,7 +15,7 @@ export interface KdfParams {
 export type CipherSuiteId = 'cascade-aes256gcmsiv-xchacha20poly1305' | 'xchacha20-poly1305';
 export type AccountRole = 'owner' | 'admin' | 'member' | 'viewer';
 export type Permission = 'accounts:admin' | 'accounts:read' | 'vault:read' | 'vault:write' | 'audit:read' | 'backup:export';
-export declare const ROLE_PERMISSIONS: Record<AccountRole, Permission[]>;
+export declare const ROLE_PERMISSIONS: Readonly<Record<AccountRole, readonly Permission[]>>;
 export interface CipherEnvelope {
     v: 1;
     suite: CipherSuiteId;

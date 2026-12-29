@@ -8,6 +8,7 @@
  * - Cross-check detecting deletion of unexpired revoked JTIs from `revokedTokenIds`
  */
 
+import { createReadonlySet } from '../internal/readonly-collections.ts';
 import {
   base64UrlToBytes,
   bytesToBase64Url,
@@ -26,7 +27,7 @@ import {
   VaultState,
 } from '../types.ts';
 
-export const ALWAYS_SIGNED_AUDIT_TYPES = new Set<AuditEventType>([
+export const ALWAYS_SIGNED_AUDIT_TYPES: ReadonlySet<AuditEventType> = createReadonlySet([
   'ACCOUNT_REGISTER',
   'LOGIN_SUCCESS',
   'TOKEN_REVOKED',

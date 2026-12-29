@@ -11,7 +11,7 @@ export declare const MAX_USED_APPROVALS = 10000;
 export declare const MAX_USED_DEVICE_CHALLENGES = 10000;
 export declare const MAX_ACCOUNTS_COUNT = 50000;
 export declare const MAX_AUDIT_ENTRIES = 100000;
-export declare const CRYPTO_KEY_LENGTHS: {
+export declare const CRYPTO_KEY_LENGTHS: Readonly<{
     readonly ed25519Public: 32;
     readonly ed25519Secret: 32;
     readonly ed25519Signature: 64;
@@ -25,7 +25,7 @@ export declare const CRYPTO_KEY_LENGTHS: {
     readonly mlKem1024Ciphertext: 1568;
     readonly aesGcmSivNonce: 12;
     readonly xchachaNonce: 24;
-};
+}>;
 export declare function validatePublicKeyLengths(keys: AccountPublicKeys, label?: string): void;
 export declare function validateSignatureLengths(ed25519Sig: Uint8Array, mlDsa87Sig: Uint8Array): void;
 export declare function validateCipherEnvelopeShape(env: unknown, label?: string): asserts env is CipherEnvelope;
