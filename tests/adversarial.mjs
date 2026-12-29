@@ -50,6 +50,7 @@ const {
   normalizeDeviceId,
   assertSafeKey,
   publicKeysEqual,
+  ROLE_PERMISSIONS,
 } = await import(distCoreUrl);
 const { FileStorageAdapter } = await import(distNodeUrl);
 const { ed25519 } = await import('@noble/curves/ed25519.js');
@@ -2844,6 +2845,37 @@ try {
     };
     store.save('expired-digest-test', expiredMeta);
     assert.equal(store.consumeIf('expired-digest-test', nowSec, () => true), null);
+  });
+
+
+  // 49. The exported built-in RBAC matrix must not be mutable by code sharing the process.
+  await check('built-in-rbac-permissions-are-deeply-immutable', async () => {
+    assert.equal(Object.isFrozen(ROLE_PERMISSIONS), true, 'The role map itself must be frozen.');
+    for (const role of ['owner', 'admin', 'member', 'viewer']) {
+      assert.equal(Object.isFrozen(ROLE_PERMISSIONS[role]), true, `The ${role} permission list must be frozen.`);
+    }
+
+    assert.throws(
+      () => ROLE_PERMISSIONS.member.push('accounts:admin'),
+      TypeError,
+      'A consumer must not be able to append privileged permissions to the built-in member role.',
+    );
+    assert.throws(
+      () => { ROLE_PERMISSIONS.member = ['accounts:admin']; },
+      TypeError,
+      'A consumer must not be able to replace a built-in role permission list.',
+    );
+
+    const engine = new PolicyEngine();
+    const decision = engine.evaluate({
+      accountId: '00000000-0000-4000-8000-000000000001',
+      username: 'rbac_immutable_member',
+      role: 'member',
+      permission: 'accounts:admin',
+    });
+    assert.equal(decision.status, 'DENY');
+    assert.equal(decision.allowed, false);
+    assert.deepEqual(ROLE_PERMISSIONS.member, ['vault:read', 'vault:write']);
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
