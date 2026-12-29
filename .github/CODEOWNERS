@@ -10,3 +10,29 @@
 /src/core/storage/                    @devemahmood1-debug
 /.github/workflows/                   @devemahmood1-debug
 /scripts/verify-supply-chain.mjs      @devemahmood1-debug
+
+# Core policy, audit, schema, and security-test surfaces
+/src/core/engine.ts                   @devemahmood1-debug
+/src/core/validation.ts               @devemahmood1-debug
+/src/core/audit/                      @devemahmood1-debug
+/tests/adversarial.mjs                @devemahmood1-debug
+/tests/fuzz.mjs                       @devemahmood1-debug
+/tests/vectors.mjs                    @devemahmood1-debug
+/tests/integration.mjs                @devemahmood1-debug
+/src/core/selftest.ts                 @devemahmood1-debug
+
+# Supply-chain policy, package metadata, and exact secret-scan exceptions
+/scripts/verify-workflow-pinning.mjs  @devemahmood1-debug
+/scripts/verify-package-content.mjs @devemahmood1-debug
+/.gitleaksignore                      @devemahmood1-debug
+/docs/GITLEAKS_ALLOWLIST.md           @devemahmood1-debug
+/package.json                         @devemahmood1-debug
+/bun.lock                             @devemahmood1-debug
+/SECURITY.md                          @devemahmood1-debug
+/SECURITY_AUDIT_READINESS.md          @devemahmood1-debug
+/GOVERNANCE.md                        @devemahmood1-debug
+/docs/MIGRATION_GUIDE.md              @devemahmood1-debug
+/.github/CODEOWNERS                   @devemahmood1-debug
+/README.md                           @devemahmood1-debug
+/CHANGELOG.md                        @devemahmood1-debug
+/src/core/types.ts                  @devemahmood1-debug

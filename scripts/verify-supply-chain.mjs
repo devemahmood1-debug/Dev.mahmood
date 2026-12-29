@@ -100,7 +100,7 @@ const pkg = JSON.parse(await fs.readFile('package.json', 'utf8'));
 const failures = [];
 
 // 1. Package metadata, files allowlist hygiene & built export verification
-for (const reqFile of ['LICENSE', 'README.md', 'SECURITY.md']) {
+for (const reqFile of ['LICENSE', 'README.md', 'CHANGELOG.md', 'SECURITY.md', 'docs/MIGRATION_GUIDE.md', 'docs/API_AND_MIGRATION.md']) {
   try {
     await fs.access(reqFile);
   } catch {

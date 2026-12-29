@@ -1296,15 +1296,14 @@ try {
     await core.register({ username: 'pol_member', password: memPw, role: 'member' });
     await core.setSecret('pol_member', memPw, 'restricted', 'top-secret');
 
-    // Deny member reading secret:restricted and persist policy signed by root owner
-    core.addPolicy({
+    // Persist policy only through root-owner authentication on an initialized vault.
+    const snap = await core.persistPolicies({ username: 'pol_owner', password: pw }, [{
       id: 'deny-restricted',
       effect: 'deny',
       roles: ['member'],
       permissions: ['vault:read'],
       resources: ['secret:restricted'],
-    });
-    const snap = await core.persistPolicies({ username: 'pol_owner', password: pw });
+    }]);
     assert.equal(snap.version, 1);
     assert.ok(snap.hash && snap.ed25519Sig && snap.mlDsa87Sig);
 
@@ -1349,6 +1348,334 @@ try {
     await noPolCore.register({ username: 'nopol_owner', password: pw });
     const noPolIntegrity = await noPolCore.verifyVaultIntegrity();
     assert.equal(noPolIntegrity.valid, false);
+  });
+
+  // 25a. Bootstrap policy staging is permitted only before any vault state exists.
+  await check('policy-bootstrap-only-before-vault-initialization', async () => {
+    const storage = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    const ownerPassword = 'Boot!Owner#2026Pass';
+    const stagedPolicy = {
+      id: 'bootstrap-deny-restricted',
+      effect: 'deny',
+      roles: ['member'],
+      permissions: ['vault:read'],
+      resources: ['secret:restricted'],
+    };
+
+    // The pending descriptor is stored, hash-checked, and shared across independent core instances.
+    await core.init({ policies: [stagedPolicy] });
+    const pendingState = await storage.read();
+    assert.ok(pendingState?.policyBootstrap);
+    assert.equal(pendingState.policyBootstrap.v, 1);
+    assert.equal(pendingState.policyBootstrap.policies[0].id, stagedPolicy.id);
+    await assert.rejects(
+      () => core.listPolicies(''),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
+    const mismatchedCore = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => mismatchedCore.init({ policies: [{ ...stagedPolicy, id: 'mismatched-policy' }] }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
+    // A second independent core can reopen without restating policies and still own the same bootstrap set.
+    const otherCore = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    await otherCore.init();
+    const registration = await otherCore.register({ username: 'boot_owner', password: ownerPassword });
+    const persistedBootstrap = await storage.read();
+    assert.ok(persistedBootstrap?.policyConfig, 'First root-owner registration must persist bootstrap policies atomically.');
+    assert.equal(persistedBootstrap.policyConfig.version, 1);
+    assert.equal(persistedBootstrap.policyConfig.signerId, persistedBootstrap.rootOwnerId);
+    assert.equal(persistedBootstrap.policyConfig.policies.length, 1);
+    assert.equal(persistedBootstrap.policyConfig.policies[0].id, stagedPolicy.id);
+    const accountEventIndex = persistedBootstrap.auditLog.findIndex((entry) => entry.type === 'ACCOUNT_REGISTER');
+    const policyEventIndex = persistedBootstrap.auditLog.findIndex((entry) => entry.type === 'POLICY_CONFIG_UPDATED');
+    assert.ok(accountEventIndex >= 0 && policyEventIndex > accountEventIndex, 'Account registration must precede policy activation in audit chronology.');
+    assert.equal(persistedBootstrap.auditLog[policyEventIndex].expectSig, true, 'Bootstrap policy update must be signed.');
+    const bootstrapIntegrity = await core.verifyVaultIntegrity();
+    assert.equal(bootstrapIntegrity.valid, true, `Atomic bootstrap must leave a valid signed audit chain: ${bootstrapIntegrity.issues.join(', ')}`);
+    assert.equal(persistedBootstrap.policyBootstrap, undefined);
+    const policiesViaRegistrationSession = await otherCore.listPolicies(registration.sessionToken);
+    assert.equal(policiesViaRegistrationSession.length, 1);
+    assert.equal(policiesViaRegistrationSession[0].id, stagedPolicy.id);
+    // The original initializer also refreshes to the same signed policy snapshot.
+    assert.equal((await core.listPolicies(registration.sessionToken))[0].id, stagedPolicy.id);
+    await otherCore.setSecret('boot_owner', ownerPassword, 'bootstrap-committed', 'yes');
+    assert.equal(await core.getSecret('boot_owner', ownerPassword, 'bootstrap-committed'), 'yes');
+
+    // If the single account+policy snapshot write fails, neither half may reach durable storage.
+    const failureBase = new MemoryStorageAdapter();
+    let failRegistrationWrite = false;
+    const failureAdapter = {
+      read: () => failureBase.read(),
+      write: async (state) => {
+        if (failRegistrationWrite) throw new Error('injected atomic registration write failure');
+        return failureBase.write(state);
+      },
+      withLock: (fn) => failureBase.withLock(fn),
+    };
+    const failureCore = new HisnCore({ storage: failureAdapter, defaultKdfProfile: 'interactive' });
+    await failureCore.init({ policies: [stagedPolicy] });
+    failRegistrationWrite = true;
+    await assert.rejects(
+      () => failureCore.register({ username: 'atomic_fail_owner', password: ownerPassword }),
+      /injected atomic registration write failure/,
+    );
+    const failedState = await failureBase.read();
+    assert.ok(failedState);
+    assert.equal(Object.keys(failedState.accounts).length, 0, 'Failed registration must not persist a partial root account.');
+    assert.equal(failedState.policyConfig, undefined, 'Failed registration must not persist an orphan policy snapshot.');
+
+    // Existing legacy vault without policyConfig: bootstrap injection must be rejected.
+    const legacyStorage = new MemoryStorageAdapter();
+    const legacyCore = new HisnCore({ storage: legacyStorage, defaultKdfProfile: 'interactive' });
+    await legacyCore.register({ username: 'legacy_owner', password: ownerPassword });
+    const reopened = new HisnCore({ storage: legacyStorage, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => reopened.init({ policies: [{ ...stagedPolicy, id: 'unauthorized-allow', effect: 'allow' }] }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
+    // SDK bootstrap options must not inject policies into an existing vault either.
+    await assert.rejects(
+      () => Hisn.create({ storage: legacyStorage, policies: [{ ...stagedPolicy, id: 'sdk-injection', effect: 'allow' }] }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
+    // SDK bootstrap remains functional for genuinely new storage.
+    const sdkStorage = new MemoryStorageAdapter();
+    const sdk = await Hisn.create({ storage: sdkStorage, policies: [stagedPolicy] });
+    const sdkRegistration = await sdk.accounts.register({ username: 'sdk_boot_owner', password: ownerPassword });
+    const sdkStoredState = await sdkStorage.read();
+    assert.ok(sdkStoredState?.policyConfig, 'SDK first-owner registration must persist bootstrap policies.');
+    assert.equal(sdkStoredState.policyConfig.signerId, sdkStoredState.rootOwnerId);
+    assert.equal(sdkStoredState.policyConfig.policies[0].id, stagedPolicy.id);
+    const sdkPolicies = await sdk.permissions.listPolicies(sdkRegistration.sessionToken);
+    assert.equal(sdkPolicies.length, 1);
+    assert.equal(sdkPolicies[0].id, stagedPolicy.id);
+
+    // Reopening the SDK with the exact same policy configuration is idempotent and read-only.
+    const reopenedWithSamePolicies = await Hisn.create({ storage: sdkStorage, policies: [stagedPolicy] });
+    const reopenedWithSameLogin = await reopenedWithSamePolicies.sessions.login({
+      username: 'sdk_boot_owner',
+      password: ownerPassword,
+    });
+    const samePolicies = await reopenedWithSamePolicies.permissions.listPolicies(reopenedWithSameLogin.sessionToken);
+    assert.equal(samePolicies.length, 1);
+    assert.equal(samePolicies[0].id, stagedPolicy.id);
+    const unchangedSnapshot = await sdkStorage.read();
+    assert.equal(unchangedSnapshot.policyConfig.version, sdkStoredState.policyConfig.version);
+    assert.equal(unchangedSnapshot.policyConfig.hash, sdkStoredState.policyConfig.hash);
+
+    // A different policy set cannot be smuggled through the bootstrap option on an existing vault.
+    await assert.rejects(
+      () => Hisn.create({
+        storage: sdkStorage,
+        policies: [{ ...stagedPolicy, effect: 'allow' }],
+      }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+    const stillUnchangedSnapshot = await sdkStorage.read();
+    assert.equal(stillUnchangedSnapshot.policyConfig.version, sdkStoredState.policyConfig.version);
+    assert.equal(stillUnchangedSnapshot.policyConfig.hash, sdkStoredState.policyConfig.hash);
+
+    // A fresh core instance must reload the owner-signed policy snapshot from storage.
+    const reopenedSdkCore = new HisnCore({ storage: sdkStorage, defaultKdfProfile: 'interactive' });
+    await reopenedSdkCore.init();
+    const reopenedSdkLogin = await reopenedSdkCore.login({ username: 'sdk_boot_owner', password: ownerPassword });
+    const reloadedPolicies = await reopenedSdkCore.listPolicies(reopenedSdkLogin.sessionToken);
+    assert.equal(reloadedPolicies.length, 1);
+    assert.equal(reloadedPolicies[0].id, stagedPolicy.id);
+
+    // A valid-length but incorrect pending policy hash is rejected by storage schema validation.
+    const tamperStorage = new MemoryStorageAdapter();
+    const tamperCore = new HisnCore({ storage: tamperStorage, defaultKdfProfile: 'interactive' });
+    await tamperCore.init({ policies: [stagedPolicy] });
+    const tamperedPending = await tamperStorage.read();
+    assert.ok(tamperedPending?.policyBootstrap);
+    tamperedPending.policyBootstrap.hash = `${tamperedPending.policyBootstrap.hash[0] === 'A' ? 'B' : 'A'}${tamperedPending.policyBootstrap.hash.slice(1)}`;
+    await assert.rejects(
+      () => tamperStorage.write(tamperedPending),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+
+    // A rewritten policy list with a recomputed hash is still rejected by a core that pinned the original descriptor.
+    const replacementStorage = new MemoryStorageAdapter();
+    const replacementCore = new HisnCore({ storage: replacementStorage, defaultKdfProfile: 'interactive' });
+    await replacementCore.init({ policies: [stagedPolicy] });
+    const replacedPending = await replacementStorage.read();
+    assert.ok(replacedPending?.policyBootstrap);
+    const replacementEngine = new PolicyEngine();
+    replacementEngine.replacePolicies([{ ...stagedPolicy, id: 'rewritten-policy' }]);
+    const replacementSnapshot = replacementEngine.exportPolicySnapshot(1);
+    replacedPending.policyBootstrap = {
+      v: 1,
+      hash: replacementSnapshot.hash,
+      policies: replacementSnapshot.policies,
+    };
+    await replacementStorage.write(replacedPending);
+    await assert.rejects(
+      () => replacementCore.register({ username: 'rewritten_pending_owner', password: ownerPassword }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+
+    // A configured policy list pins bootstrap intent even when storage is rewritten before a new core opens it.
+    const preopenStorage = new MemoryStorageAdapter();
+    const preopenWriter = new HisnCore({ storage: preopenStorage, defaultKdfProfile: 'interactive' });
+    await preopenWriter.init({ policies: [stagedPolicy] });
+    const preopenTampered = await preopenStorage.read();
+    assert.ok(preopenTampered?.policyBootstrap);
+    const preopenReplacementEngine = new PolicyEngine();
+    preopenReplacementEngine.replacePolicies([{ ...stagedPolicy, id: 'preopen-rewritten-policy' }]);
+    const preopenReplacementSnapshot = preopenReplacementEngine.exportPolicySnapshot(1);
+    preopenTampered.policyBootstrap = {
+      v: 1,
+      hash: preopenReplacementSnapshot.hash,
+      policies: preopenReplacementSnapshot.policies,
+    };
+    await preopenStorage.write(preopenTampered);
+    const externallyPinnedCore = new HisnCore({ storage: preopenStorage, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => externallyPinnedCore.init({ policies: [stagedPolicy] }),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+    );
+
+    // The same live core detects deletion of the pending bootstrap descriptor before first-owner registration.
+    const removalStorage = new MemoryStorageAdapter();
+    const removalCore = new HisnCore({ storage: removalStorage, defaultKdfProfile: 'interactive' });
+    await removalCore.init({ policies: [stagedPolicy] });
+    const removedPending = await removalStorage.read();
+    assert.ok(removedPending?.policyBootstrap);
+    delete removedPending.policyBootstrap;
+    await removalStorage.write(removedPending);
+    await assert.rejects(
+      () => removalCore.register({ username: 'removed_pending_owner', password: ownerPassword }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+    );
+
+    // Concurrent initialization on one adapter must never let a second policy set attach to an existing vault.
+    const raceStorage = new MemoryStorageAdapter();
+    const race = await Promise.allSettled([
+      new HisnCore({ storage: raceStorage, defaultKdfProfile: 'interactive' }).init({ policies: [stagedPolicy] }),
+      new HisnCore({ storage: raceStorage, defaultKdfProfile: 'interactive' }).init({
+        policies: [{ ...stagedPolicy, id: 'racing-injected-policy', effect: 'allow' }],
+      }),
+    ]);
+    assert.equal(race.filter((item) => item.status === 'fulfilled').length, 1);
+    assert.equal(race.filter((item) => item.status === 'rejected').length, 1);
+
+    // An unpersisted bootstrap policy must not leak when the same core sees a different vault.
+    const memA = new MemoryStorageAdapter();
+    const coreA = new HisnCore({ storage: memA, defaultKdfProfile: 'interactive' });
+    await coreA.init({
+      policies: [{
+        id: 'bootstrap-vault-a-deny',
+        effect: 'deny',
+        roles: ['owner'],
+        permissions: ['vault:write'],
+        resources: ['secret:*'],
+      }],
+    });
+    await coreA.register({ username: 'boot_vault_a', password: ownerPassword });
+
+    const memB = new MemoryStorageAdapter();
+    const coreB = new HisnCore({ storage: memB, defaultKdfProfile: 'interactive' });
+    await coreB.register({ username: 'boot_vault_b', password: ownerPassword });
+    const stateB = await memB.read();
+    assert.ok(stateB);
+    await memA.write(stateB);
+    await coreA.setSecret('boot_vault_b', ownerPassword, 'cross-vault', 'must-be-allowed');
+    assert.equal(await coreA.getSecret('boot_vault_b', ownerPassword, 'cross-vault'), 'must-be-allowed');
+  });
+
+  // 25b. Session verification and protected reads serialize with backup-based vault replacement.
+  await check('session-verification-and-authorized-reads-serialize-with-vault-replacement', async () => {
+    const backing = new MemoryStorageAdapter();
+    let holdNextRead = false;
+    let readEnteredResolve;
+    let releaseReadResolve;
+    let markNextLockAsImport = false;
+    let importLockAcquiredResolve;
+    const readEntered = new Promise((resolve) => { readEnteredResolve = resolve; });
+    const blockedRead = new Promise((resolve) => { releaseReadResolve = resolve; });
+    const importLockAcquired = new Promise((resolve) => { importLockAcquiredResolve = resolve; });
+
+    const gatedStorage = {
+      read: async () => {
+        const snapshot = await backing.read();
+        if (holdNextRead) {
+          holdNextRead = false;
+          readEnteredResolve();
+          await blockedRead;
+        }
+        return snapshot;
+      },
+      write: (state) => backing.write(state),
+      clear: () => backing.clear(),
+      withLock: (fn) => backing.withLock(async () => {
+        if (markNextLockAsImport) {
+          markNextLockAsImport = false;
+          importLockAcquiredResolve();
+        }
+        return fn();
+      }),
+    };
+
+    const ownerAPassword = 'VaultA!Owner#Race2026';
+    const ownerBPassword = 'VaultB!Owner#Race2026';
+    const backupPassphrase = 'VaultB!Backup#Phrase2026';
+    const coreA = new HisnCore({ storage: gatedStorage, defaultKdfProfile: 'interactive' });
+    await coreA.register({ username: 'vault_a_owner', password: ownerAPassword });
+    await coreA.register({ username: 'vault_a_only', password: 'VaultA!Member#Race2026', role: 'member' });
+
+    const storageB = new MemoryStorageAdapter();
+    const coreB = new HisnCore({ storage: storageB, defaultKdfProfile: 'interactive' });
+    const registrationB = await coreB.register({ username: 'vault_b_owner', password: ownerBPassword });
+    await coreB.register({ username: 'vault_b_only', password: 'VaultB!Member#Race2026', role: 'member' });
+    const backupB = await coreB.exportBackup(
+      backupPassphrase,
+      'interactive',
+      { username: 'vault_b_owner', password: ownerBPassword },
+    );
+
+    // Pause the authorized read after it snapshots Vault A but before it checks the supplied Vault B token.
+    holdNextRead = true;
+    const pendingRead = coreA.listAccounts(registrationB.sessionToken);
+    await readEntered;
+
+    // In a race-prone implementation, importBackup could acquire the storage lock and replace A with B here.
+    markNextLockAsImport = true;
+    const pendingImport = coreA.importBackup(
+      backupB,
+      backupPassphrase,
+      { username: 'vault_a_owner', password: ownerAPassword },
+    );
+    const importAcquiredBeforeReadFinished = await Promise.race([
+      importLockAcquired.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 40)),
+    ]);
+    assert.equal(
+      importAcquiredBeforeReadFinished,
+      false,
+      'Vault replacement must wait for the in-flight authorized read transaction.',
+    );
+
+    releaseReadResolve();
+    await assert.rejects(
+      () => pendingRead,
+      (err) => err instanceof HisnError && err.code === 'TOKEN_INVALID',
+      'A Vault B token must never authorize data snapshotted from Vault A.',
+    );
+    await pendingImport;
+
+    // Once replacement commits, the same B token sees only B's account set.
+    const accountsB = await coreA.listAccounts(registrationB.sessionToken);
+    const usernamesB = accountsB.map((account) => account.username);
+    assert.ok(usernamesB.includes('vault_b_owner'));
+    assert.ok(usernamesB.includes('vault_b_only'));
+    assert.equal(usernamesB.includes('vault_a_only'), false);
   });
 
   // 26. Backup externalCheckpoint, rootPin & minManifestVersion rollback protection
@@ -1757,12 +2084,8 @@ try {
     await core.persistPolicies({ username: 'pollock_owner', password: pw }, [
       { id: 'base-allow', effect: 'allow', roles: ['member'], permissions: ['vault:read'], resources: ['secret:pub'] },
     ]);
-    assert.throws(
-      () => core.addPolicy({ id: 'sneaky', effect: 'allow', roles: ['member'], resources: ['secret:*'] }),
-      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
-    );
-    assert.throws(
-      () => core.removePolicy('base-allow'),
+    await assert.rejects(
+      () => core.init({ policies: [{ id: 'sneaky', effect: 'allow', roles: ['member'], resources: ['secret:*'] }] }),
       (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
     );
     await assert.rejects(
@@ -2282,7 +2605,8 @@ try {
     await core.persistPolicies({ username: 'va_owner', password: pwA }, [
       { id: 'va-deny-write', effect: 'deny', permissions: ['vault:write'], resources: ['secret:restricted'] },
     ]);
-    assert.equal(core.listPolicies().length, 1);
+    const tokenA = (await core.login({ username: 'va_owner', password: pwA })).sessionToken;
+    assert.equal((await core.listPolicies(tokenA)).length, 1);
 
     // Export a separate Vault B WITHOUT policyConfig
     const memB = new MemoryStorageAdapter();
@@ -2296,12 +2620,13 @@ try {
       () => core.importBackup(backupNoPolicy, 'Wrong!Pass#2026', { username: 'va_owner', password: pwA }),
       (err) => err instanceof HisnError,
     );
-    assert.equal(core.listPolicies().length, 1);
-    assert.equal(core.listPolicies()[0].id, 'va-deny-write');
+    assert.equal((await core.listPolicies(tokenA)).length, 1);
+    assert.equal((await core.listPolicies(tokenA))[0].id, 'va-deny-write');
 
     // Successful import of Vault B (without policyConfig) MUST clear Vault A's in-memory policies!
     await core.importBackup(backupNoPolicy, bkpPw, { username: 'va_owner', password: pwA });
-    assert.equal(core.listPolicies().length, 0, 'Importing vault without policyConfig MUST clear old policies');
+    const tokenB = (await core.login({ username: 'vb_owner', password: pwB })).sessionToken;
+    assert.equal((await core.listPolicies(tokenB)).length, 0, 'Importing vault without policyConfig MUST clear old policies');
     await core.setSecret('vb_owner', pwB, 'restricted', 'allowed-in-vb');
     assert.equal(await core.getSecret('vb_owner', pwB, 'restricted'), 'allowed-in-vb');
 
@@ -2309,9 +2634,9 @@ try {
     await core.persistPolicies({ username: 'vb_owner', password: pwB }, [
       { id: 'vb-deny-all', effect: 'deny', permissions: ['vault:write'], resources: ['secret:restricted'] },
     ]);
-    assert.equal(core.listPolicies().length, 1);
+    assert.equal((await core.listPolicies(tokenB)).length, 1);
     await core.wipeVault({ username: 'vb_owner', password: pwB });
-    assert.equal(core.listPolicies().length, 0, 'wipeVault MUST clear in-memory policies');
+    assert.equal((await core.getDiagnostics()).policyCount, 0, 'wipeVault MUST clear in-memory policies');
 
     await core.register({ username: 'vc_owner', password: pwA });
     await core.setSecret('vc_owner', pwA, 'restricted', 'allowed-in-vc');

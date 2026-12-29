@@ -82,7 +82,9 @@ export declare class HisnCore {
     private readonly requirePolicyConfig;
     private loadedPolicyFingerprint;
     private loadedPolicyVaultId;
+    private activePolicyVaultId;
     private readonly observedPolicyVaultIds;
+    private readonly observedBootstrapPolicyHashes;
     private readonly policy;
     private readonly permissionEngine;
     private readonly sessionEngine;
@@ -96,6 +98,7 @@ export declare class HisnCore {
     init(options?: {
         kdfProfile?: KdfProfileId;
         cipherSuite?: CipherSuiteId;
+        policies?: readonly AbacPolicy[];
     }): Promise<VaultState>;
     private ensureStateUnlocked;
     private getAccountByUsername;
@@ -109,6 +112,7 @@ export declare class HisnCore {
     private assertAccountIdentityValid;
     private verifyPolicyConfigInternal;
     private resetPolicyState;
+    private observePolicyVault;
     private syncPersistedPoliciesIfPresent;
     private assertPolicyConfigValid;
     private appendAudit;
@@ -169,6 +173,13 @@ export declare class HisnCore {
     }): Promise<OwnerApprovalToken>;
     verifyToken(token: string, requiredPermission?: Permission | string, context?: AuthorizationContext): Promise<VerifiedSession>;
     /**
+     * Verifies a session while the caller owns the storage transaction lock.
+     * Keeping state read, policy synchronization, authorization, and approval consumption
+     * inside one transaction prevents a concurrent vault replacement from validating a
+     * token against one vault and returning a decision/data snapshot from another.
+     */
+    private verifyTokenUnlocked;
+    /**
      * P0 FIX: Extracts `mfaAuthenticated` and `deviceId` EXCLUSIVELY from verified, hybrid-signed
      * `SessionClaims`. Callers can no longer spoof MFA or device identity via arguments!
      */
@@ -177,21 +188,14 @@ export declare class HisnCore {
         action?: string;
     }): Promise<AccessDecision>;
     /**
-     * Returns active ABAC policies.
-     * When a session token is provided (or required via `requireSession`), verifies `audit:read`.
-     * Note: `PolicyEngine.listPolicies()` remains pure for unit tests/internal serialization.
+     * Returns active ABAC policies only to a caller with a verified session and `audit:read`.
+     * Policy definitions can contain account identifiers, device identifiers, and resource metadata.
      */
-    listPolicies(): AbacPolicy[];
+    listPolicies(sessionToken: string): Promise<AbacPolicy[]>;
     /**
      * Authenticated read of active ABAC policies (enforces `audit:read` on populated vaults).
      */
     listPoliciesAuthorized(sessionToken: string): Promise<AbacPolicy[]>;
-    /**
-     * Stages an ABAC policy ONLY before a signed `policyConfig` has been persisted.
-     * Once a signed `policyConfig` exists, mutations require root-owner-authenticated `persistPolicies()`.
-     */
-    addPolicy(policy: AbacPolicy): void;
-    removePolicy(policyId: string): boolean;
     /**
      * Persists the active (or provided) ABAC policy set inside the vault state with a
      * monotonic version, canonical SHA-512 hash, and MANDATORY hybrid root-owner signature.

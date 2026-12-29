@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  # Feature branches are validated by their PR workflow; avoid duplicate push + PR matrices.
   push:
-    branches: ["**"]
+    branches: ["main"]
   pull_request:
     branches: ["**"]
 
@@ -10,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -25,17 +26,19 @@ jobs:
         node: ["22", "24", "26"]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Node.js ${{ matrix.node }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
+      - name: Verify immutable workflow action pins
+        run: node scripts/verify-workflow-pinning.mjs
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
@@ -45,12 +48,12 @@ jobs:
       - name: Type check (tsc --noEmit)
         run: bun run lint
 
-      - name: Build library (dist-lib)
-        run: bun run build:lib
-
-      - name: Verify dist-lib parity (Ubuntu / Node 22)
+      - name: Verify committed dist-lib parity (Ubuntu / Node 22)
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
         run: node scripts/verify-dist-parity.mjs
+
+      - name: Build library (dist-lib)
+        run: bun run build:lib
 
       - name: Build web demo (vite build)
         run: bun run build
@@ -78,9 +81,9 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
         run: node scripts/verify-supply-chain.mjs --sbom sbom.cdx.json
 
-      - name: Tarball pack check (Ubuntu / Node 22)
+      - name: Verify published package contents (Ubuntu / Node 22)
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
-        run: npm pack --dry-run
+        run: node scripts/verify-package-content.mjs
 
       - name: Run V8 line coverage report (Ubuntu / Node 22)
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
@@ -88,7 +91,7 @@ jobs:
 
       - name: Upload CycloneDX SBOM artifact
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hisn-auth-sbom
           path: sbom.cdx.json
@@ -96,11 +99,57 @@ jobs:
 
       - name: Upload V8 coverage summary artifact
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hisn-auth-coverage
           path: coverage-summary.json
           retention-days: 30
+
+  secret-scan:
+    name: Gitleaks full-history secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout complete Git history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan current tree and complete Git history
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+
+      - name: Scan every commit across all fetched refs
+        shell: bash
+        run: |
+          set +e
+          go version
+          go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact --gitleaks-ignore-path . --report-format=json --report-path=/tmp/gitleaks-full-history.json --log-opts="--all" .
+          scan_status=$?
+          set -e
+          if [ -f /tmp/gitleaks-full-history.json ]; then
+            node -e '
+              const fs = require("node:fs");
+              const findings = JSON.parse(fs.readFileSync("/tmp/gitleaks-full-history.json", "utf8"));
+              for (const f of findings) {
+                console.log(JSON.stringify({
+                  rule: f.RuleID,
+                  file: f.File,
+                  line: f.StartLine,
+                  commit: f.Commit,
+                  fingerprint: f.Fingerprint
+                }));
+              }
+            '
+          fi
+          exit "$scan_status"
 
   dependency-review:
     name: Dependency Review (PRs)
@@ -111,16 +160,16 @@ jobs:
       pull-requests: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # NOTE (Release hardening): Pin all `uses:` actions above to full 40-char commit SHAs
-      # before tagging 1.0.0 (not generated offline to avoid unverified hashes).
+      # All third-party actions are pinned to verified full commit SHAs.
+      # The CI pin-verifier scans every workflow to prevent mutable refs from returning.
       # If GitHub Dependency Graph is not enabled on the repository, enable it under
       # Settings -> Code security -> Dependency graph rather than ignoring this check.
       - name: Dependency Review
         id: dep_review
         continue-on-error: false
-        uses: actions/dependency-review-action@v4
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: moderate

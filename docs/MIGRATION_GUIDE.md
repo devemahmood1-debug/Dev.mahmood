@@ -1,5 +1,48 @@
 # Migration Guide — `hisn-auth`
 
+## Upgrading to `v0.5.0` (Breaking Security Hardening)
+
+This release preserves the `hisn-vault/v3` schema identifier and cryptographic formats, but adds an optional `policyBootstrap` field to pristine vaults. Strict readers from older releases that do not recognize this field may reject a vault while bootstrap is pending. It changes policy-management APIs to close bootstrap and policy-metadata authorization gaps.
+
+### 0. Version compatibility and downgrade
+
+- Do not downgrade while a vault contains the pending `policyBootstrap` field. Older strict-schema readers may reject that field.
+- Complete first root-owner registration first; the transaction removes `policyBootstrap` and replaces it with the root-owner hybrid-signed `policyConfig`. Only consider a downgrade to a release that explicitly supports the stored `policyConfig` format and its authorization semantics.
+- Keep a verified encrypted backup before upgrading. Existing v3 vaults without the pending field remain readable by this release.
+
+### 1. Atomic ABAC policy bootstrap
+
+- Standalone `HisnCore.addPolicy()` and `HisnCore.removePolicy()` methods have been removed.
+- For a new vault, pass the initial policy set to `await core.init({ policies })`. The library persists a hash-checked `policyBootstrap` descriptor only on a pristine v3 vault; every core instance reopening the same storage loads that exact descriptor. The first root-owner `register()` converts it to a hybrid-signed `policyConfig`, writes the account and signed `POLICY_CONFIG_UPDATED` audit event in the same locked transaction, and removes the pending descriptor. No separate `persistPolicies()` call is required for initial bootstrap policies.
+- `Hisn.create({ policies })` accepts a non-empty vault only when the supplied canonical policy set exactly matches its already verified, root-owner-signed `policyConfig`; this is an idempotent, read-only reopen. A differing list is rejected. Legacy vaults without a signed `policyConfig` reject all non-empty bootstrap lists. On a genuinely new vault, the SDK persists and signs the staged bootstrap policies during first root-owner registration before returning the registration session.
+- For an existing vault, add, replace, or remove policies only through `await core.persistPolicies(ownerAuth, policies)` or `await hisn.permissions.persistPolicies(ownerAuth, policies)`. This path authenticates the root owner and signs the policy snapshot.
+- An explicit policy list passed when reopening a vault with a pending descriptor must match its canonical SHA-512 hash; a different list is rejected. Omitting the list rehydrates the descriptor automatically, but does not authenticate it against a host-configured policy set. If storage may be modified before first-owner enrollment, pass the exact configured `policies` list on every `init()`/`Hisn.create()` reopen so the application configuration acts as the external pin. After the root owner signs the snapshot, re-supplying that exact list remains safe and idempotent; it does not increment the policy version or write the vault.
+- The pending descriptor is an operational consistency marker, not a cryptographic trust anchor before the first root owner exists. A storage attacker who replaces both the list and its hash before any live core has observed the descriptor cannot be detected by the hash alone. Supplying the host's expected policy list on every reopen detects that mismatch; otherwise this remains a trust-on-first-use boundary. Pin the root-owner fingerprint externally after enrollment.
+- Do not use bootstrap policies to repair or override an existing vault.
+
+### 2. Authenticated policy inspection
+
+- `HisnCore.listPolicies(sessionToken)` is asynchronous and requires a valid session with `audit:read`.
+- Replace unauthenticated `core.listPolicies()` calls with `await core.listPolicies(sessionToken)`.
+- The SDK method `hisn.permissions.listPolicies(sessionToken)` remains the recommended application-facing API.
+
+### 3. Vault-switch isolation
+
+In-memory policy state is bound to every observed vault ID, including vaults that have no persisted policy snapshot. Switching vaults clears the previous vault's unpersisted policy state. No vault-schema migration is required.
+
+### 4. Local development server binding
+
+- `npm run dev` now binds to `127.0.0.1` by default.
+- Use `npm run dev:studio` only when an external preview/iframe environment explicitly requires a network-reachable development server.
+
+### 5. Compatibility
+
+- Existing `hisn-vault/v3` vaults remain readable and writable.
+- Existing vault policies must be migrated through root-owner-authenticated `persistPolicies()`; do not recreate or wipe a vault to apply the API change.
+- This is a pre-1.0 breaking API change and is versioned as `0.5.0`.
+
+## Upgrading to `v0.4.0`
+
 ## Upgrading to `v0.4.0`
 
 See also `docs/API_AND_MIGRATION.md` for full error codes and background.

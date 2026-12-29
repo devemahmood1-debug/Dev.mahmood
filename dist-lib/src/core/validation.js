@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 import { assertValidKdfParams, strictBase64UrlToBytes, KDF_LIMITS } from './crypto.js';
-import { validateAndClonePolicy } from './authorization/policy-engine.js';
+import { computePolicyConfigHash, validateAndClonePolicy } from './authorization/policy-engine.js';
 import { HisnError, } from './types.js';
 export const MAX_VAULT_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_TOKEN_BYTES = 16 * 1024;
@@ -109,6 +109,7 @@ const VAULT_STATE_KEYS = new Set([
     'usedApprovalIds',
     'usedDeviceChallenges',
     'policyConfig',
+    'policyBootstrap',
     'auditLog',
 ]);
 const POLICY_CONFIG_KEYS = new Set([
@@ -121,6 +122,7 @@ const POLICY_CONFIG_KEYS = new Set([
     'ed25519Sig',
     'mlDsa87Sig',
 ]);
+const POLICY_BOOTSTRAP_KEYS = new Set(['v', 'hash', 'policies']);
 const ACCOUNT_PAYLOAD_KEYS = new Set([
     'accountId',
     'username',
@@ -701,6 +703,49 @@ export function validateVaultStateSchema(raw) {
         }
         assertBase64UrlLength(pc.ed25519Sig, CRYPTO_KEY_LENGTHS.ed25519Signature, 'policyConfig.ed25519Sig');
         assertBase64UrlLength(pc.mlDsa87Sig, CRYPTO_KEY_LENGTHS.mlDsa87Signature, 'policyConfig.mlDsa87Sig');
+    }
+    if (raw.policyBootstrap !== undefined && raw.policyBootstrap !== null) {
+        if (!isPlainObject(raw.policyBootstrap)) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'بيانات تهيئة سياسات ABAC المعلّقة تالفة.');
+        }
+        const bootstrap = raw.policyBootstrap;
+        assertStrictKeys(bootstrap, POLICY_BOOTSTRAP_KEYS, 'policyBootstrap');
+        if (bootstrap.v !== 1 ||
+            !Array.isArray(bootstrap.policies) ||
+            bootstrap.policies.length < 1 ||
+            bootstrap.policies.length > MAX_PERSISTED_POLICIES) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'بنية تهيئة سياسات ABAC المعلّقة غير صالحة.');
+        }
+        if (raw.policyConfig !== undefined && raw.policyConfig !== null) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'لا يمكن أن تتعايش تهيئة سياسات ABAC المعلّقة مع لقطة موقّعة.');
+        }
+        if (raw.rootOwnerId !== null ||
+            raw.rootOwnerPublicKeys !== null ||
+            raw.manifest !== null ||
+            accountEntries.length !== 0) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'بيانات تهيئة سياسات ABAC المعلّقة مسموحة فقط في خزنة جديدة بلا حسابات أو مالك جذري.');
+        }
+        if (!Array.isArray(raw.auditLog) ||
+            raw.auditLog.length !== 1 ||
+            !isPlainObject(raw.auditLog[0]) ||
+            raw.auditLog[0].type !== 'VAULT_INIT') {
+            throw new HisnError('CRYPTO_INTEGRITY', 'تهيئة السياسات المعلّقة لا تتوافق مع سجل خزنة فارغة ونظيفة.');
+        }
+        assertBase64UrlLength(bootstrap.hash, 64, 'policyBootstrap.hash');
+        const seenBootstrapIds = new Set();
+        const normalizedBootstrapPolicies = [];
+        for (const p of bootstrap.policies) {
+            const validated = validateAndClonePolicy(p);
+            if (seenBootstrapIds.has(validated.id)) {
+                throw new HisnError('CRYPTO_INTEGRITY', `معرّف سياسة مكرر داخل policyBootstrap: ${validated.id}`);
+            }
+            seenBootstrapIds.add(validated.id);
+            normalizedBootstrapPolicies.push(validated);
+        }
+        const expectedBootstrapHash = computePolicyConfigHash(normalizedBootstrapPolicies);
+        if (expectedBootstrapHash !== bootstrap.hash) {
+            throw new HisnError('CRYPTO_INTEGRITY', 'فشل التحقق من بصمة سياسات ABAC المعلّقة.');
+        }
     }
     if (!isPlainObject(raw.archivedPublicKeys)) {
         throw new HisnError('CRYPTO_INTEGRITY', 'أرشيف المفاتيح العامة تالف.');

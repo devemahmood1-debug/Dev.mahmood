@@ -1,0 +1,10 @@
+4c4582c15d3c1d8fed0a0ace07df5c2d4da5e5d7:src/core/validation.ts:generic-api-key:151
+4c4582c15d3c1d8fed0a0ace07df5c2d4da5e5d7:src/core/validation.ts:generic-api-key:153
+f955584c7b3daf847b884cf70de77388af54494d:tests/fuzz.mjs:generic-api-key:234
+f955584c7b3daf847b884cf70de77388af54494d:tests/fuzz.mjs:generic-api-key:244
+a840a38ec7dcc03cdf9da283201944b0991307cc:src/core/audit/audit-engine.ts:generic-api-key:57
+a840a38ec7dcc03cdf9da283201944b0991307cc:src/core/audit/audit-engine.ts:generic-api-key:59
+9b949d5c5a594830b3a09cfe2a83ffb2a3669e5b:dist-lib/src/core/selftest.js:generic-api-key:1625
+9b949d5c5a594830b3a09cfe2a83ffb2a3669e5b:src/core/selftest.ts:generic-api-key:2016
+70ca264faa9da4b5dceefbebf51fe4ad22857b88:dist-lib/src/core/selftest.js:generic-api-key:876
+70ca264faa9da4b5dceefbebf51fe4ad22857b88:src/core/selftest.ts:generic-api-key:1083

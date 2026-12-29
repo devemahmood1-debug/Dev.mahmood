@@ -3,6 +3,29 @@
 All notable changes to `hisn-auth` are documented in this file.
 This project follows [Semantic Versioning](https://semver.org/) (note: in `0.x.y`, breaking API changes increment the minor version `y`).
 
+## [Unreleased] (target package version: `0.5.0`)
+
+### Breaking Security Changes
+- Removed standalone `HisnCore.addPolicy()` / `removePolicy()` mutators. Initial ABAC policies must be supplied to `HisnCore.init({ policies })`, which validates and applies them atomically with creation of an empty vault. Existing and legacy vaults must use root-owner-authenticated `persistPolicies()`.
+- `HisnCore.listPolicies(sessionToken)` now requires a verified session with `audit:read`; unauthenticated policy introspection is removed.
+
+### Security Hardening
+- Prevented policy bootstrap injection into initialized vaults, including legacy vaults without a signed `policyConfig`.
+- Made initial ABAC policy bootstrap durable atomically with first root-owner registration: the new root owner's hybrid keys sign the policy snapshot and `POLICY_CONFIG_UPDATED` audit event in the same locked vault write.
+- Persisted a hash-checked pending ABAC bootstrap descriptor in pristine v3 vaults so independent core instances sharing storage rehydrate identical initial policies; conflicting configs and malformed descriptors fail closed, while each live core detects descriptor replacement/deletion after observing it. The pre-owner hash is not an external trust anchor.
+- Bound the default Vite development server to loopback (`127.0.0.1`); retained `dev:studio` as the explicit network-reachable preview mode.
+- Added adversarial regression coverage for fresh-vault bootstrap, atomic root-owner policy signing, existing/legacy vault rejection, SDK bootstrap, policy persistence across reload, authenticated policy inspection, idempotent SDK reopen with an identical signed policy set, and rejection of mismatches without storage mutation.
+- Serialized `verifyToken`, permission evaluation, and protected account/policy/audit reads with vault replacement through one storage lock; owner approvals are rechecked and consumed inside that transaction to prevent cross-vault snapshot races.
+- Added a deterministic gated-storage adversarial test that attempts `importBackup()` between a protected read's snapshot and authorization, and asserts both lock serialization and cross-vault token rejection.
+- Added a pre-enrollment external-configuration pin regression: a new core rejects a rewritten pending policy descriptor when the host re-supplies its expected bootstrap policy list.
+- Strengthened npm archive verification to require `package.json` and every declared export/bin target, and to reject additional private-key, database, backup, temporary, test, tooling, and CI artifacts.
+- Expanded CodeQL pull-request analysis to stacked and feature-target PRs, not only PRs targeting `main`.
+- Documented the downgrade boundary for the optional v3 `policyBootstrap` field: complete first-owner enrollment before using an older reader, and only downgrade to a release that supports signed `policyConfig`.
+- Added full-history Gitleaks scanning across fetched refs; ten reviewed `generic-api-key` false positives are allowlisted by exact fingerprint only and documented in `docs/GITLEAKS_ALLOWLIST.md`.
+- Pinned 16 third-party GitHub Actions to full commit SHAs and added CI enforcement, expanded 30 CODEOWNERS patterns, and documented the independent-review prerequisite.
+- Moved committed `dist-lib` parity verification before the build and added release gates for main-branch ancestry, full-history secret scanning, and pre-build distribution parity.
+- Added `CHANGELOG.md`, `docs/MIGRATION_GUIDE.md`, and `docs/API_AND_MIGRATION.md` to the published npm file allowlist; CI and Release now inspect the actual `npm pack --dry-run --json` manifest and fail if required docs/artifacts are missing or forbidden files are present.
+
 ## [0.4.0] - 2026-12-26
 
 ### Breaking Security Changes

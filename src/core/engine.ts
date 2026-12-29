@@ -312,7 +312,9 @@ export class HisnCore {
   private readonly requirePolicyConfig: boolean;
   private loadedPolicyFingerprint: string | null = null;
   private loadedPolicyVaultId: string | null = null;
+  private activePolicyVaultId: string | null = null;
   private readonly observedPolicyVaultIds = new Set<string>();
+  private readonly observedBootstrapPolicyHashes = new Map<string, string>();
   private readonly policy: PolicyEngine = new PolicyEngine();
   private readonly permissionEngine: PermissionEngine = new PermissionEngine(this.policy);
   private readonly sessionEngine: SessionEngine;
@@ -373,15 +375,69 @@ export class HisnCore {
     return state;
   }
 
-  async init(options?: { kdfProfile?: KdfProfileId; cipherSuite?: CipherSuiteId }): Promise<VaultState> {
+  async init(options?: {
+    kdfProfile?: KdfProfileId;
+    cipherSuite?: CipherSuiteId;
+    policies?: readonly AbacPolicy[];
+  }): Promise<VaultState> {
     return this.storage.withLock(async () => {
       const existing = await this.storage.read();
       if (existing) {
+        if (options?.policies !== undefined) {
+          const requestedPolicies = new PolicyEngine();
+          requestedPolicies.replacePolicies(options.policies);
+          const requestedHash = computePolicyConfigHash(requestedPolicies.listPolicies());
+
+          if (existing.policyBootstrap) {
+            // A pending bootstrap is unsigned; only the exact policy set originally staged may be re-supplied.
+            if (!constantTimeEqual(utf8ToBytes(requestedHash), utf8ToBytes(existing.policyBootstrap.hash))) {
+              throw new HisnError(
+                'FORBIDDEN',
+                'الخزنة تحتوي بيان تهيئة سياسات معلّقاً؛ يجب أن تطابق السياسات المقدمة البصمة المحفوظة أو تتركها غير محددة ليتم تحميلها تلقائياً.',
+              );
+            }
+          } else if (existing.policyConfig) {
+            // Idempotent reopen: accepting the exact signed policy set does not modify the vault.
+            // Any actual policy change remains restricted to root-owner-authenticated persistPolicies().
+            if (!constantTimeEqual(utf8ToBytes(requestedHash), utf8ToBytes(existing.policyConfig.hash))) {
+              throw new HisnError(
+                'FORBIDDEN',
+                'قائمة السياسات المقدمة تختلف عن لقطة ABAC الموقّعة؛ استخدم persistPolicies() بمصادقة المالك الجذري لتغييرها.',
+              );
+            }
+          } else if (options.policies.length > 0) {
+            throw new HisnError(
+              'FORBIDDEN',
+              'سياسات التهيئة مسموحة فقط عند إنشاء خزنة جديدة؛ لا يمكن حقنها في خزنة قائمة أو قديمة بلا توقيع.',
+            );
+          }
+        }
         this.assertPolicyConfigValid(existing, true);
         return existing;
       }
+
+      // Validate the complete bootstrap set before committing it to an empty vault.
+      const stagedPolicies = new PolicyEngine();
+      for (const policy of options?.policies ?? []) {
+        stagedPolicies.addPolicy(policy);
+      }
+      const normalizedPolicies = stagedPolicies.listPolicies();
       const state = this.createInitialState(options);
+      if (normalizedPolicies.length > 0) {
+        state.policyBootstrap = {
+          v: 1,
+          hash: computePolicyConfigHash(normalizedPolicies),
+          policies: normalizedPolicies,
+        };
+      }
       await this.storage.write(state);
+      this.observePolicyVault(state);
+      this.policy.replacePolicies(normalizedPolicies);
+      if (state.policyBootstrap) {
+        this.observedBootstrapPolicyHashes.set(state.vaultId, state.policyBootstrap.hash);
+        this.loadedPolicyVaultId = state.vaultId;
+        this.loadedPolicyFingerprint = `${state.vaultId}:bootstrap:${state.policyBootstrap.hash}`;
+      }
       return state;
     });
   }
@@ -393,6 +449,7 @@ export class HisnCore {
       return existing;
     }
     const state = this.createInitialState();
+    this.observePolicyVault(state);
     await this.storage.write(state);
     return state;
   }
@@ -635,12 +692,44 @@ export class HisnCore {
 
   private verifyPolicyConfigInternal(state: VaultState): { valid: boolean; reason: string | null } {
     const pc = state.policyConfig;
+    const pending = state.policyBootstrap;
     const hasAccounts = Object.keys(state.accounts).length > 0;
     const policyWasEverPersisted =
       this.observedPolicyVaultIds.has(state.vaultId) ||
       state.auditLog.some((e) => e.type === 'POLICY_CONFIG_UPDATED');
 
+    if (pending) {
+      if (
+        pc ||
+        hasAccounts ||
+        state.rootOwnerId !== null ||
+        state.rootOwnerPublicKeys !== null ||
+        state.manifest !== null
+      ) {
+        return { valid: false, reason: 'بيانات تهيئة السياسات المعلّقة موجودة خارج مرحلة إنشاء الخزنة الفارغة.' };
+      }
+      let pendingHash: string;
+      try {
+        pendingHash = computePolicyConfigHash(pending.policies);
+      } catch {
+        return { valid: false, reason: 'قائمة سياسات التهيئة المعلّقة تالفة.' };
+      }
+      if (!constantTimeEqual(utf8ToBytes(pendingHash), utf8ToBytes(pending.hash))) {
+        return { valid: false, reason: 'فشل التحقق من بصمة سياسات التهيئة المعلّقة.' };
+      }
+      const previouslyObservedHash = this.observedBootstrapPolicyHashes.get(state.vaultId);
+      if (previouslyObservedHash && previouslyObservedHash !== pending.hash) {
+        return { valid: false, reason: 'تغيرت بصمة بيان تهيئة السياسات بعد أن اعتمدها مثيل النواة الحالي.' };
+      }
+    }
+
     if (!pc) {
+      if (this.observedBootstrapPolicyHashes.has(state.vaultId) && !pending) {
+        return {
+          valid: false,
+          reason: 'تم حذف بيان تهيئة سياسات ABAC قبل اعتماد المالك الجذري.',
+        };
+      }
       if (policyWasEverPersisted) {
         return {
           valid: false,
@@ -704,26 +793,54 @@ export class HisnCore {
     this.loadedPolicyVaultId = null;
     if (clearObserved) {
       this.observedPolicyVaultIds.clear();
+      this.observedBootstrapPolicyHashes.clear();
+      this.activePolicyVaultId = null;
     }
   }
 
+  private observePolicyVault(state: VaultState): void {
+    // Track even vaults without policyConfig: bootstrap-only in-memory policies must
+    // never bleed into a different vault that happens to have no persisted policy snapshot.
+    if (this.activePolicyVaultId !== null && this.activePolicyVaultId !== state.vaultId) {
+      this.resetPolicyState(false);
+    }
+    this.activePolicyVaultId = state.vaultId;
+  }
+
   private syncPersistedPoliciesIfPresent(state: VaultState): void {
-    // Switching to a different vault on the same HisnCore instance must never carry over
-    // in-memory ABAC policies from the previously loaded vault.
+    this.observePolicyVault(state);
     if (this.loadedPolicyVaultId !== null && this.loadedPolicyVaultId !== state.vaultId) {
       this.resetPolicyState(false);
     }
+
     const pc = state.policyConfig;
+    const pending = state.policyBootstrap;
     const mustCheck =
       Boolean(pc) ||
+      Boolean(pending) ||
       this.observedPolicyVaultIds.has(state.vaultId) ||
+      this.observedBootstrapPolicyHashes.has(state.vaultId) ||
       state.auditLog.some((e) => e.type === 'POLICY_CONFIG_UPDATED');
     if (!mustCheck) return;
+
     const check = this.verifyPolicyConfigInternal(state);
     if (!check.valid) {
       throw new HisnError('CRYPTO_INTEGRITY', check.reason ?? 'فشل التحقق من سلامة سياسات ABAC المحفوظة.');
     }
+
+    if (pending) {
+      this.observedBootstrapPolicyHashes.set(state.vaultId, pending.hash);
+      const fp = `${state.vaultId}:bootstrap:${pending.hash}`;
+      if (this.loadedPolicyFingerprint !== fp) {
+        this.policy.replacePolicies(pending.policies);
+        this.loadedPolicyFingerprint = fp;
+        this.loadedPolicyVaultId = state.vaultId;
+      }
+      return;
+    }
+
     if (pc) {
+      this.observedBootstrapPolicyHashes.delete(state.vaultId);
       this.observedPolicyVaultIds.add(state.vaultId);
       const fp = `${state.vaultId}:${pc.version}:${pc.hash}`;
       if (this.loadedPolicyFingerprint !== fp) {
@@ -735,15 +852,31 @@ export class HisnCore {
   }
 
   private assertPolicyConfigValid(state: VaultState, forceReload = false): void {
+    this.observePolicyVault(state);
     if (this.loadedPolicyVaultId !== null && this.loadedPolicyVaultId !== state.vaultId) {
       this.resetPolicyState(false);
     }
+
     const check = this.verifyPolicyConfigInternal(state);
     if (!check.valid) {
       throw new HisnError('CRYPTO_INTEGRITY', check.reason ?? 'فشل التحقق من سلامة سياسات ABAC المحفوظة.');
     }
+
+    const pending = state.policyBootstrap;
     const pc = state.policyConfig;
+    if (pending) {
+      this.observedBootstrapPolicyHashes.set(state.vaultId, pending.hash);
+      const fp = `${state.vaultId}:bootstrap:${pending.hash}`;
+      if (forceReload || this.loadedPolicyFingerprint !== fp) {
+        this.policy.replacePolicies(pending.policies);
+        this.loadedPolicyFingerprint = fp;
+        this.loadedPolicyVaultId = state.vaultId;
+      }
+      return;
+    }
+
     if (pc) {
+      this.observedBootstrapPolicyHashes.delete(state.vaultId);
       this.observedPolicyVaultIds.add(state.vaultId);
       const fp = `${state.vaultId}:${pc.version}:${pc.hash}`;
       if (forceReload || this.loadedPolicyFingerprint !== fp) {
@@ -1206,6 +1339,7 @@ export class HisnCore {
         state.accounts[username] = record;
 
         let rootFp: string | null = null;
+        let bootstrapPolicySnapshot: PolicyConfigSnapshot | null = null;
         if (isFirstAccount) {
           state.rootOwnerId = accountId;
           state.rootOwnerPublicKeys = { ...publicKeys };
@@ -1215,6 +1349,35 @@ export class HisnCore {
             pqSecret: identity.mlDsa87Secret,
           }, [username]);
           rootFp = rootOwnerFingerprint(publicKeys.ed25519, publicKeys.mlDsa87);
+
+          // Persist bootstrap ABAC policies atomically with the first root-owner account.
+          // This prevents a registered vault from carrying an unsigned, memory-only policy set.
+          const bootstrapPolicies = state.policyBootstrap?.policies ?? [];
+          if (bootstrapPolicies.length > 0) {
+            const bootstrapEngine = new PolicyEngine();
+            bootstrapEngine.replacePolicies(bootstrapPolicies);
+            const base = bootstrapEngine.exportPolicySnapshot(1);
+            const unsignedSnapshot: PolicyConfigSnapshot = {
+              ...base,
+              signerId: accountId,
+              ed25519Sig: '',
+              mlDsa87Sig: '',
+            };
+            const signatures = hybridSign(
+              canonicalPolicyConfigContent(unsignedSnapshot, state.vaultId),
+              identity.ed25519Secret,
+              identity.mlDsa87Secret,
+            );
+            const snapshot: PolicyConfigSnapshot = {
+              ...base,
+              signerId: accountId,
+              ed25519Sig: bytesToBase64Url(signatures.ed25519Sig),
+              mlDsa87Sig: bytesToBase64Url(signatures.mlDsa87Sig),
+            };
+            state.policyConfig = snapshot;
+            delete state.policyBootstrap;
+            bootstrapPolicySnapshot = snapshot;
+          }
         } else if (rootSigner) {
           state.manifest = this.signManifest(state, {
             id: rootSigner.record.id,
@@ -1233,7 +1396,25 @@ export class HisnCore {
           `username=${username} role=${role} kdf=${kdfProfile} suite=${cipherSuite}`,
           { ed25519Secret: identity.ed25519Secret, mlDsa87Secret: identity.mlDsa87Secret },
         );
+        if (bootstrapPolicySnapshot) {
+          this.appendAudit(
+            state,
+            'POLICY_CONFIG_UPDATED',
+            accountId,
+            `version=${bootstrapPolicySnapshot.version} count=${bootstrapPolicySnapshot.policies.length} hash=${bootstrapPolicySnapshot.hash.slice(0, 16)}`,
+            {
+              ed25519Secret: identity.ed25519Secret,
+              mlDsa87Secret: identity.mlDsa87Secret,
+            },
+          );
+        }
         await this.storage.write(state);
+        if (state.policyConfig) {
+          this.observedBootstrapPolicyHashes.delete(state.vaultId);
+          this.observedPolicyVaultIds.add(state.vaultId);
+          this.loadedPolicyVaultId = state.vaultId;
+          this.loadedPolicyFingerprint = `${state.vaultId}:${state.policyConfig.version}:${state.policyConfig.hash}`;
+        }
 
         const { token } = this.issueToken(state, record, payload, input.ttlSeconds);
         return {
@@ -1522,6 +1703,20 @@ export class HisnCore {
     requiredPermission?: Permission | string,
     context?: AuthorizationContext,
   ): Promise<VerifiedSession> {
+    return this.storage.withLock(() => this.verifyTokenUnlocked(token, requiredPermission, context));
+  }
+
+  /**
+   * Verifies a session while the caller owns the storage transaction lock.
+   * Keeping state read, policy synchronization, authorization, and approval consumption
+   * inside one transaction prevents a concurrent vault replacement from validating a
+   * token against one vault and returning a decision/data snapshot from another.
+   */
+  private async verifyTokenUnlocked(
+    token: string,
+    requiredPermission?: Permission | string,
+    context?: AuthorizationContext,
+  ): Promise<VerifiedSession> {
     const state = await this.storage.read();
     if (!state) {
       throw new HisnError('TOKEN_INVALID', 'الخزنة غير مهيّأة.');
@@ -1568,27 +1763,26 @@ export class HisnCore {
         if (!context?.ownerApproval) {
           throw new HisnError('APPROVAL_REQUIRED', decision.reason);
         }
-        await this.storage.withLock(async () => {
-          const lockedState = await this.ensureStateUnlocked();
-          this.assertPolicyConfigValid(lockedState);
-          const recheck = this.permissionEngine.evaluate({
-            accountId: record.id,
-            username: record.username,
-            role: record.role,
-            permission: requiredPermission,
-            resource: context?.resource,
-            action: context?.action,
-            deviceId: claims.deviceId,
-            mfaAuthenticated: claims.mfa === true,
-          });
-          if (recheck.status !== 'PENDING_OWNER_APPROVAL') {
-            if (recheck.status !== 'ALLOW') {
-              throw new HisnError('FORBIDDEN', recheck.reason);
-            }
-            return;
+        // The entire verification already runs under the storage lock. Re-check the
+        // decision against this exact state before consuming the single-use approval.
+        this.assertPolicyConfigValid(state);
+        const recheck = this.permissionEngine.evaluate({
+          accountId: record.id,
+          username: record.username,
+          role: record.role,
+          permission: requiredPermission,
+          resource: context?.resource,
+          action: context?.action,
+          deviceId: claims.deviceId,
+          mfaAuthenticated: claims.mfa === true,
+        });
+        if (recheck.status !== 'PENDING_OWNER_APPROVAL') {
+          if (recheck.status !== 'ALLOW') {
+            throw new HisnError('FORBIDDEN', recheck.reason);
           }
+        } else {
           this.permissionEngine.verifyAndConsumeOwnerApproval(
-            lockedState,
+            state,
             context.ownerApproval,
             {
               requesterId: record.id,
@@ -1597,8 +1791,8 @@ export class HisnCore {
               action: context.action,
             },
           );
-          await this.storage.write(lockedState);
-        });
+          await this.storage.write(state);
+        }
       } else if (decision.status !== 'ALLOW') {
         throw new HisnError('FORBIDDEN', decision.reason);
       }
@@ -1623,62 +1817,42 @@ export class HisnCore {
     permission: string,
     context?: { resource?: string; action?: string },
   ): Promise<AccessDecision> {
-    const verified = await this.verifyToken(token);
-    return this.permissionEngine.evaluate({
-      accountId: verified.account.id,
-      username: verified.account.username,
-      role: verified.account.role,
-      permission,
-      resource: context?.resource,
-      action: context?.action,
-      deviceId: verified.claims.deviceId,
-      mfaAuthenticated: verified.claims.mfa === true,
+    return this.storage.withLock(async () => {
+      const verified = await this.verifyTokenUnlocked(token);
+      return this.permissionEngine.evaluate({
+        accountId: verified.account.id,
+        username: verified.account.username,
+        role: verified.account.role,
+        permission,
+        resource: context?.resource,
+        action: context?.action,
+        deviceId: verified.claims.deviceId,
+        mfaAuthenticated: verified.claims.mfa === true,
+      });
     });
   }
 
   /**
-   * Returns active ABAC policies.
-   * When a session token is provided (or required via `requireSession`), verifies `audit:read`.
-   * Note: `PolicyEngine.listPolicies()` remains pure for unit tests/internal serialization.
+   * Returns active ABAC policies only to a caller with a verified session and `audit:read`.
+   * Policy definitions can contain account identifiers, device identifiers, and resource metadata.
    */
-  listPolicies(): AbacPolicy[] {
-    return this.policy.listPolicies();
+  async listPolicies(sessionToken: string): Promise<AbacPolicy[]> {
+    return this.listPoliciesAuthorized(sessionToken);
   }
 
   /**
    * Authenticated read of active ABAC policies (enforces `audit:read` on populated vaults).
    */
   async listPoliciesAuthorized(sessionToken: string): Promise<AbacPolicy[]> {
-    const state = await this.storage.read();
-    if (state) {
+    return this.storage.withLock(async () => {
+      const state = await this.storage.read();
+      if (!state || (Object.keys(state.accounts).length === 0 && state.rootOwnerId === null)) {
+        throw new HisnError('FORBIDDEN', 'قراءة سياسات ABAC تتطلب خزنة مهيّأة وجلسة موثقة تملك audit:read.');
+      }
       this.syncPersistedPoliciesIfPresent(state);
-    }
-    await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:policies');
-    return this.policy.listPolicies();
-  }
-
-  /**
-   * Stages an ABAC policy ONLY before a signed `policyConfig` has been persisted.
-   * Once a signed `policyConfig` exists, mutations require root-owner-authenticated `persistPolicies()`.
-   */
-  addPolicy(policy: AbacPolicy): void {
-    if (this.loadedPolicyFingerprint !== null) {
-      throw new HisnError(
-        'FORBIDDEN',
-        'لا يمكن تعديل سياسات ABAC النشطة دون مصادقة المالك الجذري عبر persistPolicies().',
-      );
-    }
-    this.policy.addPolicy(policy);
-  }
-
-  removePolicy(policyId: string): boolean {
-    if (this.loadedPolicyFingerprint !== null) {
-      throw new HisnError(
-        'FORBIDDEN',
-        'لا يمكن حذف سياسات ABAC النشطة دون مصادقة المالك الجذري عبر persistPolicies().',
-      );
-    }
-    return this.policy.removePolicy(policyId);
+      await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:policies');
+      return this.policy.listPolicies();
+    });
   }
 
   /**
@@ -1826,7 +2000,8 @@ export class HisnCore {
     if (!sessionToken || typeof sessionToken !== 'string' || sessionToken.trim().length === 0) {
       throw new HisnError('FORBIDDEN', `قراءة (${resource}) تتطلب رمز جلسة صالح يملك صلاحية ${permission}.`);
     }
-    const verified = await this.verifyToken(sessionToken, permission, { resource, action: 'read' });
+    // All callers of this helper hold the storage transaction lock.
+    const verified = await this.verifyTokenUnlocked(sessionToken, permission, { resource, action: 'read' });
     if (!verified.valid) {
       throw new HisnError('FORBIDDEN', `صلاحية ${permission} مرفوضة.`);
     }
@@ -1837,12 +2012,14 @@ export class HisnCore {
    * On populated vaults, strictly requires a verified session with `accounts:read` (`owner`/`admin`).
    */
   async listAccounts(sessionToken?: string): Promise<AccountSummary[]> {
-    const state = await this.storage.read();
-    if (!state) return [];
-    await this.assertAuthorizedRead(state, sessionToken, 'accounts:read', 'vault:accounts');
-    return Object.values(state.accounts)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .map(toSummary);
+    return this.storage.withLock(async () => {
+      const state = await this.storage.read();
+      if (!state) return [];
+      await this.assertAuthorizedRead(state, sessionToken, 'accounts:read', 'vault:accounts');
+      return Object.values(state.accounts)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .map(toSummary);
+    });
   }
 
   async getVaultSummary() {
@@ -1909,10 +2086,12 @@ export class HisnCore {
     externalCheckpoint?: SignedAuditCheckpoint,
     sessionToken?: string,
   ): Promise<AuditExportReport | null> {
-    const state = await this.storage.read();
-    if (!state) return null;
-    await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:audit');
-    return buildAuditExportReport(state, externalCheckpoint);
+    return this.storage.withLock(async () => {
+      const state = await this.storage.read();
+      if (!state) return null;
+      await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:audit');
+      return buildAuditExportReport(state, externalCheckpoint);
+    });
   }
 
   /**
@@ -1951,10 +2130,12 @@ export class HisnCore {
    * On populated vaults, strictly requires a verified session with `audit:read` (`owner`/`admin`).
    */
   async getAuditLog(sessionToken?: string): Promise<AuditEntry[]> {
-    const state = await this.storage.read();
-    if (!state) return [];
-    await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:audit');
-    return [...state.auditLog];
+    return this.storage.withLock(async () => {
+      const state = await this.storage.read();
+      if (!state) return [];
+      await this.assertAuthorizedRead(state, sessionToken, 'audit:read', 'vault:audit');
+      return [...state.auditLog];
+    });
   }
 
   async getAuditCheckpoint(): Promise<SignedAuditCheckpoint | null> {
@@ -2921,12 +3102,18 @@ export class HisnCore {
         zeroize(salt, plaintext, derived.aesSivKey, derived.xchachaKey, derived.authVerifier);
       }
       await this.storage.write(restoredToWrite);
+      this.resetPolicyState(true);
+      this.activePolicyVaultId = restoredToWrite.vaultId;
       if (restoredToWrite.policyConfig) {
-        this.resetPolicyState(true);
         this.policy.replacePolicies(restoredToWrite.policyConfig.policies);
         this.observedPolicyVaultIds.add(restoredToWrite.vaultId);
         this.loadedPolicyVaultId = restoredToWrite.vaultId;
         this.loadedPolicyFingerprint = `${restoredToWrite.vaultId}:${restoredToWrite.policyConfig.version}:${restoredToWrite.policyConfig.hash}`;
+      } else if (restoredToWrite.policyBootstrap) {
+        this.policy.replacePolicies(restoredToWrite.policyBootstrap.policies);
+        this.observedBootstrapPolicyHashes.set(restoredToWrite.vaultId, restoredToWrite.policyBootstrap.hash);
+        this.loadedPolicyVaultId = restoredToWrite.vaultId;
+        this.loadedPolicyFingerprint = `${restoredToWrite.vaultId}:bootstrap:${restoredToWrite.policyBootstrap.hash}`;
       } else {
         this.resetPolicyState(true);
       }

@@ -251,12 +251,7 @@ export const Hisn = {
       requirePolicyConfig: options.security?.requirePolicyConfig,
       challengeStore: options.challengeStore,
     });
-    if (options.policies) {
-      for (const p of options.policies) {
-        core.addPolicy(p);
-      }
-    }
-    await core.init();
+    await core.init({ policies: options.policies });
 
     return {
       accounts: {
@@ -291,7 +286,7 @@ export const Hisn = {
             action: input.action,
           }),
         setRole: (ownerAuth, targetUsername, role) => core.setRole(ownerAuth, targetUsername, role),
-        listPolicies: (sessionToken) => core.listPoliciesAuthorized(sessionToken),
+        listPolicies: (sessionToken) => core.listPolicies(sessionToken),
         persistPolicies: (ownerAuth, policies) => core.persistPolicies(ownerAuth, policies),
       },
       totp: {

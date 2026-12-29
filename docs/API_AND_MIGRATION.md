@@ -1,4 +1,4 @@
-# API Reference, Compatibility & Migration Guide — `hisn-auth` v0.4.0
+# API Reference, Compatibility & Migration Guide — `hisn-auth` v0.5.0
 
 ## 1. Public Entry Points
 
@@ -71,6 +71,13 @@ const hisn = await Hisn.create({
 ```
 
 ## 4. Migration Guide (`0.3.0` → `0.4.0`)
+
+### v0.5.0 security API changes
+- Standalone `HisnCore.addPolicy()` / `removePolicy()` mutators have been removed. Supply initial policies through `await core.init({ policies })`; validation, empty-storage verification, and vault creation occur atomically under the storage lock.
+- Bootstrap policies may be supplied through `Hisn.create({ policies })` or `core.init({ policies })` on a new vault. On reopen, an explicit list is accepted only when its canonical hash matches the verified signed `policyConfig` already stored; this path is read-only and idempotent. Differing lists and all bootstrap injection into legacy vaults without signed `policyConfig` are rejected.
+- Initial bootstrap policies are stored as a hash-checked `policyBootstrap` descriptor on the pristine v3 state. Because strict older readers may reject this optional field, do not downgrade while it is pending; complete first-owner enrollment and use only a downgrade target that supports the signed `policyConfig` format. Any core instance sharing that storage rehydrates the same policy list; a conflicting list is rejected. First root-owner `register()` signs the snapshot and audit event and removes the descriptor in the same storage write. Re-supplying the identical, already signed list during SDK reopen does not change the snapshot version or storage. Before root enrollment, the descriptor is not an external trust anchor: if storage is untrusted, supply the host-configured `policies` list on every reopen to pin the expected hash; omitting it accepts the storage's trust-on-first-use state.
+- To change policies on an existing vault, use `await hisn.permissions.persistPolicies(ownerAuth, policies)` (or `core.persistPolicies(ownerAuth, policies)`). This path authenticates the root owner and signs the policy snapshot.
+- `HisnCore.listPolicies(sessionToken)` is asynchronous and requires a verified session with `audit:read`. Replace unauthenticated `core.listPolicies()` calls with `await core.listPolicies(sessionToken)`.
 
 - **Default `MemoryChallengeStore` / `Hisn` / `HisnCore` / CLI callers:** No breaking changes required.
 - **Custom `ChallengeStore` implementers (Breaking Change):**
