@@ -13,7 +13,7 @@ import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { HisnError, } from './types.js';
-export const KDF_PROFILES = {
+const KDF_PROFILE_ENTRIES = {
     interactive: {
         id: 'interactive',
         alg: 'argon2id',
@@ -42,7 +42,12 @@ export const KDF_PROFILES = {
         labelEn: 'Paranoid (128 MiB, t=4, p=1)',
     },
 };
-export const KDF_LIMITS = {
+// KDF profiles are immutable security parameters, not runtime extension points.
+for (const profile of Object.values(KDF_PROFILE_ENTRIES)) {
+    Object.freeze(profile);
+}
+export const KDF_PROFILES = Object.freeze(KDF_PROFILE_ENTRIES);
+export const KDF_LIMITS = Object.freeze({
     minM: 16384, // 16 MiB
     maxM: 262144, // 256 MiB
     minT: 2,
@@ -52,7 +57,7 @@ export const KDF_LIMITS = {
     maxWorkUnits: 1_048_576, // m * t cap to bound CPU/memory DoS
     minSaltBytes: 16,
     maxSaltBytes: 64,
-};
+});
 export function assertValidKdfParams(kdf) {
     if (!kdf || typeof kdf !== 'object') {
         throw new HisnError('CRYPTO_INTEGRITY', 'معاملات اشتقاق المفتاح (Argon2id) مفقودة أو غير صالحة.');
