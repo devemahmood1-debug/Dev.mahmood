@@ -407,6 +407,40 @@ function verifyLatestPolicyConfigAuditEvidence(state: VaultState): LatestPolicyA
     return invalid('رأس نقطة تثبيت سجل التدقيق أو مفاتيح موقّعها غير متطابقة.');
   }
 
+  const expectedEventPrevHash = latestIndex === 0 ? 'GENESIS' : state.auditLog[latestIndex - 1]?.hash;
+  if (!expectedEventPrevHash || !constantTimeEqual(utf8ToBytes(event.prevHash), utf8ToBytes(expectedEventPrevHash))) {
+    return invalid('آخر حدث سياسة موقّع غير متصل بالسجل السابق.');
+  }
+  let chainHash = event.hash;
+  for (let i = latestIndex + 1; i <= checkpoint.index; i++) {
+    const chainedEvent = state.auditLog[i];
+    if (
+      !chainedEvent ||
+      chainedEvent.index !== i ||
+      !constantTimeEqual(utf8ToBytes(chainedEvent.prevHash), utf8ToBytes(chainHash))
+    ) {
+      return invalid('سلسلة سجل التدقيق بين تحديث السياسة ونقطة التثبيت غير متصلة.');
+    }
+    const chainedHash = sha512Base64Url(
+      canonicalAuditContent({
+        index: chainedEvent.index,
+        timestamp: chainedEvent.timestamp,
+        type: chainedEvent.type,
+        actorId: chainedEvent.actorId,
+        detail: chainedEvent.detail,
+        prevHash: chainedEvent.prevHash,
+        expectSig: chainedEvent.expectSig,
+      }),
+    );
+    if (!constantTimeEqual(utf8ToBytes(chainedHash), utf8ToBytes(chainedEvent.hash))) {
+      return invalid('فشلت إعادة حساب سلسلة سجل التدقيق بين تحديث السياسة ونقطة التثبيت.');
+    }
+    chainHash = chainedEvent.hash;
+  }
+  if (!constantTimeEqual(utf8ToBytes(chainHash), utf8ToBytes(checkpoint.headHash))) {
+    return invalid('رأس نقطة التثبيت لا يرتبط بآخر حدث موقّع لتحديث سياسات ABAC.');
+  }
+
   try {
     const checkpointSignature = hybridVerify(
       canonicalCheckpointContent({
