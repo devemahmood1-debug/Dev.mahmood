@@ -1585,6 +1585,11 @@ export class HisnCore {
       const unlocked = await this.authenticateAndUnlock(state, username, password, totpCode, Date.now());
       try {
         if (!unlocked.payload.trustedDevices) unlocked.payload.trustedDevices = {};
+        const previousPublicKey = unlocked.payload.trustedDevices[safeDeviceId];
+        const keyReplaced = previousPublicKey !== undefined && previousPublicKey !== deviceEd25519PublicBase64Url;
+        if (keyReplaced && unlocked.record.tokenVersion >= Number.MAX_SAFE_INTEGER) {
+          throw new HisnError('CAPACITY_EXCEEDED', 'وصل إصدار رموز الحساب إلى الحد الرقمي الآمن؛ لا يمكن تدوير جلسات الأجهزة بأمان.');
+        }
         unlocked.payload.trustedDevices[safeDeviceId] = deviceEd25519PublicBase64Url;
         unlocked.record.encryptedPayload = this.encryptPayload(
           unlocked.dek,
@@ -1592,10 +1597,21 @@ export class HisnCore {
           unlocked.record.id,
           unlocked.record.encryptedPayload.suite,
         );
-        this.appendAudit(state, 'DEVICE_REGISTERED', unlocked.record.id, `device=${safeDeviceId}`, {
-          ed25519Secret: unlocked.edSecret,
-          mlDsa87Secret: unlocked.pqSecret,
-        });
+        if (keyReplaced) {
+          // Replacing a trusted key invalidates every session previously authenticated as this device ID.
+          unlocked.record.tokenVersion += 1;
+        }
+        unlocked.record.updatedAt = new Date().toISOString();
+        this.appendAudit(
+          state,
+          'DEVICE_REGISTERED',
+          unlocked.record.id,
+          `device=${safeDeviceId} keyReplaced=${keyReplaced ? 1 : 0} tokenVersion=${unlocked.record.tokenVersion}`,
+          {
+            ed25519Secret: unlocked.edSecret,
+            mlDsa87Secret: unlocked.pqSecret,
+          },
+        );
         await this.storage.write(state);
         return { deviceId: safeDeviceId };
       } finally {
