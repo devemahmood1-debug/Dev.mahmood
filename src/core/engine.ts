@@ -75,6 +75,8 @@ import {
   AuditExportReport,
   appendAuditEntry,
   buildAuditExportReport,
+  canonicalAuditContent,
+  canonicalCheckpointContent,
   createSignedAuditCheckpoint,
   getKnownSigningKeys,
   verifyAuditLogState,
@@ -267,6 +269,176 @@ function canonicalPolicyConfigContent(
   vaultId: string,
 ): Uint8Array {
   return utf8ToBytes(JSON.stringify([pc.v, pc.version, vaultId, pc.hash, pc.updatedAt, pc.signerId ?? '']));
+}
+
+interface LatestPolicyAuditEvidence {
+  exists: boolean;
+  valid: boolean;
+  version: number | null;
+  count: number | null;
+  hashPrefix: string | null;
+  signerId: string | null;
+  index: number | null;
+  reason: string | null;
+}
+
+/**
+ * Binds the active policy snapshot to the latest root-owner-signed policy audit event.
+ * This detects policyConfig-only rollback while preserving the documented external-anchor
+ * requirement for whole-vault rollback.
+ */
+function verifyLatestPolicyConfigAuditEvidence(state: VaultState): LatestPolicyAuditEvidence {
+  let latestIndex = -1;
+  for (let i = state.auditLog.length - 1; i >= 0; i--) {
+    if (state.auditLog[i]?.type === 'POLICY_CONFIG_UPDATED') {
+      latestIndex = i;
+      break;
+    }
+  }
+
+  if (latestIndex === -1) {
+    return {
+      exists: false,
+      valid: true,
+      version: null,
+      count: null,
+      hashPrefix: null,
+      signerId: null,
+      index: null,
+      reason: null,
+    };
+  }
+
+  const invalid = (reason: string): LatestPolicyAuditEvidence => ({
+    exists: true,
+    valid: false,
+    version: null,
+    count: null,
+    hashPrefix: null,
+    signerId: null,
+    index: latestIndex,
+    reason,
+  });
+  const event = state.auditLog[latestIndex];
+  if (
+    !event ||
+    event.index !== latestIndex ||
+    event.type !== 'POLICY_CONFIG_UPDATED' ||
+    event.expectSig !== true ||
+    !event.actorId ||
+    event.actorId !== state.rootOwnerId ||
+    typeof event.detail !== 'string'
+  ) {
+    return invalid('آخر حدث لتحديث سياسات ABAC ليس حدثاً صالحاً وموقّعاً من المالك الجذري.');
+  }
+
+  const match = /^version=(\\d+)\\s+count=(\\d+)\\s+hash=([A-Za-z0-9_-]{16,86})$/.exec(event.detail);
+  if (!match) {
+    return invalid('صيغة آخر حدث موقّع لتحديث سياسات ABAC غير معروفة أو تالفة.');
+  }
+  const version = Number(match[1]);
+  const count = Number(match[2]);
+  const hashPrefix = match[3];
+  if (
+    !Number.isSafeInteger(version) ||
+    version < 1 ||
+    !Number.isSafeInteger(count) ||
+    count < 0
+  ) {
+    return invalid('إصدار أو عدد سياسات ABAC في سجل التدقيق غير صالح.');
+  }
+
+  const eventKeys = getKnownSigningKeys(state, event.actorId);
+  if (!eventKeys || !event.ed25519Sig || !event.mlDsa87Sig) {
+    return invalid('مفاتيح أو تواقيع آخر حدث لتحديث سياسات ABAC مفقودة.');
+  }
+
+  try {
+    const eventHash = sha512Base64Url(
+      canonicalAuditContent({
+        index: event.index,
+        timestamp: event.timestamp,
+        type: event.type,
+        actorId: event.actorId,
+        detail: event.detail,
+        prevHash: event.prevHash,
+        expectSig: event.expectSig,
+      }),
+    );
+    if (!constantTimeEqual(utf8ToBytes(eventHash), utf8ToBytes(event.hash))) {
+      return invalid('بصمة آخر حدث لتحديث سياسات ABAC لا تطابق محتواه القانوني.');
+    }
+    const eventSignature = hybridVerify(
+      utf8ToBytes(event.hash),
+      strictBase64UrlToBytes(event.ed25519Sig),
+      strictBase64UrlToBytes(event.mlDsa87Sig),
+      strictBase64UrlToBytes(eventKeys.ed25519),
+      strictBase64UrlToBytes(eventKeys.mlDsa87),
+    );
+    if (!eventSignature.ed25519 || !eventSignature.mlDsa87) {
+      return invalid('التوقيع الهجين لآخر حدث لتحديث سياسات ABAC غير صالح.');
+    }
+  } catch {
+    return invalid('تعذر التحقق من البصمة أو التوقيع الهجين لآخر حدث لتحديث سياسات ABAC.');
+  }
+
+  const checkpoint = state.auditCheckpoint;
+  if (
+    !checkpoint ||
+    !Number.isSafeInteger(checkpoint.index) ||
+    !Number.isSafeInteger(checkpoint.length) ||
+    checkpoint.length !== checkpoint.index + 1 ||
+    checkpoint.index < latestIndex ||
+    checkpoint.index >= state.auditLog.length ||
+    !Number.isSafeInteger(checkpoint.signedCount) ||
+    checkpoint.signedCount < 1
+  ) {
+    return invalid('نقطة تثبيت سجل التدقيق لا تغطي آخر حدث لتحديث سياسات ABAC.');
+  }
+
+  const checkpointHead = state.auditLog[checkpoint.index];
+  const checkpointKeys = getKnownSigningKeys(state, checkpoint.signerId);
+  if (
+    !checkpointHead ||
+    checkpointHead.index !== checkpoint.index ||
+    !constantTimeEqual(utf8ToBytes(checkpointHead.hash), utf8ToBytes(checkpoint.headHash)) ||
+    !checkpointKeys
+  ) {
+    return invalid('رأس نقطة تثبيت سجل التدقيق أو مفاتيح موقّعها غير متطابقة.');
+  }
+
+  try {
+    const checkpointSignature = hybridVerify(
+      canonicalCheckpointContent({
+        index: checkpoint.index,
+        length: checkpoint.length,
+        headHash: checkpoint.headHash,
+        signedCount: checkpoint.signedCount,
+        signerId: checkpoint.signerId,
+        timestamp: checkpoint.timestamp,
+      }),
+      strictBase64UrlToBytes(checkpoint.ed25519Sig),
+      strictBase64UrlToBytes(checkpoint.mlDsa87Sig),
+      strictBase64UrlToBytes(checkpointKeys.ed25519),
+      strictBase64UrlToBytes(checkpointKeys.mlDsa87),
+    );
+    if (!checkpointSignature.ed25519 || !checkpointSignature.mlDsa87) {
+      return invalid('التوقيع الهجين لنقطة تثبيت سجل التدقيق غير صالح.');
+    }
+  } catch {
+    return invalid('تعذر التحقق من التوقيع الهجين لنقطة تثبيت سجل التدقيق.');
+  }
+
+  return {
+    exists: true,
+    valid: true,
+    version,
+    count,
+    hashPrefix,
+    signerId: event.actorId,
+    index: latestIndex,
+    reason: null,
+  };
 }
 
 
@@ -782,6 +954,27 @@ export class HisnCore {
     }
     if (!check.ed25519 || !check.mlDsa87) {
       return { valid: false, reason: 'فشل التحقق من التوقيع الهجين (Ed25519 + ML-DSA-87) لإعدادات سياسات ABAC.' };
+    }
+
+    const auditEvidence = verifyLatestPolicyConfigAuditEvidence(state);
+    if (!auditEvidence.valid) {
+      return {
+        valid: false,
+        reason: auditEvidence.reason ?? 'فشل التحقق من مرجع سجل التدقيق لإعدادات سياسات ABAC.',
+      };
+    }
+    if (
+      !auditEvidence.exists ||
+      auditEvidence.version !== pc.version ||
+      auditEvidence.count !== pc.policies.length ||
+      !auditEvidence.hashPrefix ||
+      !pc.hash.startsWith(auditEvidence.hashPrefix) ||
+      auditEvidence.signerId !== pc.signerId
+    ) {
+      return {
+        valid: false,
+        reason: 'لقطة سياسات ABAC لا تطابق أحدث حدث تحديث موقّع في سجل التدقيق؛ قد تكون قديمة أو مستبدلة.',
+      };
     }
 
     return { valid: true, reason: null };
@@ -1881,10 +2074,28 @@ export class HisnCore {
         if (owner.record.id !== targetState.rootOwnerId || owner.record.role !== 'owner') {
           throw new HisnError('FORBIDDEN', 'حفظ وتوقيع سياسات ABAC يتطلب المالك الجذري للخزنة (owner).');
         }
+        const auditEvidence = verifyLatestPolicyConfigAuditEvidence(targetState);
+        if (!auditEvidence.valid) {
+          throw new HisnError(
+            'CRYPTO_INTEGRITY',
+            auditEvidence.reason ?? 'لا يمكن إصلاح سياسات ABAC قبل التحقق من آخر حدث موقّع في سجل التدقيق.',
+          );
+        }
+        if (targetState.policyConfig && !auditEvidence.exists) {
+          throw new HisnError(
+            'CRYPTO_INTEGRITY',
+            'لقطة سياسات ABAC موجودة من دون حدث تحديث موقّع يمكن الاعتماد عليه؛ رُفض توليد إصدار جديد.',
+          );
+        }
+        const previousVersion = auditEvidence.version ?? 0;
+        if (previousVersion >= Number.MAX_SAFE_INTEGER) {
+          throw new HisnError('CAPACITY_EXCEEDED', 'وصل إصدار سياسات ABAC إلى الحد الرقمي الآمن ولا يمكن زيادته.');
+        }
+
         const nextList = policies !== undefined ? [...policies] : this.policy.listPolicies();
         const stagedEngine = new PolicyEngine();
         stagedEngine.replacePolicies(nextList);
-        const nextVersion = (targetState.policyConfig?.version ?? 0) + 1;
+        const nextVersion = previousVersion + 1;
         const base = stagedEngine.exportPolicySnapshot(nextVersion);
         const unsignedSnapshot: PolicyConfigSnapshot = {
           ...base,
@@ -1909,7 +2120,7 @@ export class HisnCore {
           targetState,
           'POLICY_CONFIG_UPDATED',
           owner.record.id,
-          `version=${snapshot.version} count=${snapshot.policies.length} hash=${snapshot.hash.slice(0, 16)}`,
+          `version=${snapshot.version} count=${snapshot.policies.length} hash=${snapshot.hash}`,
           { ed25519Secret: owner.edSecret, mlDsa87Secret: owner.pqSecret },
         );
         await this.storage.write(targetState);
