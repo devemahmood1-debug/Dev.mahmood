@@ -2846,6 +2846,75 @@ try {
     assert.equal(store.consumeIf('expired-digest-test', nowSec, () => true), null);
   });
 
+
+  // 49. Replacing a trusted device key must invalidate prior sessions and reject proofs from the old key.
+  await check('trusted-device-key-replacement-revokes-old-sessions-and-proof', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const password = 'D3vice!KeyRotate#2026';
+    const username = 'device_key_rotate';
+    const deviceId = 'primary-phone';
+    await core.register({ username, password });
+
+    const oldPrivateKey = randomBytes(32);
+    const newPrivateKey = randomBytes(32);
+    await core.registerDevice(username, password, deviceId, bytesToBase64Url(ed25519.getPublicKey(oldPrivateKey)));
+
+    const firstChallenge = await core.issueDeviceChallenge(username, deviceId);
+    const firstMessage = canonicalDeviceProofMessage(
+      firstChallenge.vaultId,
+      firstChallenge.challengeId,
+      firstChallenge.deviceId,
+      firstChallenge.challenge,
+      firstChallenge.expiresAt,
+    );
+    const oldProof = {
+      challengeId: firstChallenge.challengeId,
+      deviceId,
+      challenge: firstChallenge.challenge,
+      expiresAt: firstChallenge.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(firstMessage, oldPrivateKey)),
+    };
+    const oldSession = await core.login({ username, password, deviceProof: oldProof });
+    assert.equal((await core.verifyToken(oldSession.sessionToken)).valid, true);
+
+    // Replacing the key behind an existing device ID must invalidate tokens issued to the old key.
+    await core.registerDevice(username, password, deviceId, bytesToBase64Url(ed25519.getPublicKey(newPrivateKey)));
+    await assert.rejects(
+      () => core.verifyToken(oldSession.sessionToken),
+      (err) => err instanceof HisnError && err.code === 'TOKEN_INVALID',
+      'A session authenticated under the replaced device key must be invalidated.',
+    );
+
+    const nextChallenge = await core.issueDeviceChallenge(username, deviceId);
+    const nextMessage = canonicalDeviceProofMessage(
+      nextChallenge.vaultId,
+      nextChallenge.challengeId,
+      nextChallenge.deviceId,
+      nextChallenge.challenge,
+      nextChallenge.expiresAt,
+    );
+    const proofWithOldKey = {
+      challengeId: nextChallenge.challengeId,
+      deviceId,
+      challenge: nextChallenge.challenge,
+      expiresAt: nextChallenge.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(nextMessage, oldPrivateKey)),
+    };
+    await assert.rejects(
+      () => core.login({ username, password, deviceProof: proofWithOldKey }),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+      'The replaced device private key must no longer authenticate the device ID.',
+    );
+
+    const proofWithNewKey = {
+      ...proofWithOldKey,
+      signature: bytesToBase64Url(ed25519.sign(nextMessage, newPrivateKey)),
+    };
+    const newSession = await core.login({ username, password, deviceProof: proofWithNewKey });
+    assert.equal(newSession.claims.deviceId, deviceId);
+    assert.equal((await core.verifyToken(newSession.sessionToken)).valid, true);
+  });
+
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
 } finally {
   await fs.rm(tmpRoot, { recursive: true, force: true });
