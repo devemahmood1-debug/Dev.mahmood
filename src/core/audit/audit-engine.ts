@@ -8,6 +8,7 @@
  * - Cross-check detecting deletion of unexpired revoked JTIs from `revokedTokenIds`
  */
 
+import { createReadonlySet } from '../internal/readonly-collections.ts';
 import {
   base64UrlToBytes,
   bytesToBase64Url,
