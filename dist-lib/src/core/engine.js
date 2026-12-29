@@ -1296,9 +1296,19 @@ export class HisnCore {
             try {
                 if (!unlocked.payload.trustedDevices)
                     unlocked.payload.trustedDevices = {};
+                const previousPublicKey = unlocked.payload.trustedDevices[safeDeviceId];
+                const keyReplaced = previousPublicKey !== undefined && previousPublicKey !== deviceEd25519PublicBase64Url;
+                if (keyReplaced && unlocked.record.tokenVersion >= Number.MAX_SAFE_INTEGER) {
+                    throw new HisnError('CAPACITY_EXCEEDED', 'وصل إصدار رموز الحساب إلى الحد الرقمي الآمن؛ لا يمكن تدوير جلسات الأجهزة بأمان.');
+                }
                 unlocked.payload.trustedDevices[safeDeviceId] = deviceEd25519PublicBase64Url;
                 unlocked.record.encryptedPayload = this.encryptPayload(unlocked.dek, unlocked.payload, unlocked.record.id, unlocked.record.encryptedPayload.suite);
-                this.appendAudit(state, 'DEVICE_REGISTERED', unlocked.record.id, `device=${safeDeviceId}`, {
+                if (keyReplaced) {
+                    // Replacing a trusted key invalidates every session previously authenticated as this device ID.
+                    unlocked.record.tokenVersion += 1;
+                }
+                unlocked.record.updatedAt = new Date().toISOString();
+                this.appendAudit(state, 'DEVICE_REGISTERED', unlocked.record.id, `device=${safeDeviceId} keyReplaced=${keyReplaced ? 1 : 0} tokenVersion=${unlocked.record.tokenVersion}`, {
                     ed25519Secret: unlocked.edSecret,
                     mlDsa87Secret: unlocked.pqSecret,
                 });
@@ -2289,7 +2299,9 @@ export class HisnCore {
         return this.storage.withLock(async () => {
             const existing = await this.storage.read();
             let actingOwner = null;
-            if (existing && Object.keys(existing.accounts).length > 0) {
+            // Match exportBackup() and wipeVault(): a retained rootOwnerId means this is not an unowned empty vault.
+            if (existing &&
+                (Object.keys(existing.accounts).length > 0 || existing.rootOwnerId !== null)) {
                 if (!ownerAuth) {
                     throw new HisnError('FORBIDDEN', 'لا يمكن استبدال خزنة قائمة بدون مصادقة المالك الجذري (ownerAuth).');
                 }
