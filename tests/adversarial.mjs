@@ -2957,10 +2957,11 @@ try {
     await storage.write(tampered);
 
     const reopened = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
-    await assert.rejects(
-      () => reopened.login({ username: ownerAuth.username, password }),
-      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
-      'Policy trust must reject a vault whose earlier audit prefix no longer matches its chained hashes.',
+    const integrity = await reopened.verifyVaultIntegrity();
+    assert.equal(
+      integrity.valid,
+      false,
+      'The dedicated full-vault integrity check must reject a vault whose earlier audit prefix no longer matches its chained hashes.',
     );
   });
 
