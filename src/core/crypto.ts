@@ -22,7 +22,7 @@ import {
   PasswordAssessment,
 } from './types.ts';
 
-export const KDF_PROFILES: Record<KdfProfileId, KdfParams> = {
+const KDF_PROFILE_ENTRIES: Record<KdfProfileId, KdfParams> = {
   interactive: {
     id: 'interactive',
     alg: 'argon2id',
@@ -52,7 +52,14 @@ export const KDF_PROFILES: Record<KdfProfileId, KdfParams> = {
   },
 };
 
-export const KDF_LIMITS = {
+// KDF profiles are immutable security parameters, not runtime extension points.
+for (const profile of Object.values(KDF_PROFILE_ENTRIES)) {
+  Object.freeze(profile);
+}
+export const KDF_PROFILES: Readonly<Record<KdfProfileId, Readonly<KdfParams>>> =
+  Object.freeze(KDF_PROFILE_ENTRIES);
+
+export const KDF_LIMITS = Object.freeze({
   minM: 16384, // 16 MiB
   maxM: 262144, // 256 MiB
   minT: 2,
@@ -62,7 +69,7 @@ export const KDF_LIMITS = {
   maxWorkUnits: 1_048_576, // m * t cap to bound CPU/memory DoS
   minSaltBytes: 16,
   maxSaltBytes: 64,
-} as const;
+} as const);
 
 export function assertValidKdfParams(
   kdf: { alg?: unknown; m: unknown; t: unknown; p: unknown } | null | undefined,

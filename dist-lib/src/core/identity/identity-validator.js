@@ -6,9 +6,10 @@
  */
 import { constantTimeEqual, utf8ToBytes } from '../crypto.js';
 import { HisnError } from '../types.js';
-export const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-export const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
-export const DEVICE_ID_PATTERN = /^[a-zA-Z0-9._-]{3,64}$/;
+import { createReadonlySet } from '../internal/readonly-collections.js';
+export const FORBIDDEN_KEYS = createReadonlySet(['__proto__', 'constructor', 'prototype']);
+const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
+const DEVICE_ID_PATTERN = /^[a-zA-Z0-9._-]{3,64}$/;
 export function assertSafeKey(key, label) {
     if (typeof key !== 'string') {
         throw new HisnError('INVALID_INPUT', `${label} غير صالح.`);

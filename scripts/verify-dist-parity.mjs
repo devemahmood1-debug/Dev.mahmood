@@ -77,7 +77,24 @@ try {
     console.error('[verify-dist-parity] FAIL: dist-lib does not match fresh TypeScript output.');
     if (missing.length) console.error('  Missing from dist-lib:', missing);
     if (extra.length) console.error('  Extra in dist-lib:', extra);
-    if (mismatched.length) console.error('  Content mismatch:', mismatched);
+    if (mismatched.length) {
+      console.error('  Content mismatch:', mismatched);
+      // Print a unified diff on strict parity failures to make generated-artifact drift diagnosable.
+      for (const rel of mismatched) {
+        try {
+          const output = execFileSync('diff', ['-u', path.join(committedDist, rel), path.join(rebuiltDist, rel)], {
+            encoding: 'utf8',
+            maxBuffer: 8 * 1024 * 1024,
+          });
+          if (output) console.error(output);
+        } catch (diffError) {
+          const diffOutput = diffError && typeof diffError === 'object' && 'stdout' in diffError
+            ? String(diffError.stdout ?? '')
+            : '';
+          console.error(diffOutput || '  Unable to produce a unified diff on this host.');
+        }
+      }
+    }
     process.exitCode = 1;
   } else {
     console.log(`[verify-dist-parity] PASS: ${after.size} files in dist-lib match fresh tsc build byte-for-byte.`);

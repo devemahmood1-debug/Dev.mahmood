@@ -7,10 +7,11 @@
 
 import { constantTimeEqual, utf8ToBytes } from '../crypto.ts';
 import { AccountPublicKeys, HisnError } from '../types.ts';
+import { createReadonlySet } from '../internal/readonly-collections.ts';
 
-export const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-export const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
-export const DEVICE_ID_PATTERN = /^[a-zA-Z0-9._-]{3,64}$/;
+export const FORBIDDEN_KEYS: ReadonlySet<string> = createReadonlySet(['__proto__', 'constructor', 'prototype']);
+const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
+const DEVICE_ID_PATTERN = /^[a-zA-Z0-9._-]{3,64}$/;
 
 export function assertSafeKey(key: string, label: string): string {
   if (typeof key !== 'string') {

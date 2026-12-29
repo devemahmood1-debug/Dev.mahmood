@@ -27,7 +27,7 @@ export const MAX_USED_DEVICE_CHALLENGES = 10_000;
 export const MAX_ACCOUNTS_COUNT = 50_000;
 export const MAX_AUDIT_ENTRIES = 100_000;
 
-export const CRYPTO_KEY_LENGTHS = {
+export const CRYPTO_KEY_LENGTHS = Object.freeze({
   ed25519Public: 32,
   ed25519Secret: 32,
   ed25519Signature: 64,
@@ -41,7 +41,7 @@ export const CRYPTO_KEY_LENGTHS = {
   mlKem1024Ciphertext: 1568,
   aesGcmSivNonce: 12,
   xchachaNonce: 24,
-} as const;
+} as const);
 
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const VALID_ROLES = new Set<AccountRole>(['owner', 'admin', 'member', 'viewer']);
