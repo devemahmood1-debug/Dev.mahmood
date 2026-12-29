@@ -2846,6 +2846,125 @@ try {
     assert.equal(store.consumeIf('expired-digest-test', nowSec, () => true), null);
   });
 
+
+  // 49. ABAC policy snapshot rollback must be detected and owner repair must preserve monotonic versions.
+  await check('abac-policy-snapshot-rollback-detected-and-monotonic-repair', async () => {
+    const storage = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    const password = 'P0licy!Rollback#2026';
+    const ownerAuth = { username: 'policy_rollback_owner', password };
+
+    await core.register({ username: ownerAuth.username, password });
+    const v1 = await core.persistPolicies(ownerAuth, [
+      { id: 'policy-version-one', effect: 'deny', permissions: ['vault:read'] },
+    ]);
+    const v2 = await core.persistPolicies(ownerAuth, [
+      { id: 'policy-version-two', effect: 'deny', permissions: ['vault:read'] },
+    ]);
+    assert.equal(v1.version, 1);
+    assert.equal(v2.version, 2);
+
+    // Revert only policyConfig. Preserve the newer, signed audit event and checkpoint.
+    const tampered = await storage.read();
+    tampered.policyConfig = v1;
+    await storage.write(tampered);
+
+    const integrity = await core.verifyVaultIntegrity();
+    assert.equal(integrity.valid, false, 'A stale but individually signed policy snapshot must fail integrity verification.');
+    await assert.rejects(
+      () => core.login({ username: ownerAuth.username, password }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+      'Authentication must fail closed when policyConfig is older than its signed audit evidence.',
+    );
+
+    // The authenticated owner repair path must advance from the latest signed audit version (2), not stale config (1).
+    const v3 = await core.persistPolicies(ownerAuth, [
+      { id: 'policy-version-three', effect: 'deny', permissions: ['audit:read'] },
+    ]);
+    assert.equal(v3.version, 3, 'Policy repair must not reuse or reduce a previously signed version.');
+    const repaired = await storage.read();
+    const latestPolicyEvent = repaired.auditLog.filter((entry) => entry.type === 'POLICY_CONFIG_UPDATED').at(-1);
+    assert.match(latestPolicyEvent.detail, /^version=3\s+count=1\s+hash=[A-Za-z0-9_-]{16,86}$/);
+    assert.equal((await core.verifyVaultIntegrity()).valid, true, 'A correctly repaired policy snapshot must restore valid integrity.');
+  });
+
+
+  // 50. A valid policy event from a fork must not be spliceable into another signed checkpoint chain.
+  await check('abac-policy-audit-checkpoint-chain-splice-rejected', async () => {
+    const seedStorage = new MemoryStorageAdapter();
+    const seedCore = new HisnCore({ storage: seedStorage, defaultKdfProfile: 'interactive' });
+    const password = 'P0licy!Splice#2026';
+    const ownerAuth = { username: 'policy_splice_owner', password };
+    await seedCore.register({ username: ownerAuth.username, password });
+
+    // Fork the same signed vault so both branches share the same owner keys and pre-update audit history.
+    const seed = await seedStorage.read();
+    const storageA = new MemoryStorageAdapter();
+    const storageB = new MemoryStorageAdapter();
+    await storageA.write(seed);
+    await storageB.write(seed);
+    const coreA = new HisnCore({ storage: storageA, defaultKdfProfile: 'interactive' });
+    const coreB = new HisnCore({ storage: storageB, defaultKdfProfile: 'interactive' });
+    await coreA.init();
+    await coreB.init();
+
+    const policyA = await coreA.persistPolicies(ownerAuth, [
+      { id: 'fork-policy-a', effect: 'deny', permissions: ['vault:read'] },
+    ]);
+    await coreB.persistPolicies(ownerAuth, [
+      { id: 'fork-policy-b', effect: 'deny', permissions: ['audit:read'] },
+    ]);
+    // Advance branch B's signed checkpoint beyond its policy event.
+    await coreB.login({ username: ownerAuth.username, password });
+
+    const stateA = await storageA.read();
+    const stateB = await storageB.read();
+    const policyIndexA = stateA.auditLog.findIndex((entry) => entry.type === 'POLICY_CONFIG_UPDATED');
+    const policyIndexB = stateB.auditLog.findIndex((entry) => entry.type === 'POLICY_CONFIG_UPDATED');
+    assert.equal(policyIndexA, policyIndexB, 'Forked policy events should occupy the same index.');
+    assert.ok(stateB.auditCheckpoint.index > policyIndexB, 'Branch B checkpoint must cover a later signed event.');
+
+    // Transplant A's individually valid policy snapshot and event into B, but keep B's later checkpoint.
+    stateB.auditLog[policyIndexB] = stateA.auditLog[policyIndexA];
+    stateB.policyConfig = policyA;
+    await storageB.write(stateB);
+
+    const reopened = new HisnCore({ storage: storageB, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => reopened.login({ username: ownerAuth.username, password }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+      'A valid signed policy event disconnected from the current checkpoint chain must be rejected.',
+    );
+  });
+
+
+  // 51. Policy trust must fail closed if an earlier audit event is edited while its stored hash remains unchanged.
+  await check('abac-policy-trust-rejects-corrupted-audit-prefix', async () => {
+    const storage = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    const password = 'P0licy!AuditPrefix#2026';
+    const ownerAuth = { username: 'policy_audit_prefix_owner', password };
+    await core.register({ username: ownerAuth.username, password });
+    await core.persistPolicies(ownerAuth, [
+      { id: 'prefix-policy', effect: 'deny', permissions: ['vault:read'] },
+    ]);
+
+    const tampered = await storage.read();
+    const earlierEvent = tampered.auditLog.find((entry) => entry.type === 'ACCOUNT_REGISTER');
+    assert.ok(earlierEvent, 'The fixture must contain the initial account registration audit event.');
+    earlierEvent.detail = 'attacker-rewrote-earlier-audit-event';
+    // Keep the original hash, all later events, and the valid signed checkpoint unchanged.
+    await storage.write(tampered);
+
+    const reopened = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    const integrity = await reopened.verifyVaultIntegrity();
+    assert.equal(
+      integrity.valid,
+      false,
+      'The dedicated full-vault integrity check must reject a vault whose earlier audit prefix no longer matches its chained hashes.',
+    );
+  });
+
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
 } finally {
   await fs.rm(tmpRoot, { recursive: true, force: true });
