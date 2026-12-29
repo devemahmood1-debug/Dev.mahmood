@@ -51,6 +51,9 @@ const {
   assertSafeKey,
   publicKeysEqual,
   ROLE_PERMISSIONS,
+  KDF_PROFILES,
+  KDF_LIMITS,
+  CRYPTO_KEY_LENGTHS,
 } = await import(distCoreUrl);
 const { FileStorageAdapter } = await import(distNodeUrl);
 const { ed25519 } = await import('@noble/curves/ed25519.js');
@@ -2876,6 +2879,25 @@ try {
     assert.equal(decision.status, 'DENY');
     assert.equal(decision.allowed, false);
     assert.deepEqual(ROLE_PERMISSIONS.member, ['vault:read', 'vault:write']);
+
+    // The exported KDF and cryptographic shape constants also influence security validation
+    // and must not be modifiable by same-process consumer code.
+    assert.equal(Object.isFrozen(KDF_PROFILES), true);
+    for (const profile of Object.values(KDF_PROFILES)) {
+      assert.equal(Object.isFrozen(profile), true);
+    }
+    assert.equal(Object.isFrozen(KDF_LIMITS), true);
+    assert.equal(Object.isFrozen(CRYPTO_KEY_LENGTHS), true);
+
+    assert.throws(() => { KDF_PROFILES.standard.t = 1; }, TypeError);
+    assert.throws(() => { KDF_PROFILES.interactive.m = 8; }, TypeError);
+    assert.throws(() => { KDF_LIMITS.minT = 1; }, TypeError);
+    assert.throws(() => { CRYPTO_KEY_LENGTHS.mlDsa87Signature = 1; }, TypeError);
+
+    assert.equal(KDF_PROFILES.standard.t, 3);
+    assert.equal(KDF_PROFILES.interactive.m, 16384);
+    assert.equal(KDF_LIMITS.minT, 2);
+    assert.equal(CRYPTO_KEY_LENGTHS.mlDsa87Signature, 4627);
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
