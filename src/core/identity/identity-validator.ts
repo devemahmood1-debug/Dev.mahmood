@@ -7,7 +7,7 @@
 
 import { constantTimeEqual, utf8ToBytes } from '../crypto.ts';
 import { AccountPublicKeys, HisnError } from '../types.ts';
-import { createReadonlySet from '../internal/readonly-collections.ts';
+import { createReadonlySet } from '../internal/readonly-collections.ts';
 
 export const FORBIDDEN_KEYS: ReadonlySet<string> = createReadonlySet(['__proto__', 'constructor', 'prototype']);
 const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
