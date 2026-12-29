@@ -8,7 +8,8 @@
  * - Cross-check detecting deletion of unexpired revoked JTIs from `revokedTokenIds`
  */
 import { base64UrlToBytes, bytesToBase64Url, constantTimeEqual, hybridSign, hybridVerify, sha512Base64Url, utf8ToBytes, } from '../crypto.js';
-import { HisnError, } from '../types.js';\nimport { createReadonlySet } from '../internal/readonly-collections.js';
+import { HisnError, } from '../types.js';
+import { createReadonlySet } from '../internal/readonly-collections.js';
 export const ALWAYS_SIGNED_AUDIT_TYPES = createReadonlySet([
     'ACCOUNT_REGISTER',
     'LOGIN_SUCCESS',
