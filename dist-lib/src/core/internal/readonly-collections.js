@@ -31,9 +31,6 @@ export function createReadonlySet(values) {
         [Symbol.iterator]() {
             return backing[Symbol.iterator]();
         },
-        get [Symbol.toStringTag]() {
-            return 'Set';
-        },
     };
     view = Object.freeze(candidate);
     return view;
