@@ -332,7 +332,7 @@ function verifyLatestPolicyConfigAuditEvidence(state: VaultState): LatestPolicyA
     return invalid('آخر حدث لتحديث سياسات ABAC ليس حدثاً صالحاً وموقّعاً من المالك الجذري.');
   }
 
-  const match = /^version=(\\d+)\\s+count=(\\d+)\\s+hash=([A-Za-z0-9_-]{16,86})$/.exec(event.detail);
+  const match = /^version=(\d+)\s+count=(\d+)\s+hash=([A-Za-z0-9_-]{16,86})$/.exec(event.detail);
   if (!match) {
     return invalid('صيغة آخر حدث موقّع لتحديث سياسات ABAC غير معروفة أو تالفة.');
   }
