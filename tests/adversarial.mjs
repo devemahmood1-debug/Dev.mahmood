@@ -2888,6 +2888,55 @@ try {
     assert.equal((await core.verifyVaultIntegrity()).valid, true, 'A correctly repaired policy snapshot must restore valid integrity.');
   });
 
+
+  // 50. A valid policy event from a fork must not be spliceable into another signed checkpoint chain.
+  await check('abac-policy-audit-checkpoint-chain-splice-rejected', async () => {
+    const seedStorage = new MemoryStorageAdapter();
+    const seedCore = new HisnCore({ storage: seedStorage, defaultKdfProfile: 'interactive' });
+    const password = 'P0licy!Splice#2026';
+    const ownerAuth = { username: 'policy_splice_owner', password };
+    await seedCore.register({ username: ownerAuth.username, password });
+
+    // Fork the same signed vault so both branches share the same owner keys and pre-update audit history.
+    const seed = await seedStorage.read();
+    const storageA = new MemoryStorageAdapter();
+    const storageB = new MemoryStorageAdapter();
+    await storageA.write(seed);
+    await storageB.write(seed);
+    const coreA = new HisnCore({ storage: storageA, defaultKdfProfile: 'interactive' });
+    const coreB = new HisnCore({ storage: storageB, defaultKdfProfile: 'interactive' });
+    await coreA.init();
+    await coreB.init();
+
+    const policyA = await coreA.persistPolicies(ownerAuth, [
+      { id: 'fork-policy-a', effect: 'deny', permissions: ['vault:read'] },
+    ]);
+    await coreB.persistPolicies(ownerAuth, [
+      { id: 'fork-policy-b', effect: 'deny', permissions: ['audit:read'] },
+    ]);
+    // Advance branch B's signed checkpoint beyond its policy event.
+    await coreB.login({ username: ownerAuth.username, password });
+
+    const stateA = await storageA.read();
+    const stateB = await storageB.read();
+    const policyIndexA = stateA.auditLog.findIndex((entry) => entry.type === 'POLICY_CONFIG_UPDATED');
+    const policyIndexB = stateB.auditLog.findIndex((entry) => entry.type === 'POLICY_CONFIG_UPDATED');
+    assert.equal(policyIndexA, policyIndexB, 'Forked policy events should occupy the same index.');
+    assert.ok(stateB.auditCheckpoint.index > policyIndexB, 'Branch B checkpoint must cover a later signed event.');
+
+    // Transplant A's individually valid policy snapshot and event into B, but keep B's later checkpoint.
+    stateB.auditLog[policyIndexB] = stateA.auditLog[policyIndexA];
+    stateB.policyConfig = policyA;
+    await storageB.write(stateB);
+
+    const reopened = new HisnCore({ storage: storageB, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => reopened.login({ username: ownerAuth.username, password }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+      'A valid signed policy event disconnected from the current checkpoint chain must be rejected.',
+    );
+  });
+
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
 } finally {
   await fs.rm(tmpRoot, { recursive: true, force: true });
