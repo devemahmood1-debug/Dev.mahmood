@@ -82,7 +82,11 @@ function canonicalSelfCertContent(c) {
 function canonicalPolicyConfigContent(pc, vaultId) {
     return utf8ToBytes(JSON.stringify([pc.v, pc.version, vaultId, pc.hash, pc.updatedAt, pc.signerId ?? '']));
 }
-
+/**
+ * Binds the active policy snapshot to the latest root-owner-signed policy audit event.
+ * This detects policyConfig-only rollback while preserving the documented external-anchor
+ * requirement for whole-vault rollback.
+ */
 function verifyLatestPolicyConfigAuditEvidence(state) {
     let latestIndex = -1;
     for (let i = state.auditLog.length - 1; i >= 0; i--) {
@@ -130,7 +134,10 @@ function verifyLatestPolicyConfigAuditEvidence(state) {
     const version = Number(match[1]);
     const count = Number(match[2]);
     const hashPrefix = match[3];
-    if (!Number.isSafeInteger(version) || version < 1 || !Number.isSafeInteger(count) || count < 0) {
+    if (!Number.isSafeInteger(version) ||
+        version < 1 ||
+        !Number.isSafeInteger(count) ||
+        count < 0) {
         return invalid('إصدار أو عدد سياسات ABAC في سجل التدقيق غير صالح.');
     }
     const eventKeys = getKnownSigningKeys(state, event.actorId);
