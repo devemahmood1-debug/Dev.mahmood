@@ -2102,7 +2102,9 @@ export class HisnCore {
         return this.storage.withLock(async () => {
             const existing = await this.storage.read();
             let actingOwner = null;
-            if (existing && Object.keys(existing.accounts).length > 0) {
+            // Match exportBackup() and wipeVault(): a retained rootOwnerId means this is not an unowned empty vault.
+            if (existing &&
+                (Object.keys(existing.accounts).length > 0 || existing.rootOwnerId !== null)) {
                 if (!ownerAuth) {
                     throw new HisnError('FORBIDDEN', 'لا يمكن استبدال خزنة قائمة بدون مصادقة المالك الجذري (ownerAuth).');
                 }
