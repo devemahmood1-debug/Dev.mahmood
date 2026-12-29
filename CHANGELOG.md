@@ -8,6 +8,8 @@ This project follows [Semantic Versioning](https://semver.org/) (note: in `0.x.y
 ### Breaking Security Changes
 - Removed standalone `HisnCore.addPolicy()` / `removePolicy()` mutators. Initial ABAC policies must be supplied to `HisnCore.init({ policies })`, which validates and applies them atomically with creation of an empty vault. Existing and legacy vaults must use root-owner-authenticated `persistPolicies()`.
 - `HisnCore.listPolicies(sessionToken)` now requires a verified session with `audit:read`; unauthenticated policy introspection is removed.
+- Froze the exported RBAC matrix, Argon2id KDF profiles/limits, and cryptographic length constants at runtime; exposed readonly TypeScript types to prevent same-process mutation of security defaults.
+- Replaced mutable exported Sets for mandatory audit signatures and forbidden identity keys with closure-backed immutable `ReadonlySet` views; made username/device RegExp implementation details module-private.
 
 ### Security Hardening
 - Prevented policy bootstrap injection into initialized vaults, including legacy vaults without a signed `policyConfig`.
