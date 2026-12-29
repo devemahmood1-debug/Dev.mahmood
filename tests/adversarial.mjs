@@ -2846,6 +2846,48 @@ try {
     assert.equal(store.consumeIf('expired-digest-test', nowSec, () => true), null);
   });
 
+
+  // 49. ABAC policy snapshot rollback must be detected and owner repair must preserve monotonic versions.
+  await check('abac-policy-snapshot-rollback-detected-and-monotonic-repair', async () => {
+    const storage = new MemoryStorageAdapter();
+    const core = new HisnCore({ storage, defaultKdfProfile: 'interactive' });
+    const password = 'P0licy!Rollback#2026';
+    const ownerAuth = { username: 'policy_rollback_owner', password };
+
+    await core.register({ username: ownerAuth.username, password });
+    const v1 = await core.persistPolicies(ownerAuth, [
+      { id: 'policy-version-one', effect: 'deny', permissions: ['vault:read'] },
+    ]);
+    const v2 = await core.persistPolicies(ownerAuth, [
+      { id: 'policy-version-two', effect: 'deny', permissions: ['vault:read'] },
+    ]);
+    assert.equal(v1.version, 1);
+    assert.equal(v2.version, 2);
+
+    // Revert only policyConfig. Preserve the newer, signed audit event and checkpoint.
+    const tampered = await storage.read();
+    tampered.policyConfig = v1;
+    await storage.write(tampered);
+
+    const integrity = await core.verifyVaultIntegrity();
+    assert.equal(integrity.valid, false, 'A stale but individually signed policy snapshot must fail integrity verification.');
+    await assert.rejects(
+      () => core.login({ username: ownerAuth.username, password }),
+      (err) => err instanceof HisnError && err.code === 'CRYPTO_INTEGRITY',
+      'Authentication must fail closed when policyConfig is older than its signed audit evidence.',
+    );
+
+    // The authenticated owner repair path must advance from the latest signed audit version (2), not stale config (1).
+    const v3 = await core.persistPolicies(ownerAuth, [
+      { id: 'policy-version-three', effect: 'deny', permissions: ['audit:read'] },
+    ]);
+    assert.equal(v3.version, 3, 'Policy repair must not reuse or reduce a previously signed version.');
+    const repaired = await storage.read();
+    const latestPolicyEvent = repaired.auditLog.filter((entry) => entry.type === 'POLICY_CONFIG_UPDATED').at(-1);
+    assert.match(latestPolicyEvent.detail, /^version=3\s+count=1\s+hash=[A-Za-z0-9_-]{16,86}$/);
+    assert.equal((await core.verifyVaultIntegrity()).valid, true, 'A correctly repaired policy snapshot must restore valid integrity.');
+  });
+
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
 } finally {
   await fs.rm(tmpRoot, { recursive: true, force: true });
