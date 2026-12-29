@@ -54,6 +54,8 @@ const {
   KDF_PROFILES,
   KDF_LIMITS,
   CRYPTO_KEY_LENGTHS,
+  FORBIDDEN_KEYS,
+  ALWAYS_SIGNED_AUDIT_TYPES,
 } = await import(distCoreUrl);
 const { FileStorageAdapter } = await import(distNodeUrl);
 const { ed25519 } = await import('@noble/curves/ed25519.js');
@@ -2898,6 +2900,23 @@ try {
     assert.equal(KDF_PROFILES.interactive.m, 16384);
     assert.equal(KDF_LIMITS.minT, 2);
     assert.equal(CRYPTO_KEY_LENGTHS.mlDsa87Signature, 4627);
+
+    // Security-sensitive Sets must be exposed through immutable views, not mutable Set instances.
+    assert.equal(Object.isFrozen(ALWAYS_SIGNED_AUDIT_TYPES), true);
+    assert.equal(ALWAYS_SIGNED_AUDIT_TYPES.has('TOKEN_REVOKED'), true);
+    assert.equal(typeof ALWAYS_SIGNED_AUDIT_TYPES.add, 'undefined');
+    assert.equal(typeof ALWAYS_SIGNED_AUDIT_TYPES.delete, 'undefined');
+    assert.equal(typeof ALWAYS_SIGNED_AUDIT_TYPES.clear, 'undefined');
+    assert.equal(Object.isFrozen(FORBIDDEN_KEYS), true);
+    assert.equal(FORBIDDEN_KEYS.has('__proto__'), true);
+    assert.equal(typeof FORBIDDEN_KEYS.delete, 'undefined');
+    assert.equal(typeof FORBIDDEN_KEYS.add, 'undefined');
+    assert.throws(() => { Object.assign(ALWAYS_SIGNED_AUDIT_TYPES, { has: () => false }); }, TypeError);
+    assert.throws(() => { Object.assign(FORBIDDEN_KEYS, { has: () => false }); }, TypeError);
+
+    assert.throws(() => assertSafeKey('__proto__', 'secret key'));
+    assert.throws(() => normalizeUsername('__proto__'));
+    assert.throws(() => normalizeDeviceId('__proto__'));
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
