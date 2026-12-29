@@ -50,6 +50,12 @@ const {
   normalizeDeviceId,
   assertSafeKey,
   publicKeysEqual,
+  ROLE_PERMISSIONS,
+  KDF_PROFILES,
+  KDF_LIMITS,
+  CRYPTO_KEY_LENGTHS,
+  FORBIDDEN_KEYS,
+  ALWAYS_SIGNED_AUDIT_TYPES,
 } = await import(distCoreUrl);
 const { FileStorageAdapter } = await import(distNodeUrl);
 const { ed25519 } = await import('@noble/curves/ed25519.js');
@@ -2963,6 +2969,172 @@ try {
       false,
       'The dedicated full-vault integrity check must reject a vault whose earlier audit prefix no longer matches its chained hashes.',
     );
+  });
+
+// 52. Replacing a trusted device key must invalidate prior sessions and reject proofs from the old key.
+  await check('trusted-device-key-replacement-revokes-old-sessions-and-proof', async () => {
+    const core = new HisnCore({ storage: new MemoryStorageAdapter(), defaultKdfProfile: 'interactive' });
+    const password = 'D3vice!KeyRotate#2026';
+    const username = 'device_key_rotate';
+    const deviceId = 'primary-phone';
+    await core.register({ username, password });
+
+    const oldPrivateKey = randomBytes(32);
+    const newPrivateKey = randomBytes(32);
+    await core.registerDevice(username, password, deviceId, bytesToBase64Url(ed25519.getPublicKey(oldPrivateKey)));
+
+    const firstChallenge = await core.issueDeviceChallenge(username, deviceId);
+    const firstMessage = canonicalDeviceProofMessage(
+      firstChallenge.vaultId,
+      firstChallenge.challengeId,
+      firstChallenge.deviceId,
+      firstChallenge.challenge,
+      firstChallenge.expiresAt,
+    );
+    const oldProof = {
+      challengeId: firstChallenge.challengeId,
+      deviceId,
+      challenge: firstChallenge.challenge,
+      expiresAt: firstChallenge.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(firstMessage, oldPrivateKey)),
+    };
+    const oldSession = await core.login({ username, password, deviceProof: oldProof });
+    assert.equal((await core.verifyToken(oldSession.sessionToken)).valid, true);
+
+    // Replacing the key behind an existing device ID must invalidate tokens issued to the old key.
+    await core.registerDevice(username, password, deviceId, bytesToBase64Url(ed25519.getPublicKey(newPrivateKey)));
+    await assert.rejects(
+      () => core.verifyToken(oldSession.sessionToken),
+      (err) => err instanceof HisnError && err.code === 'TOKEN_INVALID',
+      'A session authenticated under the replaced device key must be invalidated.',
+    );
+
+    const nextChallenge = await core.issueDeviceChallenge(username, deviceId);
+    const nextMessage = canonicalDeviceProofMessage(
+      nextChallenge.vaultId,
+      nextChallenge.challengeId,
+      nextChallenge.deviceId,
+      nextChallenge.challenge,
+      nextChallenge.expiresAt,
+    );
+    const proofWithOldKey = {
+      challengeId: nextChallenge.challengeId,
+      deviceId,
+      challenge: nextChallenge.challenge,
+      expiresAt: nextChallenge.expiresAt,
+      signature: bytesToBase64Url(ed25519.sign(nextMessage, oldPrivateKey)),
+    };
+    await assert.rejects(
+      () => core.login({ username, password, deviceProof: proofWithOldKey }),
+      (err) => err instanceof HisnError && err.code === 'AUTH_FAILED',
+      'The replaced device private key must no longer authenticate the device ID.',
+    );
+
+    const proofWithNewKey = {
+      ...proofWithOldKey,
+      signature: bytesToBase64Url(ed25519.sign(nextMessage, newPrivateKey)),
+    };
+    const newSession = await core.login({ username, password, deviceProof: proofWithNewKey });
+    assert.equal(newSession.claims.deviceId, deviceId);
+    assert.equal((await core.verifyToken(newSession.sessionToken)).valid, true);
+  });
+
+// 53. Backup replacement must remain owner-gated when a damaged state retains rootOwnerId but loses accounts.
+  await check('backup-import-requires-owner-when-root-marker-remains', async () => {
+    const sourceStorage = new MemoryStorageAdapter();
+    const sourceCore = new HisnCore({ storage: sourceStorage, defaultKdfProfile: 'interactive' });
+    const sourcePassword = 'S0urce!BackupOwner#2026';
+    const backupPassphrase = 'B4ckup!RestorePhrase#2026';
+    const sourceOwner = { username: 'backup_source_owner', password: sourcePassword };
+    await sourceCore.register(sourceOwner);
+    const bundle = await sourceCore.exportBackup(backupPassphrase, 'interactive', sourceOwner);
+
+    const targetStorage = new MemoryStorageAdapter();
+    const targetCore = new HisnCore({ storage: targetStorage, defaultKdfProfile: 'interactive' });
+    const targetPassword = 'T4rget!BackupOwner#2026';
+    const target = await targetCore.register({ username: 'backup_target_owner', password: targetPassword });
+
+    // Simulate a damaged, structurally accepted state: the root marker remains but its account row is gone.
+    const damaged = await targetStorage.read();
+    delete damaged.accounts[target.account.username];
+    assert.ok(damaged.rootOwnerId, 'The fixture must preserve rootOwnerId.');
+    assert.equal(Object.keys(damaged.accounts).length, 0);
+    await targetStorage.write(damaged);
+
+    const reloaded = new HisnCore({ storage: targetStorage, defaultKdfProfile: 'interactive' });
+    await assert.rejects(
+      () => reloaded.importBackup(bundle, backupPassphrase),
+      (err) => err instanceof HisnError && err.code === 'FORBIDDEN',
+      'A retained root-owner marker must never be treated as an unowned empty vault during backup replacement.',
+    );
+    const after = await targetStorage.read();
+    assert.equal(after.vaultId, damaged.vaultId, 'Rejected backup import must not replace the damaged target state.');
+  });
+
+// 54. The exported built-in RBAC matrix must not be mutable by code sharing the process.
+  await check('built-in-rbac-permissions-are-deeply-immutable', async () => {
+    assert.equal(Object.isFrozen(ROLE_PERMISSIONS), true, 'The role map itself must be frozen.');
+    for (const role of ['owner', 'admin', 'member', 'viewer']) {
+      assert.equal(Object.isFrozen(ROLE_PERMISSIONS[role]), true, `The ${role} permission list must be frozen.`);
+    }
+
+    assert.throws(
+      () => ROLE_PERMISSIONS.member.push('accounts:admin'),
+      TypeError,
+      'A consumer must not be able to append privileged permissions to the built-in member role.',
+    );
+    assert.throws(
+      () => { ROLE_PERMISSIONS.member = ['accounts:admin']; },
+      TypeError,
+      'A consumer must not be able to replace a built-in role permission list.',
+    );
+
+    const engine = new PolicyEngine();
+    const decision = engine.evaluate({
+      accountId: '00000000-0000-4000-8000-000000000001',
+      username: 'rbac_immutable_member',
+      role: 'member',
+      permission: 'accounts:admin',
+    });
+    assert.equal(decision.status, 'DENY');
+    assert.equal(decision.allowed, false);
+    assert.deepEqual(ROLE_PERMISSIONS.member, ['vault:read', 'vault:write']);
+
+    // The exported KDF and cryptographic shape constants also influence security validation
+    // and must not be modifiable by same-process consumer code.
+    assert.equal(Object.isFrozen(KDF_PROFILES), true);
+    for (const profile of Object.values(KDF_PROFILES)) {
+      assert.equal(Object.isFrozen(profile), true);
+    }
+    assert.equal(Object.isFrozen(KDF_LIMITS), true);
+    assert.equal(Object.isFrozen(CRYPTO_KEY_LENGTHS), true);
+
+    assert.throws(() => { KDF_PROFILES.standard.t = 1; }, TypeError);
+    assert.throws(() => { KDF_PROFILES.interactive.m = 8; }, TypeError);
+    assert.throws(() => { KDF_LIMITS.minT = 1; }, TypeError);
+    assert.throws(() => { CRYPTO_KEY_LENGTHS.mlDsa87Signature = 1; }, TypeError);
+
+    assert.equal(KDF_PROFILES.standard.t, 3);
+    assert.equal(KDF_PROFILES.interactive.m, 16384);
+    assert.equal(KDF_LIMITS.minT, 2);
+    assert.equal(CRYPTO_KEY_LENGTHS.mlDsa87Signature, 4627);
+
+    // Security-sensitive Sets must be exposed through immutable views, not mutable Set instances.
+    assert.equal(Object.isFrozen(ALWAYS_SIGNED_AUDIT_TYPES), true);
+    assert.equal(ALWAYS_SIGNED_AUDIT_TYPES.has('TOKEN_REVOKED'), true);
+    assert.equal(typeof ALWAYS_SIGNED_AUDIT_TYPES.add, 'undefined');
+    assert.equal(typeof ALWAYS_SIGNED_AUDIT_TYPES.delete, 'undefined');
+    assert.equal(typeof ALWAYS_SIGNED_AUDIT_TYPES.clear, 'undefined');
+    assert.equal(Object.isFrozen(FORBIDDEN_KEYS), true);
+    assert.equal(FORBIDDEN_KEYS.has('__proto__'), true);
+    assert.equal(typeof FORBIDDEN_KEYS.delete, 'undefined');
+    assert.equal(typeof FORBIDDEN_KEYS.add, 'undefined');
+    assert.throws(() => { Object.assign(ALWAYS_SIGNED_AUDIT_TYPES, { has: () => false }); }, TypeError);
+    assert.throws(() => { Object.assign(FORBIDDEN_KEYS, { has: () => false }); }, TypeError);
+
+    assert.throws(() => assertSafeKey('__proto__', 'secret key'));
+    assert.throws(() => normalizeUsername('__proto__'));
+    assert.throws(() => normalizeDeviceId('__proto__'));
   });
 
   console.log(`\nAdversarial suite PASSED: ${results.length}/${results.length}`);
