@@ -5,7 +5,8 @@
  * HISN 2.0 Identity Validator.
  */
 import { constantTimeEqual, utf8ToBytes } from '../crypto.js';
-import { HisnError } from '../types.js';\nimport { createReadonlySet } from '../internal/readonly-collections.js';
+import { HisnError } from '../types.js';
+import { createReadonlySet } from '../internal/readonly-collections.js';
 export const FORBIDDEN_KEYS = createReadonlySet(['__proto__', 'constructor', 'prototype']);
 const USERNAME_PATTERN = /^[a-z0-9._-]{3,32}$/;
 const DEVICE_ID_PATTERN = /^[a-zA-Z0-9._-]{3,64}$/;
